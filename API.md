@@ -939,6 +939,7 @@ All option functions return `Option` and are passed to `NewClient`:
 |----------|-------------|
 | `ApplicationName(s string)` | Application name in session |
 | `ApplicationURI(s string)` | Application URI |
+| `WithDefaultCertificate(certFile, keyFile string)` | Read the application instance certificate from these PEM files, or create a self-signed one there on the first start; ignored with a certificate or key of another option |
 | `AutoReconnect(b bool)` | Enable/disable auto reconnect (default `true`). When enabled, reconnect runs Transfer → Republish → Recreate and may emit [SubscriptionRecoveryEvent](#subscription-recovery) |
 | `ReconnectInterval(d time.Duration)` | Interval between reconnect attempts |
 | `Lifetime(d time.Duration)` | Secure channel lifetime |
@@ -985,6 +986,7 @@ All option functions return `Option` and are passed to `NewClient`:
 | `WithMetrics(m ClientMetrics)` | Metrics handler |
 | `WithRetryPolicy(p RetryPolicy)` | Retry policy |
 | `WithLogger(l *slog.Logger)` | Logger (`*slog.Logger`; silent by default; `nil` restores silent) |
+| `AllowObsoleteSecurityPolicies(policies...)` | Allow Basic128Rsa15 or Basic256, each by name; refused without it |
 | `InsecureNoSecurity()` | Connect without message security; required for policy None over opc.tcp (INSECURE) |
 | `InsecureSkipVerify()` | Skip server certificate validation (INSECURE) |
 | `TrustedCertificates(certs ...*x509.Certificate)` | Add CA/self-signed certs to the trust pool |
@@ -1612,7 +1614,7 @@ func SelectEndpoint(endpoints []*ua.EndpointDescription, policy string, mode ua.
 func SelectEndpointForTransport(endpoints []*ua.EndpointDescription, transportProfileURI, policy string, mode ua.MessageSecurityMode, certificate []byte) (*ua.EndpointDescription, error)
 ```
 
-`opcua.SelectEndpoint` returns the endpoint with the highest security level that the client can use with its application instance certificate (DER) and that matches `policy` and `mode` (`""` / `ua.MessageSecurityModeInvalid` match anything). Unlike `ua.SelectEndpoint` it leaves out endpoints with a security policy the library does not implement and secured endpoints whose policy does not fit the key type of the certificate (RSA vs. ECC, and the curve); with an empty certificate only unsecured endpoints remain. Endpoints the server gives the same security level are ranked by `uapolicy.SecurityLevel`, which puts the AEAD policies first. When the list has `opc.tcp` endpoints, `SelectEndpoint` only considers those; `SelectEndpointForTransport` selects among the endpoints of one transport profile (`ua.TransportProfileUATCP`, `ua.TransportProfileWSS`, `ua.TransportProfileHTTPS`, `ua.TransportProfileWSSJSON`, `ua.TransportProfileHTTPSJSON`; an endpoint without a profile counts as `opc.tcp`). Without `opc.tcp` endpoints, `SelectEndpoint` prefers the UA Binary ones over UA JSON.
+`opcua.SelectEndpoint` returns the endpoint with the highest security level that the client can use with its application instance certificate (DER) and that matches `policy` and `mode` (`""` / `ua.MessageSecurityModeInvalid` match anything). Unlike `ua.SelectEndpoint` it leaves out endpoints with a security policy the library does not implement and secured endpoints whose policy does not fit the key type of the certificate (RSA vs. ECC, and the curve); with an empty certificate only unsecured endpoints remain. Endpoints the server gives the same security level are ranked by `uapolicy.SecurityLevel`, which puts the AEAD policies first. When the list has `opc.tcp` endpoints, `SelectEndpoint` only considers those; `SelectEndpointForTransport` selects among the endpoints of one transport profile (`ua.TransportProfileUATCP`, `ua.TransportProfileWSS`, `ua.TransportProfileHTTPS`, `ua.TransportProfileWSSJSON`, `ua.TransportProfileHTTPSJSON`; an endpoint without a profile counts as `opc.tcp`). Without `opc.tcp` endpoints, `SelectEndpoint` prefers the UA Binary ones over UA JSON. Without a `policy` an obsolete one (`ua.IsObsoleteSecurityPolicy`) is not selected, nor a weaker mode in its place (`errors.ErrObsoleteSecurityPolicy`).
 
 ### Display name and endpoint helpers
 
@@ -1624,7 +1626,7 @@ func DataTypeDisplayName(dataTypeID *NodeID) string
 func StandardNodeID(name string) (*NodeID, bool)
 ```
 
-`SelectEndpoint` filters endpoints by security policy and mode, returning the best match or an error if none match.
+`SelectEndpoint` filters endpoints by security policy and mode, returning the best match or an error if none match. Without a policy it skips obsolete ones, as `opcua.SelectEndpoint` does.
 
 `ReferenceTypeDisplayName` returns the standard name for a reference type NodeID in namespace 0 (e.g. "HasComponent", "Organizes"), or the NodeID string for unknown types.
 
@@ -1942,7 +1944,7 @@ server publishes it with `SetServerState`. Without one every request is
 | `SetLogger(l *slog.Logger)`, `WithSlogLogger(l *slog.Logger)` | Logger (`*slog.Logger`; silent by default; `nil` restores silent) |
 | `WithResponseWriteTimeout(d time.Duration)` | Close the connection of a client that has not read a response for `d` (default 15 s) |
 | `WithParallelSessions(enabled bool)` | Serve the requests of different sessions in parallel (default true); `false` serves all sessions from one goroutine, as v1.42 did |
-| `WithDefaultCertificate(certFile, keyFile string)` | Read the application instance certificate from these PEM files, or create a self-signed one there on the first start; ignored with a certificate of another option |
+| `WithDefaultCertificate(certFile, keyFile string)` | Read the application instance certificate from these PEM files, or create a self-signed one there on the first start; ignored with a certificate or key of another option |
 | `WithMaxPendingResponses(n int)` | Stop reading a client's requests while `n` of its responses are unwritten (default 256; waiting Publish requests do not count) |
 | `WithMaxSessions(n int)` | Most sessions the server keeps, activated or not (default 100); CreateSession beyond it fails with `BadTooManySessions`; published as ServerCapabilities `MaxSessions` |
 | `WithMaxSubscriptions(n int)` | Most subscriptions over all sessions (default 1024); CreateSubscription beyond it fails with `BadTooManySubscriptions`; published as `MaxSubscriptions` |
@@ -2045,6 +2047,7 @@ func (s ReverseConnectState) String() string
 | `RegisterBackoff(minDelay, maxDelay time.Duration)` | Retry delay after a failure (default 1 s doubling to 1 min) |
 | `RegisterInsecure()` | Allow a channel without security (a secured endpoint is still preferred) |
 | `RegisterSecurity(policy string, mode ua.MessageSecurityMode)` | Pin policy and mode instead of the most secure endpoint |
+| `RegisterObsoleteSecurityPolicies(policies ...string)` | Allow Basic128Rsa15 or Basic256 for the registration |
 | `RegisterCertificateValidator(fn func(certDER []byte) error)` | Trust decision for the discovery server's certificate (default: accept) |
 | `RegisterDiscoveryURLs(urls ...string)` | Discovery URLs to register instead of the endpoint URLs |
 | `RegisterMdnsServerName(name string)` | mDNS server name sent with RegisterServer2 |
@@ -3306,9 +3309,12 @@ FileDirectoryType (OPC 10000-20 §4.2, §4.3), RoleSetType and RoleType
 AddIdentity is its Go type, `*ua.IdentityMappingRuleType`), ServerType
 (OPC 10000-5 §9), TrustListType and ServerConfigurationType (OPC 10000-12
 §7.8.2, §7.10), PubSubConfigurationType, PubSubKeyServiceType,
-SecurityGroupFolderType, PubSubKeyPushTargetType,
+SecurityGroupType, SecurityGroupFolderType, PubSubKeyPushTargetType,
 PubSubKeyPushTargetFolderType and PublishSubscribeType (OPC 10000-14
-§9.1.3.7, §8.3, §8.5–§8.7, §9.1.3).
+§9.1.3.7, §8.3–§8.7, §9.1.3), the PubSub configuration model (§9.1.4.5
+to §9.1.6, §9.1.10, §9.1.11), and ConditionType, DialogConditionType,
+AcknowledgeableConditionType, AlarmConditionType, ShelvedStateMachineType and
+AlarmMetricsType (OPC 10000-9 §5.5–§5.8, §9.4).
 
 ```go
 type Method struct {
@@ -3316,7 +3322,10 @@ type Method struct {
     ID, ObjectTypeID            uint32
     Clause                      string // "OPC 10000-20 §4.2.2"
     Mandatory                   bool
+    Events                      []EventType // AlwaysGeneratesEvent, OPC 10000-3 §7.16
 }
+type EventType struct { Name, Namespace string; ID uint32 }
+func (t EventType) NodeID(ns uint16) *ua.NodeID
 func (m *Method) NodeID(ns uint16) *ua.NodeID
 func (m *Method) ObjectTypeNodeID(ns uint16) *ua.NodeID
 func (m *Method) InputArguments() []*ua.Argument
@@ -3500,7 +3509,7 @@ configuration (`*ConfigError`), `NewMemoryDataSource` holds values to publish.
 | `pubsub/uadp` | `Encode(nm, *EncodeOptions)`, `Decode(b, *DecodeOptions)`; errors `ErrFiltered`, `ErrMalformed`, `ErrUnsupported`, `ErrSecurityMode`, `ErrSecurityChecksFailed`, `ErrNoMetaData` |
 | `pubsub/jsonmsg` | `Encode`, `Decode`, `DecodeAny`, `EncodeMetaData` / `DecodeMetaData`, `EncodeStatus` / `DecodeStatus`, `MessageType`, `MaxCorrelationData` (4096: CorrelationData, String PublisherId and RequestorId, also in UADP) |
 | `pubsub/transport` | `Open(ctx, Config)`, `Connection`, `Register`; `udp` registers `opc.udp`, `eth` registers `opc.eth` (`ParseURL`, `Address`, `EtherType`, `MaxPayload`, `ErrNotSupported`, `Supported`), `mqtt` registers `mqtt` and `mqtts`, `amqp` registers `amqp` and `amqps` |
-| `pubsub/security` | `Aes128CTR()`, `Aes256CTR()`, `PolicyByURI`, `KeyRing`, `KeyRings`, `KeyService` (`AddSecurityGroup`, `GetSecurityKeys`, `KeySource`) |
+| `pubsub/security` | `Aes128CTR()`, `Aes256CTR()`, `PolicyByURI`, `KeyRing`, `KeyRings`, `KeyService` (`AddSecurityGroup`, `GetSecurityKeys`, `InvalidateKeys`, `ForceKeyRotation`, `KeySource`) |
 | `pubsub/sks` | `GetSecurityKeys`, `SetSecurityKeys`, `Push`, `NewKeySource(ctx, Config)` |
 | `pubsub/remote` | `New(*opcua.Client)`; `AddConnection`, `AddWriterGroup`, `AddReaderGroup`, `AddDataSetWriter`, `AddDataSetReader`, `AddPublishedDataItems`, `AddPublishedDataItemsTemplate`, `Remove*`, `Enable`, `Disable`, `State`, `Property`, `Connections`, `WriterGroups`, `ReaderGroups`, `DataSetWriters`, `DataSetReaders`, `PublishedDataSets` |
 
@@ -3514,6 +3523,7 @@ func (s *Server) PubSubNodeID(c pubsub.ComponentID) (*ua.NodeID, bool)
 func (s *Server) PubSubComponentID(nodeID *ua.NodeID) (pubsub.ComponentID, bool)
 func (s *Server) EnableSecurityKeyService(ks *security.KeyService, opts ...SKSOption) (*SecurityKeyService, error)
 func (s *Server) EnableSecurityKeyPush(rings *security.KeyRings, opts ...SKSOption) error
+func SKSConfiguration(config func() *ua.PubSubConfigurationDataType) SKSOption
 func MethodCallerFromContext(ctx context.Context) (*MethodCaller, bool)
 ```
 
@@ -3864,6 +3874,7 @@ var (
 var (
     ErrInvalidEndpoint    = errors.New("opcua: invalid endpoint")
     ErrNoCertificate      = errors.New("opcua: no certificate")
+    ErrObsoleteSecurityPolicy = errors.New("opcua: obsolete security policy not allowed (AllowObsoleteSecurityPolicies)")
     ErrInsecureNotAllowed = errors.New("opcua: connection without message security needs the InsecureNoSecurity option")
     ErrInvalidPrivateKey  = errors.New("opcua: invalid private key")
     ErrInvalidCertificate = errors.New("opcua: invalid certificate")

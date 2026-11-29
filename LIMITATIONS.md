@@ -107,6 +107,24 @@ behaviour you may notice, and the deviations of peers are in
   Methods of Part 81 are not implemented, and Parts 82 to 84 are not implemented. None of the pinned references of opcua-interop
   implements UAFX, so it is tested against go-opcua only (see [docs/uafx.md](docs/uafx.md#limits)).
 - Time-scheduled Ethernet (TSN) and AMQP over WebSockets.
+- The push model of the Security Key Service (Part 14 §8.6, §8.7,
+  `security.KeyPusher`, `server.SKSKeyPusher`, v1.43.0): no
+  PubSubKeyPushTargets in the PubSubConfiguration file (§8.6.2), and the
+  push targets are in memory, like the SecurityGroups and their folders. The
+  previous key is not pushed: SetSecurityKeys (§9.1.3.3) has no argument for
+  it. A target (`EnableSecurityKeyPush`) has one KeyRing per SecurityGroupId:
+  objects that name different SKS for the same SecurityGroupId share it, and
+  each of those SKS may set its keys. The
+  ConnectionManager does not configure push targets. Tested go-opcua to
+  go-opcua only (see [docs/pubsub.md](docs/pubsub.md#push-model)).
+- Unplanned key rotation of PubSub (Part 14 §8.4.2, §8.4.3, v1.43.0): a
+  Publisher that gets keys of an unknown token, after an InvalidateKeys, uses
+  them at once. It does not send "Force key reset" for five KeepAliveTimes
+  before it (§7.2.4.4.2), and a Subscriber that receives that bit does not
+  fetch keys because of it, only for an unknown token. A SecurityGroup of a
+  restored configuration is gated after it until the next key change. The
+  SKS has no SupportedSecurityPolicyUris (§8.5.1) and no RolePermissions of
+  a SecurityGroup (its Authorizer decides).
 - The PubSub configuration of a server (`server.WithPubSub`, the configuration
   Methods and the PubSubConfiguration file) lives in memory unless
   `server.WithPubSubStore` persists it (Part 14 §9.1.2, `server/pubsubstore`,
@@ -154,8 +172,10 @@ behaviour you may notice, and the deviations of peers are in
   backend when it is added and follows only the changes of its Methods; the
   generated Method contracts (`uamethod`, and `gds/gdsmethod` for the GDS
   Directory) cover FileType, FileDirectoryType and the families of
-  docs/roadmap.md phase 2; the Method handlers and clients outside them
-  (alarms, UAFX) keep their argument code. `filetransfer.Directory.Entries` recognizes the Objects
+  docs/roadmap.md phase 2; the UAFX Method handlers and clients, outside
+  them, keep their argument code. Audit events of the alarm Methods are
+  generated for the calls that reach their handlers: a call the Call service
+  refuses (access, number or type of the arguments) has none. `filetransfer.Directory.Entries` recognizes the Objects
   whose TypeDefinition is FileType or FileDirectoryType, not those of a
   subtype. The FileType Methods are tested against go-opcua only, besides
   the TrustList reads and writes of the interop suite.
@@ -260,30 +280,53 @@ behaviour you may notice, and the deviations of peers are in
   management, GDS, PubSub, RoleSet, files, alarms, UAFX) are serial Methods:
   a slow store or the generation of a key in one of them holds up every
   session.
-- Default certificate (`server.WithDefaultCertificate`): RSA only, self-signed,
-  valid for 365 days and not renewed, with the ManufacturerName as Organization,
-  where OPC 10000-6 §6.2.2 recommends the operator's. A server whose default certificate
-  expired does not start until the files are replaced or removed.
+- Default certificate (`WithDefaultCertificate` of the client and the server):
+  RSA only, self-signed, valid for 365 days and not renewed. OPC 10000-6 §6.2.2
+  recommends the operator as Organization; a server's certificate has the
+  ManufacturerName and a client's none. `server.New` and `NewClient` fail on an
+  expired default certificate until the files are replaced or removed. Two
+  processes that create the same files at the same time: one of them fails and
+  reads them on its next start.
 - Server certificate validation of the client (OPC 10000-4 §6.1.3):
   revocation is checked only with `TrustList` (an `Enrollment` uses it), from
   the CRLs of the list, not online (OCSP) and not per CA; a partial or
   indirect CRL does not count as one. The host name is checked only for a
-  certificate that is not trusted (`OnUntrustedCertificate`), and the
-  certificate is not checked again when the SecurityToken is renewed
-  (§6.1.7), only by `Client.SetTrustList` and a new channel.
+  certificate that is not trusted (`OnUntrustedCertificate`).
+- Client certificate validation of the server: `WithPushManagement` checks
+  revocation from the CRLs of its trust list, but a CA without a current CRL
+  is no error (§6.1.3 Table 100, "Find Revocation List"); Table 100 wants
+  Bad_SecurityChecksFailed reported to the client where the server reports the
+  StatusCode of the step. `WithClientCertificateTrustList` checks no
+  revocation.
+- Certificates of open connections (OPC 10000-4 §6.1.7) are validated again at
+  each renewal of the SecurityToken and when a trust list is replaced. Not
+  done: the check at the same rate of sessions without one (opc.https, and
+  opcua+uajson over opc.wss), which §6.1.7 recommends ("should"); a server
+  certificate changed by ApplyChanges does not make open channels renegotiate,
+  nor a user trust list re-evaluate the users of open sessions (OPC 10000-12
+  §7.10.9); a validator of `WithClientCertificateValidator` is asked again at
+  renewals only.
 - Profiles of OPC 10000-7: the server claims the Micro Embedded Device 2025
   Server Profile, whose mandatory ConformanceUnits are all evidenced in
   [docs/profiles.md](docs/profiles.md), in its default ServerProfileArray. It
   claims it only with an opc.tcp endpoint, a certificate and a SecurityPolicy
-  other than None, parallel sessions and model change events; it does not
-  look at other options, such as small limits (`WithServerProfiles` sets the
-  array). Nothing is certified by the OPC Foundation.
+  other than None, parallel sessions, model change events and limits that
+  reach the minimums of the units (docs/server-guide.md). A limit over all
+  sessions counts as it is, not divided over the sessions. The claim does not
+  look at what an application puts into the address space or returns from its
+  callbacks (`WithServerProfiles` and `WithConformanceUnits` set the two
+  lists). Nothing is certified by the OPC Foundation.
 
-  The Standard UA Client 2025 Profile lacks a default
-  ApplicationInstanceCertificate and obsolete security policies behind
-  administrative intervention. The ServerCapabilities
-  ConformanceUnits Property (Optional) is not served. The Part 14 PubSub
-  Profiles are not in the inventory yet.
+  The Part 14 Profiles UDP UADP Periodic Fixed 2022 are not fully evidenced:
+  6 of 14 mandatory ConformanceUnits of the Publisher and 6 of 15 of the
+  Subscriber are, the others are partial. The main gaps: no NetworkMessage
+  without PayloadHeader with several DataSetMessages; the GroupVersion,
+  NetworkMessageNumber and DataSetOffset of a reader are ignored, so that a
+  reader of the fixed layout takes the messages of every writer of its group;
+  AscendingWriterId halves a NetworkMessage that is too large instead of
+  filling it up; an Address of a WriterGroup or DataSetReader is refused;
+  changed DataSetMetaData and configurations are not announced unsolicited;
+  a reader without DataSetMetaData probes before it received a message.
 
 ## Verification
 

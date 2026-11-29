@@ -5,9 +5,12 @@ package uasc
 import (
 	"crypto"
 	"crypto/rsa"
+	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
+	"github.com/otfabric/go-opcua/errors"
 	"github.com/otfabric/go-opcua/ua"
 )
 
@@ -17,6 +20,13 @@ type Config struct {
 	// SecurityPolicyURI is the URI of the Security Policy used to secure the Message.
 	// This field is encoded as a UTF-8 string without a null terminator.
 	SecurityPolicyURI string
+
+	// ObsoleteSecurityPolicies is the URIs of the obsolete security policies
+	// (ua.IsObsoleteSecurityPolicy) a client channel may use, for its
+	// messages and for user identity tokens. A policy that is not in it is
+	// refused with errors.ErrObsoleteSecurityPolicy. A server channel does
+	// not look at it: the policies of a server are those of its endpoints.
+	ObsoleteSecurityPolicies []string
 
 	// Certificate is the X.509 v3 Certificate assigned to the sending application Instance.
 	// This is a DER encoded blob.
@@ -111,11 +121,23 @@ type Config struct {
 	Logger *slog.Logger
 
 	// ClientCertificateValidator, when set on a server SecureChannel, is
-	// invoked during OpenSecureChannel after the peer certificate is known.
-	// Return nil to accept; return a ua.StatusCode (typically
-	// StatusBadCertificateUntrusted) to reject the channel open.
+	// invoked for every OpenSecureChannel, issue or renewal (OPC 10000-4
+	// §6.1.7), after the peer certificate is known. Return nil to accept;
+	// return a ua.StatusCode (typically StatusBadCertificateUntrusted) to
+	// reject the request, which closes the connection.
 	// Nil means no application-certificate trust check at channel open.
 	ClientCertificateValidator func(certDER []byte) error
+
+	// RenewalCertificateValidator, when set on a client SecureChannel with
+	// message security, is called with RemoteCertificate before every
+	// renewal of the SecurityToken ("ApplicationInstanceCertificates
+	// verification shall be executed every time the SecurityToken is
+	// renewed for a SecureChannel", OPC 10000-4 §6.1.7). An error refuses
+	// the renewal: the channel closes, as applications "shall never
+	// communicate with another application that they do not trust"
+	// (§6.1.3), and reports the error. Nil means no check. The opening of
+	// the channel is not checked here.
+	RenewalCertificateValidator func(certDER []byte) error
 
 	// OpenSecureChannelHook, when set on a server SecureChannel, is called
 	// for every OpenSecureChannel request the channel handled, issue or
@@ -140,6 +162,14 @@ type Config struct {
 	// using the other one cannot open the channel; SignAndEncrypt and the
 	// other policies are not affected.
 	ECCSignLegacyKeyLength bool
+}
+
+// checkPolicy refuses an obsolete security policy that is not allowed.
+func (c *Config) checkPolicy(policyURI string) error {
+	if ua.IsObsoleteSecurityPolicy(policyURI) && !slices.Contains(c.ObsoleteSecurityPolicies, policyURI) {
+		return fmt.Errorf("%w: %s", errors.ErrObsoleteSecurityPolicy, policyURI)
+	}
+	return nil
 }
 
 // localKey returns the private key of the application instance certificate,

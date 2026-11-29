@@ -10,6 +10,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -123,8 +124,8 @@ type Client struct {
 	// peer is the PeerCertificate of the channel it names, recorded when
 	// the client validated it (PeerCertificate).
 	peer atomic.Pointer[channelPeer]
-	// trustMu keeps SetTrustList out between the check of a server
-	// certificate and the recording of its peer.
+	// trustMu keeps SetTrustList from replacing the trust list between the
+	// check of a server certificate and the recording of its result.
 	trustMu sync.RWMutex
 
 	// sechanErr receives the errors of the current secure channel. Every
@@ -280,7 +281,13 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := cfg.applyDefaultCertificate(); err != nil {
+		return nil, err
+	}
 	if err := cfg.checkMessageSecurity(endpoint); err != nil {
+		return nil, err
+	}
+	if err := cfg.checkObsoletePolicies(); err != nil {
 		return nil, err
 	}
 	// Propagate logger to sub-components.
@@ -305,6 +312,9 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		stateFunc:    cfg.stateFunc,
 		recoveryFunc: cfg.recoveryFunc,
 	}
+	// The certificate of the server is validated again whenever the
+	// SecurityToken is renewed (OPC 10000-4 §6.1.7).
+	cfg.sechan.RenewalCertificateValidator = c.recheckPeer
 	c.pauseSubscriptions(context.Background())
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
@@ -463,7 +473,10 @@ func (c *Client) monitor(ctx context.Context) {
 		silence = t.C
 	}
 
-	var action reconnectAction
+	var (
+		action  reconnectAction
+		refetch bool // fetch the certificate of the server before the next Dial
+	)
 	for {
 		select {
 		case <-ctx.Done():
@@ -533,25 +546,10 @@ func (c *Client) monitor(ctx context.Context) {
 				// the subscription has been rejected by the server
 				action = transferSubscriptions
 
-			case errors.Is(err, ua.StatusBadCertificateInvalid):
-				// The server certificate may have been rotated. Re-fetch
-				// endpoints to obtain the current certificate before
-				// reconnecting.
-				if eps, epErr := c.refetchEndpoints(ctx); epErr == nil {
-					c.useRefetchedEndpoints(eps)
-					for _, ep := range eps {
-						if ep.SecurityPolicyURI == c.cfg.sechan.SecurityPolicyURI &&
-							ep.SecurityMode == c.cfg.sechan.SecurityMode {
-							c.cfg.sechan.RemoteCertificate = ep.ServerCertificate
-							c.cfg.sechan.Thumbprint = uapolicy.Thumbprint(ep.ServerCertificate)
-							break
-						}
-					}
-				}
-				action = createSecureChannel
-
 			default:
-				// unknown error has occurred
+				// Unknown error has occurred, or a security failure: the
+				// server may have a new certificate.
+				refetch = c.refetchAfter(err)
 				action = createSecureChannel
 			}
 
@@ -605,7 +603,11 @@ func (c *Client) monitor(ctx context.Context) {
 
 						c.cfg.logger.Debug("monitor: trying to recreate secure channel")
 						for {
+							if refetch {
+								c.refetchServerCertificate(ctx)
+							}
 							if err := c.Dial(ctx); err != nil {
+								refetch = c.refetchAfter(err)
 								select {
 								case <-ctx.Done():
 									return
@@ -617,6 +619,7 @@ func (c *Client) monitor(ctx context.Context) {
 							break
 						}
 						c.cfg.logger.Debug("monitor: secure channel recreated")
+						refetch = false
 						action = restoreSession
 
 					case restoreSession:
@@ -877,6 +880,9 @@ func (c *Client) Dial(ctx context.Context) error {
 
 	if c.SecureChannel() != nil {
 		return errors.ErrAlreadyConnected
+	}
+	for _, p := range c.cfg.obsoletePolicies() {
+		c.cfg.logger.Warn("using an obsolete security policy", "policy", p, "endpoint", c.endpointURL)
 	}
 
 	// connMu must not be held while dialing: the dial can take as long as
@@ -1288,7 +1294,8 @@ type PeerCertificate struct {
 	SecurityMode      ua.MessageSecurityMode
 	SecurityPolicyURI string
 	// Verified: the client validated Certificate when it opened the
-	// channel (trust list, validity, key usage, OPC 10000-4 §6.1.3);
+	// channel, renewed its SecurityToken or got a new trust list, whichever
+	// came last (trust list, validity, key usage, OPC 10000-4 §6.1.3);
 	// false with InsecureSkipVerify, for a certificate that is not trusted
 	// but accepted (OnUntrustedCertificate), or without message security.
 	Verified bool
@@ -1307,18 +1314,24 @@ type channelPeer struct {
 // the client has just validated; verified tells whether against its trust
 // list.
 func (c *Client) recordPeer(sc *uasc.SecureChannel, verified bool) {
+	c.peer.Store(&channelPeer{sc: sc, pc: c.peerCertificate(c.cfg.sechan.RemoteCertificate, verified)})
+}
+
+// peerCertificate is the PeerCertificate of a channel to a server with the
+// certificate der.
+func (c *Client) peerCertificate(der []byte, verified bool) PeerCertificate {
 	pc := PeerCertificate{
 		SecurityMode:      c.cfg.sechan.SecurityMode,
 		SecurityPolicyURI: c.cfg.sechan.SecurityPolicyURI,
 	}
 	if pc.SecurityMode != ua.MessageSecurityModeNone && pc.SecurityMode != ua.MessageSecurityModeInvalid {
-		pc.Certificate = slices.Clone(c.cfg.sechan.RemoteCertificate)
+		pc.Certificate = slices.Clone(der)
 		pc.Verified = verified && len(pc.Certificate) > 0
 		if pc.Verified {
 			pc.ApplicationURI = c.cfg.certValidator.serverApplicationURI
 		}
 	}
-	c.peer.Store(&channelPeer{sc: sc, pc: pc})
+	return pc
 }
 
 // PeerCertificate returns the PeerCertificate of the active secure channel
@@ -1509,6 +1522,16 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 			return err
 		}
 
+		// "The Client shall check that the ApplicationUri specified in the
+		// Server Certificate matches the ApplicationUri provided in the
+		// EndpointDescription returned by the CreateSession response. If it
+		// does not match, the Client shall close the Session" (Part 4
+		// §5.7.2.1).
+		if err := c.verifyServerApplicationURI(sc, res); err != nil {
+			mismatch = res.AuthenticationToken
+			return err
+		}
+
 		// "The Client shall verify this list with the list from a
 		// DiscoveryEndpoint if it used a DiscoveryEndpoint to fetch the
 		// EndpointDescriptions" (Part 4 §5.7.2.2): the endpoint the client
@@ -1567,6 +1590,28 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 		_ = sc.SendRequest(ctx, &ua.CloseSessionRequest{DeleteSubscriptions: true}, mismatch, func(ua.Response) error { return nil })
 	}
 	return s, err
+}
+
+// verifyServerApplicationURI compares the ApplicationUri of the server
+// certificate with the one of the endpoints of the CreateSession response
+// that have the security policy and mode of the channel. A client that skips
+// the validation of the server certificate skips this as well.
+func (c *Client) verifyServerApplicationURI(sc *uasc.SecureChannel, res *ua.CreateSessionResponse) error {
+	if sc.SecurityPolicyURI() == ua.SecurityPolicyURINone || c.cfg.certValidator.insecureSkipVerify {
+		return nil
+	}
+	i := slices.IndexFunc(res.ServerEndpoints, func(ep *ua.EndpointDescription) bool {
+		return ep != nil && ep.Server != nil && ep.SecurityPolicyURI == sc.SecurityPolicyURI() && ep.SecurityMode == sc.SecurityMode()
+	})
+	if i < 0 {
+		return nil
+	}
+	uri := res.ServerEndpoints[i].Server.ApplicationURI
+	cert, err := uapolicy.LeafCertificate(res.ServerCertificate)
+	if err == nil && slices.ContainsFunc(cert.URIs, func(u *url.URL) bool { return u.String() == uri }) {
+		return nil
+	}
+	return fmt.Errorf("opcua: the server certificate is not for the ApplicationUri %q of the endpoint of CreateSession: %w", uri, ua.StatusBadCertificateURIInvalid)
 }
 
 // verifyServerEndpoints compares the endpoint ep the client was configured

@@ -35,7 +35,33 @@ Every Mandatory Property of the ServerCapabilities (OPC 10000-5 §6.3.2) has a
 value. `WithServerProfiles(uris...)` sets the ServerProfileArray, the URIs of
 the OPC 10000-7 Profiles the server supports in its configuration. Without the
 option the array holds the Profiles whose mandatory ConformanceUnits the
-inventory in [profiles.md](profiles.md) evidences; none is yet, so it is empty.
+inventory in [profiles.md](profiles.md) evidences and the configuration
+provides: Micro Embedded Device 2025 Server, or nothing. What the
+configuration decides:
+
+| ConformanceUnit | Provided with |
+|---|---|
+| Protocol UA TCP | an opc.tcp endpoint |
+| UA Secure Conversation | an opc.tcp or opc.wss endpoint |
+| Security Default ApplicationInstance Certificate | a certificate and a SecurityPolicy other than None |
+| Session Multiple | parallel sessions (`WithParallelSessions`) and at least 2 sessions (`WithMaxSessions`) |
+| View Basic 2 | at least 1 continuation point per session (`WithMaxBrowseContinuationPoints`) |
+| Attribute Read, Attribute Write Values | MaxNodesPerRead and MaxNodesPerWrite other than 1 (`WithOperationLimits`; 0 is no limit) |
+| Subscription Publish Basic | at least 2 queued Publish requests per session (with the default or any `WithMaxSubscriptionsPerSession`) |
+| Monitor Items 2 | at least 2 monitored items per subscription, per session and in all (`WithMaxMonitoredItems…`) |
+| Base Info SemanticChange Bit | model change events (`WithModelChangeEvents`) |
+
+The minimums are those of the texts of the units, for one session or
+subscription alone: a limit over all sessions is not a reservation for each.
+ServerCapabilities.ConformanceUnits (Optional) lists the evidenced units,
+mandatory or optional, that the configuration provides, as QualifiedNames of
+namespace 0. The optional ones that depend on it: Security ECC Policy (an
+enabled curve25519 or nistP256 policy with a certificate), Security Role
+Server Authorization (an `RBACAccessController`), Session Change User (users
+can log on) and Security – No Application Authentication (message security,
+users, no Anonymous and no client certificate validation).
+`WithConformanceUnits(units...)` replaces the list. The two options are
+independent; nothing is certified by the OPC Foundation.
 `WithLocaleIDs(locales...)` sets the LocaleIdArray, `["en"]` by default, the
 locale of the texts the server writes. MinSupportedSampleRate is 0 (a sampling
 interval of 0 is exception-based sampling), MaxHistoryContinuationPoints is 0
@@ -305,6 +331,7 @@ This creates a server with:
 | `WithAuditing(enabled)`, `WithAlarmClock(clock)` | Audit events of the condition methods and of the GDS; the clock of the alarm timers ([Alarms and Conditions](#alarms-and-conditions)) |
 | `WithPushManagement(pm)` | ServerConfiguration push model ([Certificate Management](#certificate-management-push-model)) |
 | `WithPubSub(cfg, opts...)` | PubSub runtime with the PublishSubscribe information model ([PubSub](pubsub.md)) |
+| `Server.EnableSecurityKeyService(ks, opts...)`, `Server.EnableSecurityKeyPush(rings, opts...)` | Security Key Service of SecurityGroups and their folders, with `SKSKeyPusher(p)` its push targets too; target of the keys an SKS of the SecurityKeyServices pushes, those of the PubSub runtime of the server or of `SKSConfiguration(f)` ([PubSub security](pubsub.md#security)) |
 | `WithPubSubStore(st)` | Persist the PubSub configuration ([PubSub configuration persistence](#pubsub-configuration-persistence)) |
 
 The full list is in [API.md](../API.md#server-configuration-options).
@@ -845,15 +872,23 @@ The contracts are those of FileType and FileDirectoryType, of
 RoleSetType and RoleType (OPC 10000-18), of ServerType (OPC 10000-5 §9),
 of TrustListType and ServerConfigurationType (OPC 10000-12 §7.8.2,
 §7.10), and of PubSubConfigurationType, PubSubKeyServiceType,
-SecurityGroupFolderType, PubSubKeyPushTargetType,
+SecurityGroupType, SecurityGroupFolderType, PubSubKeyPushTargetType,
 PubSubKeyPushTargetFolderType, PublishSubscribeType, DataSetFolderType,
 PubSubConnectionType, WriterGroupType, ReaderGroupType, PubSubStatusType
-and PubSubDiagnosticsType (OPC 10000-14 §9.1.3.7, §8.3, §8.5, §8.6, §8.7,
-§9.1.3, §9.1.4.5, §9.1.5, §9.1.6, §9.1.10, §9.1.11); the families are
-chosen in `cmd/methods/config.go`. The TrustList, push certificate
-management, PubSubConfiguration, PubSub configuration model and SKS Methods
-of the server (SetSecurityKeys of `EnableSecurityKeyPush` among them) use
-them.
+and PubSubDiagnosticsType (OPC 10000-14 §9.1.3.7, §8.3 to §8.7,
+§9.1.3, §9.1.4.5, §9.1.5, §9.1.6, §9.1.10, §9.1.11), and of ConditionType,
+DialogConditionType, AcknowledgeableConditionType, AlarmConditionType,
+ShelvedStateMachineType and AlarmMetricsType (OPC 10000-9 §5.5, §5.6, §5.7,
+§5.8, §9.4); the families are chosen in `cmd/methods/config.go`. The
+TrustList, push certificate management, PubSubConfiguration, PubSub
+configuration model, SKS (SetSecurityKeys of `EnableSecurityKeyPush` and the
+push targets of `SKSKeyPusher` among them) and alarm Methods of the server
+use them.
+
+`Method.Events` has the EventTypes of the AlwaysGeneratesEvent references of
+a Method, "the types of Events Methods have to generate on each Method call"
+(OPC 10000-3 §7.16); of the Methods above only those of OPC 10000-9 have
+such references.
 
 The contracts of Methods of another namespace are in a package of their
 own, generated from that namespace's NodeSet read with the one of
@@ -1200,24 +1235,25 @@ Clients call the standard methods through the Call service, so the
 | Method | Part 9 | Refusals |
 |---|---|---|
 | Enable / Disable | §5.5.4, §5.5.5 | Bad_ConditionAlreadyEnabled / Bad_ConditionAlreadyDisabled |
-| AddComment | §5.5.6 | Bad_EventIdUnknown, Bad_ConditionDisabled |
+| AddComment | §5.5.6 | Bad_EventIdUnknown, Bad_ConditionDisabled, Bad_InvalidArgument (a NULL Comment, with Bad_OutOfRange in its inputArgumentResult; an empty text with a locale resets the Comment) |
 | Acknowledge / Confirm | §5.7.3, §5.7.4 | Bad_EventIdUnknown (EventId not one of the condition's recent events), Bad_ConditionBranchAlreadyAcked / Bad_ConditionBranchAlreadyConfirmed, Bad_ConditionDisabled |
-| TimedShelve / OneShotShelve / Unshelve (and `*2`) | §5.8.10 | Bad_ConditionAlreadyShelved, Bad_ConditionNotShelved, Bad_ShelvingTimeOutOfRange |
-| Suppress / Unsuppress (and `*2`) | §5.8 | Bad_ConditionDisabled; only with `Suppressible` |
-| RemoveFromService / PlaceInService (and `*2`) | §5.8 | Bad_ConditionDisabled; only with `Serviceable` |
-| Silence | §5.8 | Bad_ConditionDisabled; only with `Silenceable` |
-| Reset / Reset2 | §5.8 | Bad_InvalidState (the alarm is still active), Bad_ConditionDisabled; only with `Latching` |
+| TimedShelve / OneShotShelve / Unshelve (and `*2`) | §5.8.17.2 to §5.8.17.7 | Bad_ConditionAlreadyShelved, Bad_ConditionNotShelved, Bad_ShelvingTimeOutOfRange; the ObjectId is the ShelvingState or the ConditionId |
+| Suppress / Unsuppress (and `*2`) | §5.8.8 to §5.8.11 | Bad_ConditionDisabled; only with `Suppressible` |
+| RemoveFromService / PlaceInService (and `*2`) | §5.8.12 to §5.8.15 | Bad_ConditionDisabled; only with `Serviceable` |
+| Silence | §5.8.7 | Bad_ConditionDisabled; only with `Silenceable` |
+| Reset / Reset2 | §5.8.5, §5.8.6 | Bad_InvalidState (the alarm is not latched, is active, or is to be acknowledged or confirmed), Bad_ConditionDisabled; only with `Latching` |
 | Respond / Respond2 | §5.6.3, §5.6.4 | Bad_DialogNotActive, Bad_DialogResponseInvalid, Bad_ConditionDisabled |
-| GetGroupMemberships | §5.8 | every alarm; returns the alarm groups that list it |
-| ConditionRefresh / ConditionRefresh2 | §5.5.7, §5.5.8 | Bad_SubscriptionIdInvalid (not a subscription of the caller's session), Bad_MonitoredItemIdInvalid, Bad_RefreshInProgress |
+| GetGroupMemberships | §5.8.16 | every alarm; returns the alarm groups that list it |
+| ConditionRefresh / ConditionRefresh2 | §5.5.7, §5.5.8 | Bad_SubscriptionIdInvalid (no such subscription), Bad_UserAccessDenied (a subscription of another session), Bad_NothingToDo (ConditionRefresh of a subscription without event items), Bad_MonitoredItemIdInvalid, Bad_RefreshInProgress |
 
 A method that is not configured for the condition answers Bad_MethodInvalid.
 A call for the state the alarm is already in (Suppress of a suppressed alarm)
 is Good and reports no event. The `*2` variants take a trailing Comment that
 sets the Comment of the condition.
 
-The method sets Comment (a null comment keeps it, except for AddComment) and
-ClientUserId (the user name, the certificate subject, `IssuedToken` or
+An argument of the wrong type is Bad_InvalidArgument with
+inputArgumentResults. The method sets Comment (a null comment keeps it; for
+AddComment it is an error) and ClientUserId (the user name, the certificate subject, `IssuedToken` or
 `Anonymous`). Retain follows the state: an acknowledgeable condition is
 retained while it is unacknowledged or (if confirmable) unconfirmed, an
 alarm also while it is active; a disabled condition is not retained, reports
@@ -1284,8 +1320,9 @@ GetGroupMemberships returns the groups of an alarm.
 **Audit events.** With `server.WithAuditing(true)` (or `SetAuditing`, which
 also sets Server/Auditing) every call of a condition method reports an
 AuditConditionEventType subtype (Enable, Comment, Acknowledge, Confirm,
-Respond, Shelving, Suppression, OutOfService, Silence, Reset), also for a
-refused call, with ActionTimeStamp, Status, ServerId, ClientAuditEntryId (the
+Respond, Shelving, Suppression, OutOfService, Silence, Reset; the target of
+the AlwaysGeneratesEvent reference of the Method), also for a call the Method
+refuses, with ActionTimeStamp, Status, ServerId, ClientAuditEntryId (the
 request header's AuditEntryId), ClientUserId, MethodId, StatusCodeId,
 InputArguments and OutputArguments. An access controller that implements
 `EventAccessController` decides who receives them: the
@@ -1811,7 +1848,8 @@ nor, beyond `RegisterRequestTimeout` (10 seconds), `Close`.
 
 The channel to the discovery server is secured with the server's own
 certificate, using the endpoint with the highest security level the discovery
-server offers. `RegisterSecurity` pins policy and mode, `RegisterInsecure`
+server offers. An obsolete policy (Basic128Rsa15, Basic256) needs
+`RegisterObsoleteSecurityPolicies`. `RegisterSecurity` pins policy and mode, `RegisterInsecure`
 allows a channel without security (needed for a server without a
 certificate), and `RegisterCertificateValidator` decides whether the discovery
 server's certificate is trusted. `RegisterEventHandler` reports every attempt.
@@ -1912,11 +1950,11 @@ srv, _ := server.New(
 
 | Behaviour | Detail |
 |-----------|--------|
-| Validation | New channels and sessions validate the client application certificate against the trust list (Part 4 §6.1.3): a chain to a trusted certificate, issuer certificates as intermediates, CRLs of the CAs (`Bad_CertificateRevoked`, `Bad_CertificateIssuerRevoked`). It replaces `WithClientCertificateTrustList` (`New` refuses both) |
+| Validation | New channels and sessions, and every renewal of a SecurityToken (Part 4 §6.1.7), validate the client application certificate against the trust list (Part 4 §6.1.3): a chain to a trusted certificate, issuer certificates as intermediates, CRLs of the CAs (`Bad_CertificateRevoked`, `Bad_CertificateIssuerRevoked`). It replaces `WithClientCertificateTrustList` (`New` refuses both) |
 | Trust list input | CloseAndUpdate decodes the TrustListDataType exactly; every certificate and CRL must parse, a CRL must be signed by a CA of the lists; at most 1024 entries and `MaxTrustListSize` bytes (default 1 MiB; `Bad_EncodingLimitsExceeded` beyond) |
 | Transactions | AddCertificate, RemoveCertificate, CloseAndUpdate and UpdateCertificate collect their changes in a transaction of the calling session (Part 12 §7.10.2); they take effect at ApplyChanges, CancelChanges drops them, another session gets `Bad_TransactionPending` for a change and `Bad_SessionIdInvalid` for ApplyChanges and CancelChanges (§7.10.9, §7.10.11). Without an active transaction ApplyChanges and CancelChanges are `Bad_NothingToDo`, and ApplyChanges is `Bad_InvalidState` while a TrustList is open for writing: nothing is applied, and it can be called again once the TrustList is closed (§7.10.9). The end of the session cancels its transaction at once and discards the pending changes (§7.10.2, §7.10.9), with the handles of its TrustList files and what they hold without CloseAndUpdate. An ApplyChanges that fails (a certificate to delete that is in use, a `Store` that cannot write) applies nothing and discards the transaction: "If any errors are found then all changes are discarded" (§7.10.2). `ApplyImmediately` applies every change when its method returns |
 | UpdateCertificate | Replaces the certificate of its group and type: an application instance certificate (RSA, ECDSA on NIST and Brainpool curves, Ed25519, Ed448) or the HTTPS certificate of the DefaultHttpsGroup. The key is the one of the last CreateSigningRequest or CreateSelfSignedCertificate, the current key, or a `PEM` or `PFX` (PKCS #12, password from `PFXPassword`; a wrong one is `Bad_SecurityChecksFailed`) private key. The certificate must carry the server's ApplicationUri and be issued by one of the issuer certificates when they are given |
-| After ApplyChanges | New channels and the endpoints use the new certificate, new TLS handshakes the new HTTPS certificate; channels and connections already open keep theirs and keep working |
+| After ApplyChanges | New channels and the endpoints use the new certificate, new TLS handshakes the new HTTPS certificate; channels and connections already open keep theirs and keep working. A channel whose client certificate the new application trust list does not accept is closed once its requests, ApplyChanges among them, are answered (Part 12 §7.10.9; ResetToServerDefaults does the same); its session can be activated again on a channel that is accepted |
 | CreateSigningRequest | PKCS #10 for the current key or, with `regeneratePrivateKey`, a new key of the certificate type: RSA (2048, 3072 or 4096 bits), ECDSA P-256 / P-384, brainpoolP256r1 / brainpoolP384r1, Ed25519 or Ed448 (nonce of at least 32 bytes) |
 | CreateSelfSignedCertificate | A new key and a self-signed certificate for a group and type (subject, DNS names and IP addresses default to those of the current certificate, 365 days by default, the ApplicationUri as SAN); it takes effect at ApplyChanges |
 | DeleteCertificate | Removes the certificate of a group and type at ApplyChanges (Part 12 1.05 §7.10); `Bad_InvalidState` if there is none, counting the transaction. ApplyChanges refuses (`Bad_InvalidState`, in the TransactionDiagnostics, and discards the transaction) to delete the certificate the endpoints advertise, or the HTTPS certificate while there are opc.https / opc.wss endpoints. A deleted type stays in CertificateTypes: CreateSigningRequest with a new key, UpdateCertificate or CreateSelfSignedCertificate fill it again, also in the same transaction. A `CertificateDeleteStore` persists deletions |

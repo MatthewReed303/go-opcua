@@ -213,6 +213,8 @@ It differs from ua.SelectEndpoint, which looks at the security level alone, in w
   - secured endpoints whose policy does not fit the key of the certificate: a server that offers RSA and ECC endpoints ranks the ECC ones highest, but a client with an RSA certificate cannot use them (and a client with an ECC certificate cannot use the RSA ones),
   - all secured endpoints if certificate is empty.
 
+Without a policy, an endpoint with an obsolete policy (Basic128Rsa15, Basic256: ua.IsObsoleteSecurityPolicy) is not selected, nor is one with a weaker mode in its place: when the server ranks such an endpoint before every endpoint with as strong a mode, the error wraps errors.ErrNoMatchingEndpoint and errors.ErrObsoleteSecurityPolicy. With the name of an obsolete policy its endpoint is returned; the client then needs [AllowObsoleteSecurityPolicies](#func-allowobsoletesecuritypolicies).
+
 certificate is the DER encoded application instance certificate of the client, as given to the Certificate option.
 
 A server with opc.wss or opc.https endpoints next to opc.tcp ones returns all of them when the URL of the GetEndpoints request matches none exactly. SelectEndpoint then keeps to the opc.tcp endpoints, the transport of a client that has not asked for another one; with no opc.tcp endpoint in the list, every transport is considered, the UA Binary mappings before the UA JSON ones (wss-uajson, https-uajson), which a client uses only when asked to. SelectEndpointForTransport selects among the endpoints of one transport.
@@ -372,8 +374,8 @@ type Client struct {
 	// peer is the PeerCertificate of the channel it names, recorded when
 	// the client validated it (PeerCertificate).
 
-	// trustMu keeps SetTrustList out between the check of a server
-	// certificate and the recording of its peer.
+	// trustMu keeps SetTrustList from replacing the trust list between the
+	// check of a server certificate and the recording of its result.
 
 	// sechanErr receives the errors of the current secure channel. Every
 	// secure channel gets its own channel (see Dial) so that an error of a
@@ -525,7 +527,7 @@ See Part 4, 5.6.3.
 func (c *Client) AddComment(ctx context.Context, conditionID *ua.NodeID, eventID []byte, comment string) error
 ```
 
-AddComment sets the Comment of the condition (Part 9 §5.5.6).
+AddComment sets the Comment of the condition (Part 9 §5.5.6). An empty comment is refused (ua.StatusBadInvalidArgument): "To reset the Comment an empty text with a locale shall be provided".
 
 #### func (Client) AddNodes
 
@@ -728,7 +730,7 @@ Dial establishes a secure channel.
 func (c *Client) DisableCondition(ctx context.Context, conditionID *ua.NodeID) error
 ```
 
-DisableCondition disables a condition (Part 9 §5.5.5).
+DisableCondition disables a condition (Part 9 §5.5.4).
 
 #### func (Client) DynamicTypes
 
@@ -750,7 +752,7 @@ after [Client.LoadDataTypes](#func-client-loaddatatypes) resolved dataTypeID. Th
 func (c *Client) EnableCondition(ctx context.Context, conditionID *ua.NodeID) error
 ```
 
-EnableCondition enables a condition (Part 9 §5.5.4).
+EnableCondition enables a condition (Part 9 §5.5.5).
 
 #### func (Client) FindNamespace
 
@@ -1026,7 +1028,7 @@ Start node: server's Objects folder (i=85). Namespace: each segment specifies it
 func (c *Client) OneShotShelve(ctx context.Context, conditionID *ua.NodeID) error
 ```
 
-OneShotShelve shelves an alarm until it becomes inactive (Part 9 §5.8.10.3).
+OneShotShelve shelves an alarm until it becomes inactive (Part 9 §5.8.17.6).
 
 #### func (Client) OneShotShelve2
 
@@ -1258,7 +1260,7 @@ ResendData calls ResendData (OPC 10000-5 §9.2): the next Publish responses of t
 func (c *Client) Reset(ctx context.Context, conditionID *ua.NodeID) error
 ```
 
-Reset resets a latched alarm (LatchedState) that is no longer active; the server refuses to reset an active alarm (ua.StatusBadInvalidState on a go-opcua server).
+Reset resets a latched alarm (LatchedState, Part 9 §5.8.5) that is no longer active and needs no acknowledgement or confirmation; the server refuses another (ua.StatusBadInvalidState).
 
 #### func (Client) Reset2
 
@@ -1430,7 +1432,9 @@ SetSubscriptionDurable calls SetSubscriptionDurable (OPC 10000-5 §9.3, OPC 1000
 func (c *Client) SetTrustList(tl *ua.TrustListDataType) error
 ```
 
-SetTrustList replaces the list of [TrustList](#func-trustlist), or sets one, for example after reading it from the GDS again. Every validation from now on uses it. When it no longer accepts the server certificate of the current connection, the client closes that connection (OPC 10000-4 §6.1.7: "OPC UA Applications may do additional verifications between SecurityToken renews e.g. if the TrustList is updated from a GDS"); with AutoReconnect it then tries to reconnect, which the server certificate has to pass.
+SetTrustList replaces the list of [TrustList](#func-trustlist), or sets one, for example after reading it from the GDS again. The whole list is replaced at once: every validation uses either the old or the new one, and those from now on the new one, of a new connection and of the renewal of a SecurityToken ("ApplicationInstanceCertificates verification shall be executed every time the SecurityToken is renewed for a SecureChannel", OPC 10000-4 §6.1.7).
+
+When it no longer accepts the server certificate of the current connection, the client closes that connection (§6.1.7: "OPC UA Applications may do additional verifications between SecurityToken renews e.g. if the TrustList is updated from a GDS"); with AutoReconnect it then tries to reconnect, which the server certificate has to pass. A renewal that finds the certificate no longer valid does the same.
 
 The current list stays when tl is nil or does not parse; the error wraps errors.ErrInvalidSecurityConfig.
 
@@ -1509,7 +1513,7 @@ Suppress2 is Suppress with a Comment, which becomes the Comment of the condition
 func (c *Client) TimedShelve(ctx context.Context, conditionID *ua.NodeID, d time.Duration) error
 ```
 
-TimedShelve shelves an alarm for d (Part 9 §5.8.10.4).
+TimedShelve shelves an alarm for d (Part 9 §5.8.17.4).
 
 #### func (Client) TimedShelve2
 
@@ -1555,7 +1559,7 @@ Part 4, Section 5.8.6.
 func (c *Client) Unshelve(ctx context.Context, conditionID *ua.NodeID) error
 ```
 
-Unshelve unshelves an alarm (Part 9 §5.8.10.2).
+Unshelve unshelves an alarm (Part 9 §5.8.17.2).
 
 #### func (Client) Unshelve2
 
@@ -1797,6 +1801,9 @@ type Config struct {
 
 	// keepAlive is the SessionKeepAlive interval (0: half the revised
 	// session timeout), and keepAliveOff is set by SessionKeepAlive(0).
+
+	// applicationURI is the URI of the ApplicationURI option, and
+	// defaultCert the files of WithDefaultCertificate.
 
 	// maxPublishRequests is the MaxPublishRequests bound, 0 for
 	// DefaultMaxPublishRequests.
@@ -2198,6 +2205,16 @@ type Option func(*Config) error
 
 Option is an option function type to modify the configuration.
 
+#### func AllowObsoleteSecurityPolicies
+
+```go
+func AllowObsoleteSecurityPolicies(policies ...string) Option
+```
+
+AllowObsoleteSecurityPolicies lets the client use the given obsolete security policies: ua.SecurityPolicyURIBasic128Rsa15, ua.SecurityPolicyURIBasic256, or their short names. "Obsolete Security Policies shall not be enabled / usable without administrative intervention" (ConformanceUnit Security Policy Required): without this option a client refuses them with errors.ErrObsoleteSecurityPolicy, for the SecureChannel and for the user identity token, however they were chosen ([SecurityPolicy](#func-securitypolicy), [SecurityFromEndpoint](#func-securityfromendpoint), [AuthPolicyID](#func-authpolicyid)).
+
+Each policy is allowed on its own. The option only allows: it does not change which endpoint [SelectEndpoint](#func-selectendpoint) chooses without the name of a policy, and the server certificate is validated as with any other policy. The client logs at Warn when it uses one. Give it only for servers, such as controllers without newer firmware, that offer nothing better.
+
 #### func ApplicationName
 
 ```go
@@ -2462,7 +2479,7 @@ The client supplies "a sufficient number of Publish requests to the Server so th
 func OnUntrustedCertificate(h UntrustedCertificateHandler) Option
 ```
 
-OnUntrustedCertificate makes h decide about the server certificates the trust list does not contain, which the client otherwise refuses: an application can ask its user, or compare with a pinned certificate. h is called when a SecureChannel is opened, on a reconnect too, and for the certificate of the CreateSession response, only with a certificate that is otherwise valid (OPC 10000-4 §6.1.3 Table 100):
+OnUntrustedCertificate makes h decide about the server certificates the trust list does not contain, which the client otherwise refuses: an application can ask its user, or compare with a pinned certificate. h is called when a SecureChannel is opened, on a reconnect too, when its SecurityToken is renewed (by default every 45 minutes, see [Lifetime](#func-lifetime)), by [Client.SetTrustList](#func-client-settrustlist), and for the certificate of the CreateSession response, only with a certificate that is otherwise valid (OPC 10000-4 §6.1.3 Table 100):
 
   - its chain is complete, up to a self-signed certificate, with valid signatures, and nothing in it has expired;
   - nothing in it is revoked by the list of [TrustList](#func-trustlist), if there is one, or misses a revocation list that [TrustListValidation](#func-trustlistvalidation) does not excuse;
@@ -2470,7 +2487,7 @@ OnUntrustedCertificate makes h decide about the server certificates the trust li
   - one of its host names is the host of the endpoint URL;
   - its URI is the ApplicationUri of the server, which must be known from [SecurityFromEndpoint](#func-securityfromendpoint).
 
-The client logs an accepted certificate at Warn, and its [PeerCertificate](#type-peercertificate) is not Verified. A refusal wraps the error of h and Bad\_CertificateUntrusted. h must be safe for concurrent use and must not call the Client.
+The client logs an accepted certificate at Warn, and its [PeerCertificate](#type-peercertificate) is not Verified. A refusal wraps the error of h and Bad\_CertificateUntrusted. h must be safe for concurrent use and must not call the Client. While it decides about a renewal the connection goes on with the SecurityToken in use, which has a quarter of its lifetime left.
 
 #### func PrivateKey
 
@@ -2749,6 +2766,20 @@ func WithConnStateHandler(h func(ConnState)) Option
 
 WithConnStateHandler sets a callback for receiving client connection state changes.
 
+#### func WithDefaultCertificate
+
+```go
+func WithDefaultCertificate(certFile, keyFile string) Option
+```
+
+WithDefaultCertificate gives the client a default ApplicationInstanceCertificate (ConformanceUnit Security Default ApplicationInstance Certificate, OPC 10000-7): the certificate and RSA private key in the files certFile and keyFile, which [NewClient](#func-newclient) creates when neither exists. The files are the identity of the application: keep them, and give every client of the application the same ones.
+
+The certificate NewClient creates is a self-signed one as OPC 10000-6 §6.2.2 (Table 50) describes it: X.509 v3, the ApplicationName as CommonName (no Organization, which Table 50 recommends to be the one that operates the client), the ApplicationUri as its only URI subjectAltName and the host name of the machine as dNSName; keyUsage digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and, for a self-signed certificate, keyCertSign; extendedKeyUsage clientAuth; basicConstraints with cA FALSE; subject and authority key identifiers. The key has 2048 bits, which every RSA SecurityPolicy accepts, and the certificate is valid for 365 days. The ApplicationUri is that of the [ApplicationURI](#func-applicationuri) option, else "urn:\<host name>:\<ApplicationName>" as a URN of RFC 8141 (without [ApplicationName](#func-applicationname) "urn:\<host name>:otfabric:opcua:client"). Both files are PEM encoded; the key file (PKCS #8) is written with mode 0600, and missing directories with mode 0700.
+
+When the files exist, NewClient reads them: a PEM or DER certificate and a key that uapolicy.ParsePrivateKey reads. It fails when only one of them exists, when the key does not belong to the certificate, when the certificate is not valid now (its validity period, OPC 10000-4 §6.1.3 Table 100) or when its URI is not the ApplicationUri of the ApplicationURI option (OPC 10000-6 §6.2.2); it does not replace them. Delete both to have new ones created.
+
+A client configured with a certificate or key ([Certificate](#func-certificate), [CertificateFile](#func-certificatefile), [PrivateKey](#func-privatekey), [PrivateKeySigner](#func-privatekeysigner), [PrivateKeyFile](#func-privatekeyfile)) uses that one, whatever the order of the options: the default is neither read nor created. A server trusts a self-signed certificate only when it is added to the server's trust list (docs/security.md).
+
 #### func WithLogger
 
 ```go
@@ -2803,7 +2834,8 @@ type PeerCertificate struct {
 	SecurityMode      ua.MessageSecurityMode
 	SecurityPolicyURI string
 	// Verified: the client validated Certificate when it opened the
-	// channel (trust list, validity, key usage, OPC 10000-4 §6.1.3);
+	// channel, renewed its SecurityToken or got a new trust list, whichever
+	// came last (trust list, validity, key usage, OPC 10000-4 §6.1.3);
 	// false with InsecureSkipVerify, for a certificate that is not trusted
 	// but accepted (OnUntrustedCertificate), or without message security.
 	Verified bool

@@ -485,15 +485,17 @@ if _, err := c.Read(ctx, req); err != nil {
 | `SessionTimeout(d)` | Session timeout duration |
 | `SessionKeepAlive(d)` | Idle time after which the client sends a keep-alive Read (default: half the revised session timeout; `0` turns it off), see [Session keep-alive](#session-keep-alive) |
 | `ApplicationURI(uri)` | Application URI (auto-read from cert if provided) |
+| `WithDefaultCertificate(certFile, keyFile)` | Certificate and key from these files, created on the first start ([security.md](security.md#default-certificate)) |
 | `ApplicationName(name)` | Application name |
 | `WithConnStateHandler(fn)` | Connection state change callback |
 | `SecurityFromEndpoint(ep, auth)` | Auto-configure from discovered endpoint |
 | `DiscoveredEndpoints(eps)` | The endpoint list the endpoint was selected from, compared with the CreateSession response ([security guide](security.md#auto-detection)) |
 | `InsecureSkipDiscoveredEndpointsCheck()` | Do not compare the discovered endpoint list with the CreateSession response |
+| `AllowObsoleteSecurityPolicies(policies...)` | Allow Basic128Rsa15 or Basic256, each by name; refused without it |
 | `InsecureNoSecurity()` | Connect without message security; required for policy None over opc.tcp (INSECURE) |
 | `InsecureSkipVerify()` | Skip server certificate validation (INSECURE, dev only) |
 | `TrustedCertificates(certs...)` | Add CA/self-signed certs to trust pool |
-| `TrustList(tl)` | Validate server certificates against a whole trust list with its revocation lists ([security guide](security.md#trust-list-with-revocation-client)); `Client.SetTrustList` replaces it |
+| `TrustList(tl)` | Validate server certificates against a whole trust list with its revocation lists ([security guide](security.md#trust-list-with-revocation-client)), for new connections and at every renewal of the SecurityToken; `Client.SetTrustList` replaces it |
 | `TrustListValidation(o)` | Suppress a missing revocation list of the `TrustList` |
 | `OnUntrustedCertificate(h)` | Decide about a valid server certificate that is not trusted ([security guide](security.md#unknown-server-certificates)) |
 | `InsecureAcceptAnyValidCertificate()` | Accept every valid server certificate, trusted or not (INSECURE) |
@@ -1192,13 +1194,13 @@ for msg := range ch {
 | Helper | Part 9 |
 |---|---|
 | `Acknowledge`, `Confirm` (conditionID, eventID, comment) | §5.7.3, §5.7.4 |
-| `AddComment` (conditionID, eventID, comment) | §5.5.6 |
+| `AddComment` (conditionID, eventID, comment; the server refuses an empty comment) | §5.5.6 |
 | `EnableCondition`, `DisableCondition` | §5.5.4, §5.5.5 |
-| `TimedShelve` (duration), `OneShotShelve`, `Unshelve`; `TimedShelve2`, `OneShotShelve2`, `Unshelve2` (with a comment) | §5.8.10 |
+| `TimedShelve` (duration), `OneShotShelve`, `Unshelve`; `TimedShelve2`, `OneShotShelve2`, `Unshelve2` (with a comment) | §5.8.17 |
 | `Suppress`, `Unsuppress`, `RemoveFromService`, `PlaceInService`, `Silence`, `Reset`; `Suppress2`, `Unsuppress2`, `RemoveFromService2`, `PlaceInService2`, `Reset2` (with a comment) | §5.8 |
 | `Respond` (selectedResponse), `Respond2` (selectedResponse, comment) of a dialog | §5.6.3, §5.6.4 |
-| `GetGroupMemberships` (the alarm groups of an alarm) | §5.8 |
-| `ReadAlarmMetrics`, `ResetAlarmMetrics` (an AlarmMetricsType object) | §8.5 |
+| `GetGroupMemberships` (the alarm groups of an alarm) | §5.8.16 |
+| `ReadAlarmMetrics`, `ResetAlarmMetrics` (an AlarmMetricsType object) | §9.4 |
 | `ConditionRefresh`, `ConditionRefresh2` (Client: server ids; Subscription: its own ids) | §5.5.7, §5.5.8 |
 
 A refused call returns its StatusCode as the error (`errors.Is(err,
@@ -1340,7 +1342,7 @@ result, err := c.Call(ctx, req)
 Package `uamethod` has generated contracts of Methods of namespace 0
 (FileType, FileDirectoryType, RoleSetType, RoleType, ServerType,
 TrustListType, ServerConfigurationType, PubSubConfigurationType,
-PubSubKeyServiceType, SecurityGroupFolderType, PubSubKeyPushTargetType,
+PubSubKeyServiceType, SecurityGroupType, SecurityGroupFolderType, PubSubKeyPushTargetType,
 PubSubKeyPushTargetFolderType, PublishSubscribeType, DataSetFolderType,
 PubSubConnectionType, WriterGroupType, ReaderGroupType, PubSubStatusType
 and PubSubDiagnosticsType; the `gds`, `pubsub/remote`, `pubsub/sks` and
@@ -1462,6 +1464,12 @@ c, _ := opcua.NewClient("opc.tcp://server:4840",
 | `Connected` | Active session, ready for operations |
 | `Disconnected` | Lost connection, also a [session keep-alive](#session-keep-alive) without response (auto-reconnect will trigger) |
 | `Reconnecting` | Recovery in progress |
+
+The client closes a connection whose server certificate it no longer accepts,
+at a renewal of the SecurityToken or by `SetTrustList`. After that, as after
+any security failure, it reads the endpoints of the server before it dials
+again and validates the certificate it finds there (OPC 10000-4 §6.7); see the
+[security guide](security.md#certificates-of-open-connections).
 
 With `AutoReconnect(true)` (default), reconnect runs Transfer → Republish → Recreate
 per subscription. A recreated subscription keeps the publishing mode last set
@@ -1816,6 +1824,11 @@ lists expire, so a client that keeps running pulls the list again:
 tl, err := pc.ReadTrustList(ctx, e.ApplicationID, nil)
 err = client.SetTrustList(tl)    // a connection to a revoked server is closed
 ```
+
+Do this periodically and before a nextUpdate passes: the certificate of the
+server is validated again at every renewal of the SecurityToken, and a list
+that has expired by then ends the connection, also when the GDS cannot be
+reached ([security guide](security.md#certificates-of-open-connections)).
 
 Registering needs the DiscoveryAdmin role and a certificate request the
 CertificateAuthorityAdmin role, or a session of the application itself.

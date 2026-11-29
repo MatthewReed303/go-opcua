@@ -75,6 +75,7 @@ Definitions live in [`errors/sentinel.go`](errors/sentinel.go). Match with `erro
 | `ErrInvalidCertificate` | Certificate cannot be parsed, is not a CERTIFICATE PEM block, or fails validation |
 | `ErrNoMatchingEndpoint` | No endpoint has the requested policy, mode or transport profile |
 | `ErrNoEndpoints` | The endpoint list is empty |
+| `ErrObsoleteSecurityPolicy` | A client, a user identity token or the registration with a discovery server would use Basic128Rsa15 or Basic256 without the opt-in (`AllowObsoleteSecurityPolicies`, `uasc.Config.ObsoleteSecurityPolicies`, `server.RegisterObsoleteSecurityPolicies`) |
 | `ErrInsecureNotAllowed` | No message security without the `InsecureNoSecurity` option |
 
 ### Subscriptions
@@ -143,6 +144,8 @@ Definitions live in [`errors/sentinel.go`](errors/sentinel.go). Match with `erro
 | `pubsub/security.ErrInvalidNonce` | MessageNonce of the wrong length |
 | `pubsub/security.ErrSignature` | `Verify`: the signature does not match |
 | `pubsub/security.ErrNoKeys` | No key for this security token |
+| `pubsub/security.ErrPusherClosed` | A change of a closed `KeyPusher`; wraps `ua.StatusBadInvalidState` |
+| `*pubsub/security.PushTargetError` | `KeyPusher.AddPushTarget`: the invalid arguments of AddPushTarget (`Arguments`); wraps `ua.StatusBadInvalidArgument` |
 | `pubsub/sks.ErrBadResponse` | GetSecurityKeys response without the method's output arguments |
 | `pubsub/sks.ErrEndpoint` | `EndpointDialer.Dial` of an element of SecurityKeyServices that is not a pull SKS: nil, no Server, an ApplicationType other than SERVER, or no DiscoveryUrl or EndpointUrl. The errors of its URLs are joined: GetEndpoints, no SignAndEncrypt endpoint of the SecurityPolicyUri, an ApplicationUri other than the ServerUri (`ua.StatusBadServerURIInvalid`), the client or the connect. `NewPuller` fails without a runtime or a Dial |
 | `pubsub/transport/eth.ErrNotSupported` | `Open` on an OS other than Linux, macOS or FreeBSD; wraps `errors.ErrUnsupported` |

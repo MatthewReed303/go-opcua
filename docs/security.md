@@ -20,6 +20,7 @@ The library handles this automatically. You configure certificates, policies, an
 A client refuses to run without message security unless asked to, and trusts only what it is told to trust:
 
 - **No security is a deliberate opt-in.** `NewClient` returns `errors.ErrInsecureNotAllowed` when the resulting configuration is policy None and mode None, however it was reached (no options, `SecurityPolicy("None")`, or a None endpoint given to `SecurityFromEndpoint`). `opcua.InsecureNoSecurity()` opts in. Policy None stays fully supported, as the specification defines it.
+- **Obsolete security policies are a deliberate opt-in.** A client refuses Basic128Rsa15 and Basic256 with `errors.ErrObsoleteSecurityPolicy`; `opcua.AllowObsoleteSecurityPolicies` allows each by name ([Obsolete Security Policies](#obsolete-security-policies)).
 - **A server offers no security only when asked to.** `Server.Start` returns `errors.ErrInsecureNotAllowed` for a server with no security configured, or with `EnableSecurity("None", …)`; `server.InsecureNoSecurity()` opts in. A secure-only server still answers the discovery services.
 - **Exceptions defined by the specification:** the discovery helpers `GetEndpoints`, `FindServers`, `FindServersOnNetwork` and `DiscoverServers` need no opt-in, and neither do `opc.https` and `opc.wss`, which TLS secures.
 - **A missing server certificate is an error.** With Sign or SignAndEncrypt, a server that presents no certificate is refused (`errors.ErrNoCertificate`).
@@ -51,7 +52,27 @@ The `uapolicy` package implements fourteen security policies:
 
 Everything is implemented with the Go standard library, except ChaCha20-Poly1305, which comes from `golang.org/x/crypto`, Ed448 and X448, which come from `github.com/cloudflare/circl`, and the Brainpool curves, which come from `github.com/ProtonMail/go-crypto` (see [Brainpool and Curve448](#brainpool-and-curve448) for why, and for what that costs).
 
-**Recommendation:** Use `Basic256Sha256` for broad compatibility or `Aes256_Sha256_RsaPss` for maximum security with RSA certificates. Avoid `Basic128Rsa15` and `Basic256` — they are deprecated by the OPC Foundation. Use the ECC policies where the peer supports them and you want forward secrecy and small keys; among them prefer the four with authenticated encryption (AEAD); the first three are the ones current stacks enable by default.
+**Recommendation:** Use `Basic256Sha256` for broad compatibility or `Aes256_Sha256_RsaPss` for maximum security with RSA certificates. `Basic128Rsa15` and `Basic256` are deprecated by the OPC Foundation and need an opt-in ([Obsolete Security Policies](#obsolete-security-policies)). Use the ECC policies where the peer supports them and you want forward secrecy and small keys; among them prefer the four with authenticated encryption (AEAD); the first three are the ones current stacks enable by default.
+
+### Obsolete Security Policies
+
+"Obsolete Security Policies shall not be enabled / usable without administrative intervention" (ConformanceUnit Security Policy Required of the UACore 1.05 Profiles). `Basic128Rsa15` and `Basic256` (`ua.IsObsoleteSecurityPolicy`) stay implemented for servers that offer nothing better, such as controllers without newer firmware, and a client refuses them unless it is told which one to use:
+
+```go
+c, err := opcua.NewClient(ep.EndpointURL,
+    opcua.SecurityFromEndpoint(ep, ua.UserTokenTypeAnonymous),
+    opcua.AllowObsoleteSecurityPolicies(ua.SecurityPolicyURIBasic256), // or "Basic256"
+    // certificate, key and trust as with any other policy
+)
+```
+
+- **Where it applies.** `NewClient` returns `errors.ErrObsoleteSecurityPolicy` when the policy of the SecureChannel or of the user identity token (its UserTokenPolicy, also over a channel with another policy or TLS) is obsolete and not allowed, however it was chosen. The SecureChannel (`uasc.NewSecureChannel`, `NewHTTPSChannel`, `NewHTTPSJSONChannel`, each `Open` and renewal, `EncryptUserPassword`, the user token signatures) checks `uasc.Config.ObsoleteSecurityPolicies` as well, so a reconnect or an application on `uasc` does not go around it. GDS, SKS and UAFX clients take the option with their other client options (`sks.EndpointDialer.Options`, `fxcm.ClientDialer.Options`).
+- **Each policy on its own.** Allowing `Basic256` does not allow `Basic128Rsa15`. The server certificate is validated as with any other policy. The client logs each obsolete policy it uses at Warn when it connects or reconnects.
+- **Endpoint selection.** Without the name of a policy, `opcua.SelectEndpoint`, `SelectEndpointForTransport` and `ua.SelectEndpoint` skip obsolete policies, also with the option, and select no weaker mode (Sign or None) in place of one that the server ranks higher: the error wraps `errors.ErrNoMatchingEndpoint` and `errors.ErrObsoleteSecurityPolicy`. Name the policy to select its endpoint.
+- **User token policies.** `SecurityFromEndpoint` takes the first UserTokenPolicy of the type; one with an obsolete policy gives way to a later one with another policy, but not to None.
+- **Servers.** A server offers the policies of `EnableSecurity`, which is the administrative step. Its registration with a discovery server is a client: `server.RegisterObsoleteSecurityPolicies` allows the policies there.
+
+**Migration from v1.42.** A client of a server with only `Basic128Rsa15` or `Basic256` endpoints fails with `ErrObsoleteSecurityPolicy`: give `AllowObsoleteSecurityPolicies` with the policy of that server, and name the policy where the endpoint is selected.
 
 ### ECC Security Policies
 
@@ -315,17 +336,18 @@ Each policy can operate in three modes:
 
 ## Certificate Generation
 
-OPC-UA requires X.509 certificates for secure communication. A server can create its own default certificate; the library also includes a certificate generator for testing.
+OPC-UA requires X.509 certificates for secure communication. A server or client can create its own default certificate; the library also includes a certificate generator for testing.
 
 ### Default Certificate
 
-`server.WithDefaultCertificate(certFile, keyFile)` gives a server installed
-without a certificate a valid default ApplicationInstanceCertificate
+`server.WithDefaultCertificate(certFile, keyFile)` and
+`opcua.WithDefaultCertificate(certFile, keyFile)` give a server or client
+installed without a certificate a valid default ApplicationInstanceCertificate
 (ConformanceUnit Security Default ApplicationInstance Certificate). On the
-first start `server.New` creates a self-signed certificate with a new
+first start `server.New` or `NewClient` creates a self-signed certificate with a new
 2048-bit RSA key as OPC 10000-6 §6.2.2 (Table 50) describes it, and writes
-both, PEM encoded (the key as PKCS #8 with mode 0600); every later start
-reads them:
+both, PEM encoded (the key as PKCS #8 with mode 0600, missing directories with
+0700); every later start reads them:
 
 ```go
 srv, err := server.New(
@@ -337,16 +359,27 @@ srv, err := server.New(
         "/var/lib/pump/pki/own/private/pump.pem"),
     server.EnableSecurity(ua.SecurityPolicyURIBasic256Sha256, ua.MessageSecurityModeSignAndEncrypt),
 )
+
+c, err := opcua.NewClient(ep.EndpointURL,
+    opcua.SecurityFromEndpoint(ep, ua.UserTokenTypeAnonymous),
+    opcua.TrustList(trustList),
+    opcua.ApplicationName("Historian"),
+    opcua.ApplicationURI("urn:acme:historian"), // optional
+    opcua.WithDefaultCertificate("/var/lib/historian/pki/own/certs/historian.pem",
+        "/var/lib/historian/pki/own/private/historian.pem"),
+)
 ```
 
-- **Subject:** CommonName the `ServerName`, Organization the `ManufacturerName` (Table 50 says the Organization should be the one that operates the server, which the library does not know; a CA-signed certificate can name it)
-- **subjectAltName:** the ApplicationUri (the `ApplicationURI` option, else `urn:<host name>:<ServerName>`), the host names and addresses of the endpoints and the host name of the machine
-- **keyUsage:** digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and keyCertSign (self-signed); **extendedKeyUsage:** serverAuth and clientAuth; **basicConstraints:** cA FALSE; subject and authority key identifiers
-- **Validity:** 365 days. `server.New` fails on a certificate that is not valid now (OPC 10000-4 §6.1.3), on a key that does not belong to it, on one file without the other and on a certificate for another ApplicationUri than the `ApplicationURI` option. It never replaces the files: delete both to have new ones created.
+- **Subject:** CommonName the `ServerName` or `ApplicationName`; Organization the `ManufacturerName` of a server, none for a client (Table 50 says the Organization should be the one that operates the server, which the library does not know; a CA-signed certificate can name it)
+- **subjectAltName:** the ApplicationUri (the `ApplicationURI` option, else `urn:<host name>:<name>` as a URN of RFC 8141: the first label of the host name and the percent-encoded `ServerName` or `ApplicationName`), the host names and addresses of a server's endpoints and the host name of the machine
+- **keyUsage:** digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and keyCertSign (self-signed); **extendedKeyUsage:** serverAuth and clientAuth, for a client clientAuth only; **basicConstraints:** cA FALSE; subject and authority key identifiers
+- **Validity:** 365 days. `server.New` and `NewClient` fail on a certificate that is not valid now (OPC 10000-4 §6.1.3), on a key that does not belong to it, on one file without the other and on a certificate for another ApplicationUri than the `ApplicationURI` option. They never replace the files, so the identity stays the same across restarts and updates: delete both to have new ones created.
 
-A server configured with `Certificate` and `PrivateKey` or `ApplicationIdentity`
-uses that certificate; the default is neither read nor created. Clients trust
-a self-signed certificate only once it is in their trust list; replace it
+A server configured with `Certificate`, `PrivateKey` or `ApplicationIdentity`, and
+a client with a certificate or key option, uses that one; the default is
+neither read nor created. The peer trusts a self-signed certificate only once
+it is in its trust list: copy the certificate file there (the first connection
+of a client is refused and shows it to the server). Replace it
 with a CA-signed certificate for production (push management, below, can do
 that at run time).
 
@@ -467,8 +500,10 @@ GetRejectedList.
 - **The first trust list** must trust the manager's certificate (or its CA),
   or nobody can connect securely to change it.
 - **Changes are transactional**: they take effect at ApplyChanges, so a
-  half-written trust list never validates a channel; channels already open
-  keep their certificate and stay up.
+  half-written trust list never validates a channel. A new application trust
+  list is applied to the open channels too: those whose client certificate it
+  does not accept are closed ([below](#certificates-of-open-connections)).
+  The others stay up, and keep the server certificate they were opened with.
 - **Limits.** CloseAndUpdate checks every certificate and CRL, accepts only
   CRLs signed by a CA of the lists, at most 1024 entries and
   `MaxTrustListSize` bytes.
@@ -574,6 +609,52 @@ SecurityGroups of its sets to an SKS, and AutomationComponents with
 - **Ownership.** The ConnectionManager removes only the SecurityGroups it
   added; one the SKS had before stays. Its record of them is in its Store
   (`sks/` records): protect the Store like its other records.
+
+### PubSub keys pushed by an SKS
+
+`security.KeyPusher` sends the keys of SecurityGroups to the push targets
+they are connected to ([pubsub.md](pubsub.md#push-model); Part 14 §8.6).
+
+- **Who may configure it.** Connecting a SecurityGroup to a push target
+  sends its keys to that Server, so it is as sensitive as GetSecurityKeys.
+  The Methods need at least a signed channel (`Bad_SecurityModeInsufficient`;
+  §8.6.3 to §8.7.3) and the Authorizer of the KeyService: operations
+  `OpConfigurePushTargets`, and `OpConnectSecurityGroup` and
+  `OpDisconnectSecurityGroup` for each SecurityGroup. The default Authorizer
+  allows every user that is not anonymous; use
+  `security.RequireRoles(ua.RoleSecurityKeyServerAdmin.NodeID())`, the Role
+  of §8.8, or an Authorizer of your own. With an `RBACAccessController` the
+  Methods also have the RolePermissions of AddPushTarget
+  (SecurityKeyServerAdmin) on every Object. The same holds for the Methods
+  of SecurityGroups and their folders (§8.4, §8.5; operations
+  `OpAddSecurityGroup`, `OpRemoveSecurityGroup`,
+  `OpConfigureSecurityGroupFolders`, `OpInvalidateKeys`,
+  `OpForceKeyRotation`), which carry no keys and run over a signed channel
+  too. To exclude an application that has the keys, remove its access and
+  call InvalidateKeys ([pubsub.md](pubsub.md#security)).
+- **The target.** `sks.PushDialer` connects over SignAndEncrypt with the
+  SecurityPolicyUri of the target only, and fails with
+  `Bad_ServerUriInvalid` when the endpoint has another ApplicationUri; the
+  client then checks the certificate of the target, its trust and its
+  ApplicationUri, so `Options` must trust the targets and no other Server.
+  AddPushTarget makes the SKS connect to the EndpointUrl it is given.
+- **The identity of the SKS.** With the UserTokenType Anonymous, the default,
+  "authorization is accomplished in this case with the application identity
+  of the SKS" (§8.6.1). A go-opcua target authorizes that with the Role
+  SecurityKeyServerPush (§8.8): `server.WithRoleManagement`, the Role with
+  the Application of the SKS and the Identity Anonymous, and
+  `server.SKSAuthorizer(security.RequireRoles(ua.RoleSecurityKeyServerPush.NodeID()))`;
+  the default Authorizer denies anonymous callers. For another type,
+  `PushDialer.Credentials` gives the identity.
+- **The SKS a target takes keys from** is the application whose ApplicationUri
+  the SecurityKeyServices of the groups and readers with the SecurityGroupId
+  name (§9.1.3.3), compared with the client certificate of the secure
+  channel; another caller is `Bad_UserAccessDenied`, whatever the Authorizer
+  says. A target without a PubSub runtime (`WithPubSub`) and without
+  `server.SKSConfiguration` has no configuration to compare with: there the
+  Authorizer alone decides ([pubsub.md](pubsub.md#pushed-keys)).
+- **The keys** are in no log, event, error or Variable. The copies made for
+  a push are cleared after it.
 
 ## Authentication Modes
 
@@ -738,6 +819,8 @@ The endpoints of `GetEndpoints` come over a channel without security. The Create
 - **The list the endpoint was selected from.** The client compares that list with the endpoints of the response whenever it knows the list:
   - when it is given with `opcua.DiscoveredEndpoints(endpoints)`;
   - by default, when the endpoint given to `SecurityFromEndpoint` is one of the endpoints `opcua.GetEndpoints` or `Client.GetEndpoints` returned (the same pointer, as `SelectEndpoint` returns it, not a copy): the client then compares the whole answer it came in. `DiscoveredEndpoints` takes precedence over that answer.
+
+Both applications also compare the ApplicationUri of the peer with its certificate there (Part 4 §5.7.2.1): the client closes the session of a server whose certificate is not for the ApplicationUri of its endpoint in the response, and the server refuses a `clientDescription` with an ApplicationUri that is not in the client certificate; both report `Bad_CertificateUriInvalid`. Nothing is compared with policy None and, by the client, with `InsecureSkipVerify`.
 
 The two lists differ when an endpoint of one has no endpoint in the other with
 
@@ -957,7 +1040,8 @@ above. The other bits are refused.
 
 `Client.SetTrustList` replaces the list of a running client. If it no longer
 accepts the certificate of the current connection, the client closes the
-connection, and with AutoReconnect connects again once the certificate passes.
+connection, and with AutoReconnect connects again once the certificate passes
+([Certificates of open connections](#certificates-of-open-connections)).
 
 ### Unknown Server Certificates
 
@@ -993,7 +1077,87 @@ s, _ := server.New(
 )
 ```
 
-Untrusted clients receive `BadCertificateUntrusted`.
+Untrusted clients receive `BadCertificateUntrusted`. The validator is called
+again at every renewal of the SecurityToken, see below. `WithPushManagement`
+validates against its trust list, revocation lists included; a CA without a
+revocation list is no error there.
+
+### Certificates of Open Connections
+
+"ApplicationInstanceCertificates verification shall be executed every time the
+SecurityToken is renewed for a SecureChannel" (OPC 10000-4 §6.1.7). Client and
+server do it on opc.tcp and opc.wss: the client validates the server
+certificate before it sends the renewal (at three quarters of the token
+lifetime, 45 minutes by default, `opcua.Lifetime`), the server the client
+certificate before it answers it. It is the validation of a new connection,
+with the current trust list, the current time and the options in force, so a
+certificate, an issuer or (client, `TrustList`) a revocation list that has
+expired, and a certificate that was revoked, end the connection at the next
+renewal. There is no option to leave the check out other than those that
+validate less to begin with (`InsecureSkipVerify`, no server validator).
+
+A certificate that is no longer accepted closes the channel: applications
+"shall never communicate with another application that they do not trust"
+(§6.1.3).
+
+| Event | Client | Server |
+|-------|--------|--------|
+| Renewal of the SecurityToken | Validates the server certificate, with `OnUntrustedCertificate` where set; a refusal closes the connection and no renewal is sent | Validates the client certificate (trust list or `WithClientCertificateValidator`); a refusal sends the Error message, closes the connection and drops the requests that still wait |
+| Trust list replaced | `Client.SetTrustList` validates the current connection and closes it on a refusal | ApplyChanges and ResetToServerDefaults of push management validate every open channel; one that is refused gets the responses to the requests already received (at most 5 s) and is closed. Sessions and subscriptions live on until they time out (OPC 10000-12 §7.10.9: "Servers may close SecureChannels without discarding any Sessions or Subscriptions") |
+| Certificate trusted again, or replaced | With AutoReconnect, connects again, see below | Accepts the next OpenSecureChannel; the session can be activated on it |
+
+A validator of the application (`WithClientCertificateValidator`) that changes
+its mind takes effect for open channels at their next renewal.
+
+**Reconnecting after a security failure.** With AutoReconnect a client that
+closed the connection, or whose connection the server closed for its
+certificate, reconnects every `ReconnectInterval`. "In case of security
+failures, the Client shall use the GetEndpoints Service to fetch the most up
+to date security information from the Server" (§6.7): before each attempt it
+reads the endpoints and takes the certificate of the one with its
+SecurityPolicy and SecurityMode, which a new connection validates in full, as
+the first one. So the client recovers when the server installs a certificate
+it accepts, or when `SetTrustList` gives it a list that accepts the present
+one; until then every attempt fails. With `InsecureSkipVerify` a client takes
+another certificate only when the server answers `Bad_CertificateInvalid`,
+which it does for an OpenSecureChannel made for a certificate it no longer
+has. A client whose own certificate was replaced or revoked needs a new
+`Client` with the new one.
+
+**Operating a trust list with revocation.** The library does not fetch trust
+lists in the background and does not excuse a missing or expired revocation
+list because the GDS cannot be reached: a connection whose revocation status
+becomes unknown ends at the next renewal
+(`Bad_CertificateRevocationUnknown`, `Bad_CertificateIssuerRevocationUnknown`),
+unless `TrustListValidation` suppresses that bit. The application therefore
+
+- reads the trust list from the GDS periodically, well before the first
+  nextUpdate of its lists and at least every `UpdateFrequency` the GDS gives
+  (`gds.PullClient.ReadTrustList`), and passes the whole list to
+  `Client.SetTrustList`, or to the server through push management;
+- replaces it in one call. `SetTrustList` and ApplyChanges swap the whole list
+  at once, so a validation uses either the old or the new one. Pull into a new
+  `ua.TrustListDataType` and do not change one that was passed: a failed pull
+  leaves the current list in use;
+- monitors the nextUpdate of every revocation list, and the validity of the
+  certificates and CAs, and alerts while there is time to reach the GDS:
+
+```go
+for _, der := range slices.Concat(tl.TrustedCrls, tl.IssuerCrls) {
+    crl, err := x509.ParseRevocationList(der)
+    if err != nil || time.Until(crl.NextUpdate) < 24*time.Hour {
+        alert("revocation list expires soon or does not parse", err)
+    }
+}
+```
+
+- after a revocation replaces the certificate (`gds.PullClient.Enroll`, or
+  UpdateCertificate for a server); the peers that see the new one connect
+  again as above.
+
+On opc.https, and on opc.wss with opcua+uajson, TLS protects the connection
+and there is no SecurityToken to renew: the application certificates of a
+session are validated when it is created and activated only.
 
 ### Skipping Validation (Development Only)
 
@@ -1012,7 +1176,8 @@ c, _ := opcua.NewClient(endpoint,
 > **Warning:** `InsecureSkipVerify` disables all certificate validation. The certificate is still parsed for its public key, but trust chain, expiration, and usage are not checked. Never use this in production.
 
 `Client.PeerCertificate` returns the server certificate of the active
-secure channel as the client checked it when it opened that channel: the
+secure channel as the client last checked it (when it opened the channel,
+renewed its SecurityToken or got a new trust list): the
 certificate, the security mode and policy, whether it was validated
 (`Verified`, false with `InsecureSkipVerify`, for an accepted certificate
 that is not trusted, or without message security)
@@ -1255,7 +1420,7 @@ The Query service set is off by default (`Bad_ServiceUnsupported`): a QueryFirst
 ## Security Checklist
 
 - [ ] Use `MessageSecurityModeSignAndEncrypt` in production
-- [ ] Use `Basic256Sha256` or newer policies (avoid `Basic128Rsa15`, `Basic256`)
+- [ ] Use `Basic256Sha256` or newer policies (no `AllowObsoleteSecurityPolicies` where the server offers better)
 - [ ] Use 2048-bit+ RSA keys
 - [ ] Include proper SANs in certificates (hostnames, IPs, ApplicationURI)
 - [ ] Never use `SecurityPolicy#None` outside development

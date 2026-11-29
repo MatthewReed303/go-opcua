@@ -842,6 +842,8 @@ type ClientCertificateValidator func(certDER []byte) error
 
 ClientCertificateValidator validates the application certificate presented by a connecting client during OpenSecureChannel (and again at CreateSession as defense-in-depth). The certificate is provided as DER-encoded bytes.
 
+It is called for the renewals of the SecurityToken as well ("ApplicationInstanceCertificates verification shall be executed every time the SecurityToken is renewed for a SecureChannel", OPC 10000-4 §6.1.7): a certificate it accepted before but no longer accepts ends the connection. It may be called concurrently for different channels.
+
 Return nil to accept the client, or a ua.StatusCode error to reject it. ua.StatusBadCertificateUntrusted is the appropriate code when the certificate is not in the server's configured trust store.
 
 When no validator is registered, the server accepts any application certificate (the secure channel still enforces message security; this validator controls trust-store based application-level access control).
@@ -3864,7 +3866,7 @@ WithChangeAuditing sets whether a server with auditing on ([WithAuditing](#func-
 func WithClientCertificateTrustList(caCertDER ...[]byte) Option
 ```
 
-WithClientCertificateTrustList configures the server to verify connecting clients' application certificates against the provided CA certificate pool. Clients that present a certificate not signed by one of the provided CA certificates are rejected with BadCertificateUntrusted at OpenSecureChannel (CreateSession retains the same check as defense-in-depth).
+WithClientCertificateTrustList configures the server to verify connecting clients' application certificates against the provided CA certificate pool. Clients that present a certificate not signed by one of the provided CA certificates are rejected with BadCertificateUntrusted at OpenSecureChannel (CreateSession retains the same check as defense-in-depth), also when the SecurityToken is renewed and the certificate, or a CA, has expired since.
 
 Each caCertDER is a DER-encoded X.509 CA certificate (or a trusted self-signed application instance certificate). Brainpool and Ed448 keys are supported; see uapolicy.VerifyCertificate. Passing an empty list configures a server that rejects all client certificates.
 
@@ -3874,9 +3876,17 @@ Each caCertDER is a DER-encoded X.509 CA certificate (or a trusted self-signed a
 func WithClientCertificateValidator(v ClientCertificateValidator) Option
 ```
 
-WithClientCertificateValidator sets the validator of the application certificates of connecting clients (see [ClientCertificateValidator](#type-clientcertificatevalidator)): the application decides which clients it trusts, e.g. from a trust list it keeps and changes while the server runs, and records the certificates it refuses for an administrator to review (Part 12 §7.8.2.2 calls them the rejected list). The certificate the validator gets is the one the client sent, which may be followed by its issuers (Part 6 §6.7.2).
+WithClientCertificateValidator sets the validator of the application certificates of connecting clients (see [ClientCertificateValidator](#type-clientcertificatevalidator)): the application decides which clients it trusts, e.g. from a trust list it keeps and changes while the server runs, and records the certificates it refuses for an administrator to review (Part 12 §7.8.2.2 calls them the rejected list). A trust list that changes applies to open channels when their SecurityToken is renewed. The certificate the validator gets is the one the client sent, which may be followed by its issuers (Part 6 §6.7.2).
 
 It replaces the validator of [WithClientCertificateTrustList](#func-withclientcertificatetrustlist) (the option given last applies) and cannot be combined with [WithPushManagement](#func-withpushmanagement), which validates against its own trust list.
+
+#### func WithConformanceUnits
+
+```go
+func WithConformanceUnits(units ...*ua.QualifiedName) Option
+```
+
+WithConformanceUnits sets the ConformanceUnits Property of the ServerCapabilities (OPC 10000-5 §6.3.2): the conformance units the server supports, "limited to the ConformanceUnits the Server supports in its current configuration". Without the option the Property holds the units of OPC 10000-7 the library evidences for a server (docs/profiles.md) and the configuration provides. The option replaces that list, for a server that supports more units, such as those of a companion specification, or turns off something a unit needs; with no units the array is empty.
 
 #### func WithDefaultCertificate
 
@@ -3886,11 +3896,11 @@ func WithDefaultCertificate(certFile, keyFile string) Option
 
 WithDefaultCertificate gives the server a default ApplicationInstanceCertificate (ConformanceUnit Security Default ApplicationInstance Certificate, OPC 10000-7): the certificate and RSA private key in the files certFile and keyFile, which New creates when neither exists.
 
-The certificate New creates is a self-signed one as OPC 10000-6 §6.2.2 (Table 50) describes it: X.509 v3, the ServerName as CommonName and the ManufacturerName as Organization of the subject (Table 50 recommends the organization that operates the server, which New does not know), the ApplicationUri as its only URI subjectAltName and the host names and addresses of the endpoints and of the machine as dNSName and iPAddress; keyUsage digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and, for a self-signed certificate, keyCertSign; extendedKeyUsage serverAuth and clientAuth; basicConstraints with cA FALSE; subject and authority key identifiers. The key has 2048 bits, which every RSA SecurityPolicy accepts, and the certificate is valid for 365 days. The ApplicationUri is that of the ApplicationURI option, else "urn:\<host name>:\<ServerName>". Both files are PEM encoded; the key file (PKCS #8) is written with mode 0600, and missing directories with mode 0700.
+The certificate New creates is a self-signed one as OPC 10000-6 §6.2.2 (Table 50) describes it: X.509 v3, the ServerName as CommonName and the ManufacturerName as Organization of the subject (Table 50 recommends the organization that operates the server, which New does not know), the ApplicationUri as its only URI subjectAltName and the host names and addresses of the endpoints and of the machine as dNSName and iPAddress; keyUsage digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and, for a self-signed certificate, keyCertSign; extendedKeyUsage serverAuth and clientAuth; basicConstraints with cA FALSE; subject and authority key identifiers. The key has 2048 bits, which every RSA SecurityPolicy accepts, and the certificate is valid for 365 days. The ApplicationUri is that of the ApplicationURI option, else "urn:\<host name>:\<ServerName>" as a URN of RFC 8141: the first label of the host name and the percent-encoded ServerName. Both files are PEM encoded; the key file (PKCS #8) is written with mode 0600, and missing directories with mode 0700.
 
 When the files exist, New reads them: a PEM or DER certificate and a key that uapolicy.ParsePrivateKey reads. It fails when only one of them exists, when the key does not belong to the certificate, when the certificate is not valid now (its validity period, OPC 10000-4 §6.1.3 Table 100) or when its URI is not the ApplicationUri of the ApplicationURI option (OPC 10000-6 §6.2.2); it does not replace them.
 
-A server configured with a certificate (Certificate and PrivateKey, or ApplicationIdentity) uses that one: the default is neither read nor created. A self-signed certificate is trusted by a client only when it is added to the client's trust list; replace it with a CA-signed one for production (docs/security.md).
+A server configured with a certificate or key (Certificate, PrivateKey or ApplicationIdentity) uses that one: the default is neither read nor created. A self-signed certificate is trusted by a client only when it is added to the client's trust list; replace it with a CA-signed one for production (docs/security.md).
 
 #### func WithDiscoveryRegistration
 
@@ -4241,7 +4251,7 @@ WithServerDiagnostics sets whether the server collects diagnostics from the star
 func WithServerProfiles(uris ...string) Option
 ```
 
-WithServerProfiles sets the ServerProfileArray of the ServerCapabilities (OPC 10000-5 §6.3.2): the URIs of the Profiles of OPC 10000-7 the server supports, "limited to the Profiles the Server supports in its current configuration". Without the option the array holds the Profiles the library evidences, those whose mandatory ConformanceUnits all have tests in the inventory of docs/profiles.md, when the configuration keeps what they need: an opc.tcp endpoint, a SecurityPolicy other than None with an ApplicationInstanceCertificate, [WithParallelSessions](#func-withparallelsessions) and [WithModelChangeEvents](#func-withmodelchangeevents); else it is empty. A server that turns off something else a Profile needs (see docs/profiles.md) uses the option, which replaces that list; with no URIs the array is empty.
+WithServerProfiles sets the ServerProfileArray of the ServerCapabilities (OPC 10000-5 §6.3.2): the URIs of the Profiles of OPC 10000-7 the server supports, "limited to the Profiles the Server supports in its current configuration". Without the option the array holds the Profiles the library evidences, those whose mandatory ConformanceUnits all have tests in the inventory of docs/profiles.md, when the configuration provides these units: an opc.tcp endpoint, a SecurityPolicy other than None with an ApplicationInstanceCertificate, [WithParallelSessions](#func-withparallelsessions), [WithModelChangeEvents](#func-withmodelchangeevents) and limits not below the minimums of the units (two Sessions, two MonitoredItems per Subscription, Reads of two Nodes); else it is empty. A server that turns off something else a Profile needs (see docs/profiles.md) uses the option, which replaces that list; with no URIs the array is empty.
 
 #### func WithServerStateChange
 
@@ -4830,6 +4840,14 @@ func RegisterMdnsServerName(name string) RegistrationOption
 
 RegisterMdnsServerName sets the mDNS server name sent with RegisterServer2 (MdnsDiscoveryConfiguration). The default is the name set with [MulticastServerName](#func-multicastservername), or the application name.
 
+#### func RegisterObsoleteSecurityPolicies
+
+```go
+func RegisterObsoleteSecurityPolicies(policies ...string) RegistrationOption
+```
+
+RegisterObsoleteSecurityPolicies lets the registration use the given obsolete security policies (Basic128Rsa15, Basic256; URIs or short names), pinned with [RegisterSecurity](#func-registersecurity) or picked because the discovery server offers nothing else. Without it they are refused, as a client refuses them without opcua.AllowObsoleteSecurityPolicies.
+
 #### func RegisterRequestTimeout
 
 ```go
@@ -5233,6 +5251,22 @@ func SKSAuthorizer(a pubsubsec.Authorizer) SKSOption
 
 SKSAuthorizer sets the Authorizer of SetSecurityKeys for EnableSecurityKeyPush (default pubsubsec.DefaultAuthorizer). The methods of EnableSecurityKeyService use the Authorizer of the KeyService.
 
+#### func SKSConfiguration
+
+```go
+func SKSConfiguration(config func() *ua.PubSubConfigurationDataType) SKSOption
+```
+
+SKSConfiguration sets the PubSub configuration EnableSecurityKeyPush compares the caller of SetSecurityKeys with, for rings of a PubSub runtime that is not the one of the server: config is called at every call, (\*pubsub.PubSub).Configuration of that runtime for example. The default is the runtime of the server ([WithPubSub](#func-withpubsub)).
+
+#### func SKSKeyPusher
+
+```go
+func SKSKeyPusher(p *pubsubsec.KeyPusher) SKSOption
+```
+
+SKSKeyPusher publishes the push targets of a KeyPusher in the address space of EnableSecurityKeyService: the push model of Part 14 §8.6 and §8.7. p is a KeyPusher of the same KeyService. The application closes it.
+
 #### func SKSNamespace
 
 ```go
@@ -5245,6 +5279,8 @@ SKSNamespace selects the namespace the SecurityGroup and SecurityGroupFolder nod
 
 ```go
 type SecurityKeyService struct {
+
+	// nil without SKSKeyPusher
 
 	// SecurityGroupId -> SecurityGroup node
 	// escaped folder path -> SecurityGroupFolder node
@@ -5260,7 +5296,7 @@ SecurityKeyService is a KeyService published in the address space of a server by
 func (h *SecurityKeyService) Close()
 ```
 
-Close detaches the server from the KeyService: groups added or removed later no longer change the address space. The methods stay registered.
+Close detaches the server from the KeyService and the KeyPusher: groups and push targets added or removed later no longer change the address space. The methods stay registered, and the KeyPusher stays open.
 
 #### func (SecurityKeyService) KeyService
 
@@ -5276,7 +5312,7 @@ KeyService returns the KeyService of the server.
 func (h *SecurityKeyService) SecurityGroupFolderNodeID(path ...string) (*ua.NodeID, bool)
 ```
 
-SecurityGroupFolderNodeID returns the NodeId of a SecurityGroupFolder by its path below PublishSubscribe.SecurityGroups (empty: SecurityGroups). Folders are created for the SecurityGroupFolder paths of the groups.
+SecurityGroupFolderNodeID returns the NodeId of a SecurityGroupFolder by its path below PublishSubscribe.SecurityGroups (empty: SecurityGroups). Folders are created for the SecurityGroupFolder paths of the groups and by AddSecurityGroupFolder.
 
 #### func (SecurityKeyService) SecurityGroupNodeID
 
@@ -5609,9 +5645,11 @@ EnableEventHistory makes the Object or View notifier a HistoricalEventNode (Part
 func (s *Server) EnableSecurityKeyPush(rings *pubsubsec.KeyRings, opts ...SKSOption) error
 ```
 
-EnableSecurityKeyPush makes the server a target of SetSecurityKeys (Part 14 §8.3.4, PublishSubscribe.SetSecurityKeys i=17364): an SKS pushes the keys of a SecurityGroup to the KeyRing registered in rings under its SecurityGroupId. Arguments: SecurityGroupId String, SecurityPolicyUri String, CurrentTokenId IntegerId, CurrentKey ByteString, FutureKeys ByteString\[], TimeToNextKey Duration, KeyLifetime Duration.
+EnableSecurityKeyPush makes the server a target of SetSecurityKeys (Part 14 §9.1.3.3, PublishSubscribe.SetSecurityKeys i=17364): an SKS pushes the keys of a SecurityGroup to the KeyRing registered in rings under its SecurityGroupId. Arguments: SecurityGroupId String, SecurityPolicyUri String, CurrentTokenId IntegerId, CurrentKey ByteString, FutureKeys ByteString\[], TimeToNextKey Duration, KeyLifetime Duration.
 
 The method only runs over a SignAndEncrypt secure channel and for callers the SKSAuthorizer allows. Unknown groups are Bad\_NotFound, a policy other than the ring's Bad\_SecurityPolicyRejected and keys of the wrong length Bad\_SecurityChecksFailed (as open62541). Call it before Start.
+
+"The OPC UA Client calling this Method shall be the SKS application with the ApplicationUri that matches the ApplicationUri in the SecurityKeyServices parameter of the WriterGroup, ReaderGroup or DataSetReader objects using the SecurityGroupId" (§9.1.3.3): on a server with a PubSub runtime ([WithPubSub](#func-withpubsub)), or with the option [SKSConfiguration](#func-sksconfiguration), the client certificate of the secure channel must be for the ApplicationUri of an element of the SecurityKeyServices of a WriterGroup, ReaderGroup or DataSetReader of the configuration that secures messages with the SecurityGroupId (a DataSetReader without SecurityKeyServices has those of its ReaderGroup, §6.2.9.11), else the call is Bad\_UserAccessDenied: also when the configuration has no such object, or none of them names an SKS. Without either there is no configuration to compare with, and the Authorizer alone decides.
 
 #### func (Server) EnableSecurityKeyService
 
@@ -5625,12 +5663,16 @@ EnableSecurityKeyService makes the server a Security Key Service (Part 14 §8) f
   - GetSecurityGroup (i=15440): in SecurityGroupId String; out SecurityGroupNodeId NodeId.
   - SecurityGroups.AddSecurityGroup (i=15444, and SecurityGroupFolderType AddSecurityGroup i=15461 on every SecurityGroupFolder): in SecurityGroupName String, KeyLifetime Duration, SecurityPolicyUri String, MaxFutureKeyCount UInt32, MaxPastKeyCount UInt32; out SecurityGroupId String, SecurityGroupNodeId NodeId.
   - SecurityGroups.RemoveSecurityGroup (i=15447, and i=15464 on every SecurityGroupFolder): in SecurityGroupNodeId NodeId.
+  - AddSecurityGroupFolder (i=25312) and RemoveSecurityGroupFolder (i=25315) of SecurityGroups and every SecurityGroupFolder: in Name String, out SecurityGroupFolderNodeId NodeId; in SecurityGroupFolderNodeId NodeId. Removing a folder removes the SecurityGroups and folders in it.
+  - InvalidateKeys (i=25624) and ForceKeyRotation (i=25625) of every SecurityGroup, without arguments: KeyService.InvalidateKeys and KeyService.ForceKeyRotation.
 
-Every SecurityGroup of ks gets a SecurityGroupType node below PublishSubscribe.SecurityGroups (or the SecurityGroupFolder of its SecurityGroupFolder path) with the properties SecurityGroupId, KeyLifetime, SecurityPolicyUri, MaxFutureKeyCount and MaxPastKeyCount; nodes follow groups added or removed later through ks.
+Every SecurityGroup of ks gets a SecurityGroupType node below PublishSubscribe.SecurityGroups (or the SecurityGroupFolder of its SecurityGroupFolder path) with the properties SecurityGroupId, KeyLifetime, SecurityPolicyUri, MaxFutureKeyCount and MaxPastKeyCount; nodes follow groups added or removed later through ks. A folder stays when the last SecurityGroup in it is removed.
 
 AddSecurityGroup refuses a MaxPastKeyCount + MaxFutureKeyCount above 65534 with Bad\_InvalidArgument (see pubsubsec.SecurityGroupConfig).
 
-The methods only run over a SignAndEncrypt secure channel (Bad\_SecurityModeInsufficient) and for callers the Authorizer of ks allows (Bad\_UserAccessDenied). Call it once, before Start.
+GetSecurityKeys and GetSecurityGroup only run over a SignAndEncrypt secure channel, the other methods, which carry no keys, over a Sign channel too ("at least a signed communication channel", §8.4.2, §8.4.3, §8.5.2, §8.5.3; Bad\_SecurityModeInsufficient); all of them only for callers the Authorizer of ks allows (Bad\_UserAccessDenied). Call it once, before Start.
+
+With the option [SKSKeyPusher](#func-skskeypusher) it implements the push model too: the Methods AddPushTarget, RemovePushTarget, AddPushTargetFolder and RemovePushTargetFolder of PublishSubscribe.KeyPushTargets (i=25440) and of every folder below it, and a PubSubKeyPushTargetType node per push target with its Properties, ConnectSecurityGroups, DisconnectSecurityGroups and TriggerKeyUpdate, and a HasPushedSecurityGroup reference to every SecurityGroup connected to it. These Methods also run over a Sign channel (§8.6.3 to §8.7.3).
 
 #### func (Server) Endpoints
 

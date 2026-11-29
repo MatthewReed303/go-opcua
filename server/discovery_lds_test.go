@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -208,6 +209,7 @@ func TestLDS_RegistrationSecurity(t *testing.T) {
 			{"invalid mode", securedChannel(ua.MessageSecurityModeInvalid, own), "urn:test:a", ua.StatusBadSecurityModeInsufficient},
 			{"sign", securedChannel(ua.MessageSecurityModeSign, own), "urn:test:a", ua.StatusOK},
 			{"sign and encrypt, second uri", securedChannel(ua.MessageSecurityModeSignAndEncrypt, own), "urn:test:alias", ua.StatusOK},
+			{"chain", securedChannel(ua.MessageSecurityModeSignAndEncrypt, append(slices.Clip(own), other...)), "urn:test:a", ua.StatusOK},
 			{"foreign uri", securedChannel(ua.MessageSecurityModeSignAndEncrypt, other), "urn:test:a", ua.StatusBadServerURIInvalid},
 			{"certificate without uri", securedChannel(ua.MessageSecurityModeSignAndEncrypt, noURI), "urn:test:a", ua.StatusBadServerURIInvalid},
 			{"no certificate", securedChannel(ua.MessageSecurityModeSignAndEncrypt, nil), "urn:test:a", ua.StatusBadSecurityModeInsufficient},

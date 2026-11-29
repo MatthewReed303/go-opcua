@@ -136,7 +136,7 @@ type KeySource struct {
 }
 ```
 
-KeySource is a security.KeySource for one SecurityGroup that pulls the keys from an SKS with GetSecurityKeys. It fetches the keys once in NewKeySource and then in the background: right after the key change that leaves the source with at most one future key, so that whenever the SKS hands out future keys a fetch has two key lifetimes to complete before the source runs out of keys. A received message with a token just ahead of the current one that the source does not hold (the peer fetched first) triggers a fetch too, at most once per MinRetry. Failed fetches are retried with exponential backoff. Close stops it.
+KeySource is a security.KeySource for one SecurityGroup that pulls the keys from an SKS with GetSecurityKeys. It fetches the keys once in NewKeySource and then in the background: right after the key change that leaves the source with at most one future key, so that whenever the SKS hands out future keys a fetch has two key lifetimes to complete before the source runs out of keys. A received message with a token just after the last one the source holds (the peer fetched first) triggers a fetch too, at most once per MinRetry. Failed fetches are retried with exponential backoff. Close stops it.
 
 A fetch returns the current key and the future keys, not the past ones: a subscriber whose first fetch comes just after a key change does not hold the previous key, and rejects the messages that a publisher which has not changed keys yet still secures with it (at most the publisher's response delay). Where a publisher and a subscriber start together, create the subscriber's KeySource first.
 
@@ -270,6 +270,35 @@ type PullerOptions struct {
 ```
 
 PullerOptions configure a Puller.
+
+### type PushDialer
+
+```go
+type PushDialer struct {
+	// Options are the options of every client: the certificate, key and
+	// trust of the SKS application. The security of the selected endpoint
+	// and the identity of Credentials are added.
+	Options []opcua.Option
+	// Certificate is the DER certificate given in Options, used to select
+	// an endpoint whose policy can use it.
+	Certificate []byte
+	// Credentials returns the options of the user identity for a target
+	// whose UserTokenType is not Anonymous, such as opcua.AuthUsername.
+	// Required for such targets; their types go into the UserTokenTypes of
+	// the security.KeyPusherConfig.
+	Credentials func(ctx context.Context, t security.PushTarget) ([]opcua.Option, error)
+}
+```
+
+PushDialer opens the sessions of a security.KeyPusher with its push targets (Part 14 §5.4.5.3 Figure 12, §8.6.1): GetEndpoints on the EndpointUrl of the target, the SignAndEncrypt endpoint with its SecurityPolicyUri and the transport of that URL, a check that the endpoint has its ApplicationUri (Bad\_ServerUriInvalid), and a session at the EndpointUrl. The client then compares the ApplicationUri with that of the server certificate and of the CreateSession response.
+
+#### func (PushDialer) Dial
+
+```go
+func (d *PushDialer) Dial(ctx context.Context, t security.PushTarget) (security.PushSession, error)
+```
+
+Dial connects to the push target t. It is a security.KeyPusherConfig.Dial.
 
 ### type Result
 

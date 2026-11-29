@@ -190,6 +190,14 @@ func psSKS(t *testing.T, ks *security.KeyService, rings *security.KeyRings, opts
 	return srv, fmt.Sprintf("opc.tcp://localhost:%d", srv.Port())
 }
 
+// psClientSKS names the client of psDialSKS as the SKS that pushes keys.
+func psClientSKS() []*ua.EndpointDescription {
+	return []*ua.EndpointDescription{{
+		Server:       &ua.ApplicationDescription{ApplicationURI: testpki.ClientAppURI, ApplicationType: ua.ApplicationTypeClient},
+		SecurityMode: ua.MessageSecurityModeSignAndEncrypt,
+	}}
+}
+
 func psDialSKS(ctx context.Context, url string) (*opcua.Client, error) {
 	p, err := testpki.Get()
 	if err != nil {
@@ -248,8 +256,11 @@ func TestPubSub_SecurityKeyService(t *testing.T) {
 		}
 		return nil
 	}))
-	_, err := srv.PubSub().AddConnection(pubsub.AttachReaderGroups(pubsub.UDPConnection("push-sub", pushURL, nil),
-		pubsub.Secure(pubsub.ReaderGroup("push", pubsub.DataSetReader("push", uint16(5), 1, 1, pubsub.DataSetMetaDataOf(pushPDS))), ua.MessageSecurityModeSignAndEncrypt, "push")))
+	// The caller of SetSecurityKeys is the SKS the group names (Part 14
+	// §9.1.3.3, §6.2.5.4 Table 40: pushed keys, ApplicationType CLIENT).
+	pushGroup := pubsub.Secure(pubsub.ReaderGroup("push", pubsub.DataSetReader("push", uint16(5), 1, 1, pubsub.DataSetMetaDataOf(pushPDS))), ua.MessageSecurityModeSignAndEncrypt, "push")
+	pushGroup.SecurityKeyServices = psClientSKS()
+	_, err := srv.PubSub().AddConnection(pubsub.AttachReaderGroups(pubsub.UDPConnection("push-sub", pushURL, nil), pushGroup))
 	require.NoError(t, err)
 	psRuntime(t, pubsub.NewConfiguration([]*ua.PublishedDataSetDataType{pushPDS}, pubsub.AttachWriterGroups(pubsub.UDPConnection("push-pub", pushURL, uint16(5)),
 		pubsub.Secure(pubsub.WriterGroup("push", 1, psInterval, pubsub.DataSetWriter("w", 1, "push")), ua.MessageSecurityModeSignAndEncrypt, "push"))),
@@ -320,4 +331,51 @@ func TestPubSub_SecurityKeyService(t *testing.T) {
 	// Unknown groups are refused.
 	err = sks.SetSecurityKeys(ctx, c, "nosuch", &sks.Result{SecurityPolicyURI: security.PolicyURIAes256CTR, FirstTokenID: 1, Keys: [][]byte{make([]byte, 64)}})
 	require.ErrorIs(t, err, ua.StatusBadNotFound)
+}
+
+// TestPubSub_SecurityKeyPushPublisher pushes the keys of a secured
+// WriterGroup to its publisher, the PubSub runtime of a server, with
+// SetSecurityKeys (Part 14 §9.1.3.3): the group is PreOperational and sends
+// nothing before, and a subscriber verifies its messages after.
+func TestPubSub_SecurityKeyPushPublisher(t *testing.T) {
+	parallel(t)
+	ks := psKeyService(t, security.PolicyURIAes128CTR, time.Hour, "push")
+	rings := &security.KeyRings{}
+	ring := security.NewKeyRing("push", security.Aes128CTR())
+	rings.Add(ring)
+	srv, url := psSKS(t, ks, rings, pubsub.WithDataSource(&psCounterSource{}), pubsub.WithKeySource("push", ring))
+	pds := pubsub.PublishedDataItems("push", pubsub.Var("n", ua.NewStringNodeID(1, "push"), ua.TypeIDInt32))
+	pubURL := psUDPURL(t)
+	rec := newPSRecorder()
+	sub := psRuntime(t, pubsub.NewConfiguration(nil, pubsub.AttachReaderGroups(pubsub.UDPConnection("sub", pubURL, nil),
+		pubsub.Secure(pubsub.ReaderGroup("rg", pubsub.DataSetReader("push", uint16(5), 1, 1, pubsub.DataSetMetaDataOf(pds))), ua.MessageSecurityModeSignAndEncrypt, "push"))),
+		pubsub.WithKeySource("push", psKeySource(t, ks, "push")), pubsub.WithDataSetHandler(rec.handle))
+	_, err := srv.PubSub().AddPublishedDataSet(pds)
+	require.NoError(t, err)
+	// The caller of SetSecurityKeys is the SKS the group names (Part 14
+	// §9.1.3.3, §6.2.5.4 Table 40).
+	wg := pubsub.Secure(pubsub.WriterGroup("wg", 1, psInterval, pubsub.DataSetWriter("w", 1, "push")), ua.MessageSecurityModeSignAndEncrypt, "push")
+	wg.SecurityKeyServices = psClientSKS()
+	_, err = srv.PubSub().AddConnection(pubsub.AttachWriterGroups(pubsub.UDPConnection("pub", pubURL, uint16(5)), wg))
+	require.NoError(t, err)
+	group := psComponent(t, srv.PubSub(), pubsub.KindWriterGroup, "wg")
+	psWaitState(t, srv.PubSub(), group, ua.PubSubStatePreOperational)
+	time.Sleep(10 * psInterval)
+	st, err := srv.PubSub().Status(group)
+	require.NoError(t, err)
+	require.Equal(t, ua.PubSubStatePreOperational, st.State)
+	require.Zero(t, st.Counters.NetworkMessagesSent, "a secured group without keys sends nothing")
+
+	ctx, cancel := context.WithTimeout(context.Background(), waitTimeout)
+	defer cancel()
+	c, err := psDialSKS(ctx, url)
+	require.NoError(t, err)
+	cleanup.Register(t, func() { _ = c.Close(context.Background()) })
+	require.NoError(t, sks.Push(ctx, ks, c, "push"))
+	psWaitState(t, srv.PubSub(), group, ua.PubSubStateOperational)
+	d := rec.waitFor(t, "push", func(d *pubsub.ReceivedDataSet) bool { return d.Complete })
+	require.IsType(t, int32(0), d.Field("n").Value.Value())
+	st, err = sub.Status(psComponent(t, sub, pubsub.KindConnection, "sub"))
+	require.NoError(t, err)
+	require.Zero(t, st.Counters.DecodeErrors, "last error: %v", st.LastError)
 }

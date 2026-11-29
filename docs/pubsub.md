@@ -15,7 +15,7 @@ to variables.
 | UADP field encodings | Variant, DataValue, RawData |
 | DataSetMessages | key frames, delta frames, keep-alive, events (PublishedEvents) |
 | Message security | Sign and SignAndEncrypt with PubSub-Aes128-CTR and PubSub-Aes256-CTR (UADP) |
-| Keys | static keys, Security Key Service (SKS) server, SKS pull client, SetSecurityKeys push |
+| Keys | static keys, Security Key Service (SKS) server with the pull and the push model (PubSubKeyPushTargets), SKS pull client, SetSecurityKeys target |
 | Configuration | the standard `ua.PubSubConfigurationDataType`, builders for common setups, runtime add / remove / enable / disable |
 | Information model | `Server/PublishSubscribe` with connections, groups, writers, readers, published data sets, status and the configuration methods |
 | Diagnostics | Part 14 §9.1.11 diagnostics objects on PublishSubscribe and every connection, group, writer and reader (`pubsub.Diagnostics`, Reset, DiagnosticsLevel) |
@@ -546,9 +546,14 @@ pull SKS is `sks.ErrEndpoint`. `fxserver.ConnectionOptions.SecurityKeys`
 starts one for an AutomationComponent (docs/uafx.md).
 
 A go-opcua server becomes a Security Key Service with
-`srv.EnableSecurityKeyService(ks)` (GetSecurityKeys, Add/Remove/GetSecurityGroup;
-keys are only handed out over SignAndEncrypt channels and, by default, not to
-anonymous users) and accepts pushed keys with `srv.EnableSecurityKeyPush`.
+`srv.EnableSecurityKeyService(ks)` (GetSecurityKeys, GetSecurityGroup,
+AddSecurityGroup, RemoveSecurityGroup, AddSecurityGroupFolder,
+RemoveSecurityGroupFolder, and InvalidateKeys and ForceKeyRotation of every
+SecurityGroup; keys are only handed out over SignAndEncrypt channels and, by
+default, not to anonymous users; the configuration Methods, which carry no
+keys, need a signed channel, §8.4.2 to §8.5.3) and accepts pushed keys with
+`srv.EnableSecurityKeyPush` ([Pushed keys](#pushed-keys));
+[Push model](#push-model) is the SKS side of that.
 The past, current and future keys of a SecurityGroup fit the Keys array of
 one GetSecurityKeys result (65535): `AddSecurityGroup` refuses a
 `MaxPastKeyCount` + `MaxFutureKeyCount` above 65534 with `Bad_InvalidArgument`.
@@ -559,7 +564,167 @@ MaxPastKeyCount, folder) returns its SecurityGroupId and NodeId with
 §8.5.2). Deviations: `GetSecurityGroup` of an unknown SecurityGroupId is
 `Bad_NotFound` (§8.3.3 says `Bad_NoMatch`), and `AddSecurityGroup` refuses
 a KeyLifetime of 0 and an empty SecurityPolicyUri instead of taking the
-defaults of the SKS (§8.5.2).
+defaults of the SKS, and an unknown SecurityPolicyUri with
+`Bad_SecurityPolicyRejected` instead of `Bad_InvalidArgument` (§8.5.2).
+
+SecurityGroups are in SecurityGroupFolders (`SecurityGroupFolder` of the
+`SecurityGroupConfig`, or AddSecurityGroupFolder), which their parent folder
+organizes (§8.5.1). RemoveSecurityGroupFolder removes the SecurityGroups and
+folders in it (§8.5.5), and needs the authorization to remove each of those
+groups; a folder that a SecurityGroup is removed from stays. §8.5.4 and §8.5.5
+name no channel for the two Methods; they need a signed one, the
+AccessRestrictions of SecurityGroups in the NodeSet.
+
+Keys change before their KeyLifetime ends with
+
+- `KeyService.ForceKeyRotation` and the Method ForceKeyRotation (§8.4.3): the
+  next key is the current one now; the future keys stay valid, and the key
+  before is a past key;
+- `KeyService.InvalidateKeys` and the Method InvalidateKeys (§8.4.2): no key
+  of the group is valid any more, past keys included ("makes all keys invalid
+  immediately", §8.4.3), and the new current key has the SecurityTokenId after
+  the last future one.
+
+A `KeyPusher` pushes the keys at once. A puller has them at its next fetch;
+a `sks.KeySource` fetches when it receives a message with a token just after
+those it holds. A `KeyRing` that is given a first token it holds goes on with
+its list; "If the FirstTokenId is unknown, the existing list shall be
+discarded and replaced" (§8.3.2; §9.1.3.3 for pushed keys), so messages under
+the keys before are rejected from then on. That holds without an
+InvalidateKeys too: a source that asks for no future keys (`NoFutureKeys`, a
+MaxFutureKeyCount of 0) gets an unknown token at every key change and keeps no
+past key, and static keys that change with `SetKeys` need lists that overlap
+(`SetKeys(uri, 1, {k1, k2}, ...)`, then `SetKeys(uri, 2, {k2, k3}, ...)`).
+Not done: the Force key reset bit of the security header (§7.2.4.4.2), see
+[LIMITATIONS.md](../LIMITATIONS.md).
+
+### Pushed keys
+
+`srv.EnableSecurityKeyPush(rings)` serves SetSecurityKeys (Part 14 §9.1.3.3):
+the keys go into the `KeyRing` of the SecurityGroupId in `rings`, unknown ones
+are `Bad_NotFound`. "The OPC UA Client calling this Method shall be the SKS
+application with the ApplicationUri that matches the ApplicationUri in the
+SecurityKeyServices parameter of the WriterGroup, ReaderGroup or DataSetReader
+objects using the SecurityGroupId": the client certificate of the secure
+channel must be for the ApplicationUri of one of those elements, else the call
+is `Bad_UserAccessDenied`. The Authorizer (`server.SKSAuthorizer`) decides as
+well.
+
+```go
+group := pubsub.Secure(pubsub.ReaderGroup("rg", reader), ua.MessageSecurityModeSignAndEncrypt, "line1")
+group.SecurityKeyServices = []*ua.EndpointDescription{{ // §6.2.5.4 Table 40, CLIENT: pushed keys
+    Server:       &ua.ApplicationDescription{ApplicationURI: "urn:plant:sks", ApplicationType: ua.ApplicationTypeClient},
+    SecurityMode: ua.MessageSecurityModeSignAndEncrypt,
+}}
+```
+
+- The configuration is that of the PubSub runtime of the server
+  (`server.WithPubSub`), read at every call, or that of
+  `server.SKSConfiguration(rt.Configuration)` for another runtime. A server
+  with neither knows no such objects: the Authorizer alone decides.
+- Objects use a SecurityGroupId when their SecurityMode is Sign or
+  SignAndEncrypt. A DataSetReader without SecurityKeyServices has those of
+  its ReaderGroup (§6.2.9.11). One match is enough: the elements may be
+  redundant SKS.
+- A configuration without an object that uses the SecurityGroupId, or whose
+  objects name no SKS, lets no caller set its keys.
+- "The main key for the identification of the SKS is the ApplicationUri"
+  (§6.2.5.4): the ApplicationType and the other fields are not compared.
+
+### Push model
+
+An SKS pushes keys to the Publishers and Subscribers that do not pull them
+(Part 14 §5.4.5.3 Figure 12, §8.6, §8.7): it opens a SignAndEncrypt session
+to each push target and calls SetSecurityKeys. `security.KeyPusher` does
+this for the SecurityGroups of a `security.KeyService`, with or without a
+server; `sks.PushDialer` opens its sessions:
+
+```go
+dialer := &sks.PushDialer{
+    Options:     []opcua.Option{opcua.Certificate(cert), opcua.PrivateKey(key), opcua.TrustedCertificates(trusted...)},
+    Certificate: cert,
+}
+pusher, err := security.NewKeyPusher(ks, security.KeyPusherConfig{
+    Dial:    dialer.Dial,
+    OnError: func(applicationURI, securityGroupID string, err error) { /* log */ },
+})
+defer pusher.Close() // cancels and joins the pushes
+
+err = pusher.AddPushTarget(security.PushTarget{
+    ApplicationURI:    "urn:plant:sensor1",
+    EndpointURL:       "opc.tcp://sensor1:4840",
+    SecurityPolicyURI: ua.SecurityPolicyURIBasic256Sha256,
+    RequestedKeyCount: 3,
+    RetryInterval:     30 * time.Second,
+})
+_, err = pusher.ConnectSecurityGroup("urn:plant:sensor1", "line1")
+
+// Opt in: the push targets in the address space, and the Methods.
+sksrv, err := srv.EnableSecurityKeyService(ks, server.SKSKeyPusher(pusher))
+```
+
+With `server.SKSKeyPusher` PublishSubscribe.KeyPushTargets and every folder
+below it have AddPushTarget, RemovePushTarget, AddPushTargetFolder and
+RemovePushTargetFolder, and every push target is a PubSubKeyPushTargetType
+Object with its Properties, ConnectSecurityGroups, DisconnectSecurityGroups,
+TriggerKeyUpdate and a HasPushedSecurityGroup Reference to each SecurityGroup
+connected to it. The Go API and the Methods change the same state.
+
+When keys are pushed:
+
+- at once when a SecurityGroup is connected to a target, connected again
+  (`Good_EntryReplaced`), or by TriggerKeyUpdate;
+- then "in a period of half the KeyLifetime" (§8.6.2): at every key change
+  and half a KeyLifetime after it;
+- at once when InvalidateKeys or ForceKeyRotation changed the keys (§8.4.2,
+  §8.4.3);
+- after a failure, again after RetryInterval, or at the next of those times
+  if that is sooner (§5.4.5.3: retry "at a faster rate than the key
+  lifetime").
+
+Each target has its own goroutine and opens one session per round, so that a
+target that does not answer does not delay another. `KeyPusherConfig.Timeout`
+(30 s) bounds the connection and each SetSecurityKeys call. A push has the
+current key and RequestedKeyCount - 1 future keys. The copies of the keys a
+push takes from the KeyService are cleared after the call, and the errors
+have no keys.
+
+**Library interpretations** (the specification leaves these open):
+
+- §8.6.2 has the SKS push "the previous security key, the current key, and
+  at least one future key". SetSecurityKeys (§9.1.3.3) has no argument for a
+  previous key, so it is not pushed; a target keeps the one it was given
+  before. RequestedKeyCount, "the number of keys that are to be pushed",
+  counts the current key and the future keys.
+- A SecurityGroup with fewer future keys than that (MaxFutureKeyCount) is
+  pushed with those it has. One with a MaxFutureKeyCount of 0 is pushed the
+  current key only, at every key change.
+- ConnectSecurityGroups, AddPushTarget and TriggerKeyUpdate do not wait for
+  a push; its result is in LastPushExecutionTime, LastPushErrorTime and
+  OnError. Those times are the ends of the pushes of any SecurityGroup of
+  the target.
+- An ApplicationUri is one push target of the SKS: AddPushTarget of one in
+  another folder is `Bad_NodeIdExists`, as AddSecurityGroup is.
+- The least RetryInterval is 100 ms, and the same time is left between two
+  scheduled pushes of a SecurityGroup. EndpointUrl is an opc.tcp, opc.wss or
+  opc.https URL without user information; names have at most 512 bytes.
+  SecurityPolicyUri is a policy of the client other than None. A
+  UserTokenType other than Anonymous is refused unless
+  `KeyPusherConfig.UserTokenTypes` has it; only its TokenType is used. Each
+  of these is `Bad_InvalidArgument` with `Bad_OutOfRange` for the argument.
+- DisconnectSecurityGroups of a SecurityGroup that is not connected is Good.
+  RemovePushTarget and RemovePushTargetFolder of one that is not in that
+  folder are `Bad_NodeIdUnknown`.
+- AddPushTargetFolder and RemovePushTargetFolder, for which §8.7.4 and
+  §8.7.5 name no channel, need a signed one as the others do.
+- One caller that is not allowed to connect one of the SecurityGroups of
+  ConnectSecurityGroups fails the call (`Bad_UserAccessDenied`); none is
+  connected.
+- Removing a push target cancels a push in progress and does not wait for
+  it: a SetSecurityKeys request already sent may still be executed.
+
+Not supported: the PubSubKeyPushTargets of a PubSubConfiguration file, and
+push targets that survive a restart (they are in memory, like the SecurityGroups).
 
 ## TransportSettings
 
@@ -727,6 +892,31 @@ err = st.Close()
 To give the configuration up, move the directory of the store away (it is
 the backup as well): the server then starts with the configuration of
 `WithPubSub`.
+
+## Capacities
+
+What the library carries (the "Documentation - PubSub Capacities"
+ConformanceUnit of the Part 14 Profiles). Where no limit is given, memory,
+CPU and the network are the limit.
+
+| Capacity | Limit |
+|----------|-------|
+| PubSubConnections of a runtime | no limit |
+| WriterGroups, ReaderGroups | no limit; a WriterGroupId is 1 to 65535 |
+| DataSetWriters of a WriterGroup | the DataSetWriterIds, unique in the group (UInt16) |
+| NetworkMessages per PublishingInterval | no limit; NetworkMessageNumber counts to 65535 |
+| NetworkMessage size, UDP | `MaxNetworkMessageSize` of the group, at most 65507 bytes over IPv4 and 65527 bytes over IPv6 (also the size if 0) |
+| DataSetMessages of a UADP NetworkMessage | 255; 1 without PayloadHeader or with `AscendingWriterIdSingle` |
+| Payload of a DataSetMessage that shares its NetworkMessage | 65535 bytes, header included (the UInt16 Sizes of Part 14 §7.2.4.5.3) |
+| Payload of a DataSetMessage alone in its NetworkMessage | `MaxNetworkMessageSize`; above it chunks (below), which the subscriber takes up to 2 MiB by default |
+| Fields of a DataSetMessage | 65535 |
+| PublishingInterval | any finite number of milliseconds above 0, fractions included; a group that cannot keep up skips intervals |
+
+A group whose writers exceed 255 DataSetMessages, or one of whose
+DataSetMessages exceeds 65535 bytes, in one NetworkMessage counts an encode
+error: use `AscendingWriterIdSingle`, or several groups. The shortest
+PublishingInterval a machine sustains depends on it and on the group: the
+interval is a Go timer, without real-time guarantees.
 
 ## Chunked NetworkMessages
 

@@ -69,14 +69,14 @@ the mandatory children of a type (ModellingRule Mandatory) and state machine
 transitions (HasTransition, FromState, ToState). Handwritten code keeps the
 behaviour: transactions, access checks, persistence.
 
-Today the argument positions are written by hand in every Method handler
-(`server/pubsub_sks.go`, `server/alarms_methods.go`, `server/push_methods.go`,
-`server/trustlist_object.go`, `server/pubsub_config_file.go`,
-`uafx/fxserver/cmfile.go`) and in the GDS client (`gds/pull.go`, `gds/gds.go`,
-`gds/trustlist.go`); the audit event of each alarm Method is a table
-(`server/alarms_methods.go:45-73`), the shelving transitions a switch
-(`server/alarms.go:56-90`), the mandatory children of UAFX lists
-(`uafx/inspect.go`, `uafx/fxcm/verify.go`).
+Before this phase the argument positions were written by hand in every Method
+handler (`server/pubsub_sks.go`, `server/alarms_methods.go`,
+`server/push_methods.go`, `server/trustlist_object.go`,
+`server/pubsub_config_file.go`, `uafx/fxserver/cmfile.go`) and in the GDS
+client (`gds/pull.go`, `gds/gds.go`, `gds/trustlist.go`), and the audit event
+of each alarm Method was a table (`server/alarms_methods.go`). The shelving
+transitions are a switch (`server/alarms.go`), the mandatory children of UAFX
+lists (`uafx/inspect.go`, `uafx/fxcm/verify.go`).
 
 The pilot is a public Part 20 FileType and FileDirectoryType, server and
 client, which replaces the four FileType implementations (TrustList, push,
@@ -104,13 +104,14 @@ UpdateCertificate, CreateSelfSignedCertificate, DeleteCertificate,
 GetCertificates, ApplyChanges, CreateSigningRequest, CancelChanges,
 GetRejectedList, ResetToServerDefaults) for push certificate management
 (`server/push_methods.go`) and the `gds` push client;
-SecurityGroupFolderType (OPC 10000-14 §8.5: AddSecurityGroup,
+SecurityGroupType (OPC 10000-14 §8.4: InvalidateKeys, ForceKeyRotation)
+and SecurityGroupFolderType (§8.5: AddSecurityGroup,
 RemoveSecurityGroup, AddSecurityGroupFolder, RemoveSecurityGroupFolder)
 for the SKS and the `uafx/fxcm` RemoteSKS; PublishSubscribeType (§9.1.3:
 SetSecurityKeys, AddConnection, RemoveConnection), whose SetSecurityKeys
 `EnableSecurityKeyPush` and `pubsub/sks` use; and PubSubKeyPushTargetType
-and PubSubKeyPushTargetFolderType (§8.6, §8.7), contracts only, as the
-server has no push targets. The PubSub configuration model is done:
+and PubSubKeyPushTargetFolderType (§8.6, §8.7), for the push targets of the
+SKS (`server.SKSKeyPusher`, phase 6). The PubSub configuration model is done:
 DataSetFolderType (§9.1.4.5), PubSubConnectionType (§9.1.5), WriterGroupType
 and ReaderGroupType (§9.1.6), PubSubStatusType (§9.1.10) and
 PubSubDiagnosticsType (§9.1.11), with AddConnection and RemoveConnection of
@@ -127,6 +128,14 @@ another namespace as an ExtensionObject, NodeIds by namespace URI) and
 emits a contracts package per namespace; `gds/gdsmethod` has the
 DirectoryType and CertificateDirectoryType Methods (OPC 10000-12 §6.5,
 §7.9), which the Directory of `gds/gdsserver` and `gds.PullClient` use.
+The alarm families are done: ConditionType, DialogConditionType,
+AcknowledgeableConditionType, AlarmConditionType, ShelvedStateMachineType
+and AlarmMetricsType (OPC 10000-9 §5.5 to §5.8, §9.4), for the alarm Methods
+of the server (`server/alarms_methods.go`, `server/alarms_methods105.go`,
+`server/alarms_metrics.go`) and the arguments of the client. A contract also
+has the EventTypes of the AlwaysGeneratesEvent references of its Method
+(OPC 10000-3 §7.16; `Method.Events`), and the server generates the audit
+event of each alarm Method from them.
 The Call service checks the built-in type and ValueRank of the arguments
 of every namespace against the InputArguments Property (a DataType of a
 companion specification by its supertypes), and a handler names the
@@ -142,10 +151,9 @@ generated contracts would check them once for core, GDS, PubSub, UAFX and
 companion specifications. Also remaining:
 the UAFX AutomationComponentType and FunctionalEntityType Methods, whose
 arguments are DataTypes of a third NodeSet (UAFX Data, see
-`TestNextFamilies`); the Methods of alarms and of UAFX, still written by
-hand; and the events a Method
-generates (AlwaysGeneratesEvent), mandatory children and state machine
-transitions, which are not generated.
+`TestNextFamilies`), the Methods of UAFX still being written by hand; and
+the mandatory children and state machine transitions, which are not
+generated.
 
 ## Phase 3: core symmetry
 
@@ -291,9 +299,7 @@ session with Republish, splits the requests of every service by the
 OperationLimits of the server, and documents its capacities and time
 synchronization ([client-guide.md](client-guide.md#capacities)); tests show
 case-sensitive NodeIds and BrowseNames, a DerivedSignatureKeyLength of 0 for
-SecurityPolicy None and a client against a server without type nodes. Left
-of the mandatory client units: Security Policy Required and a default
-ApplicationInstanceCertificate.
+SecurityPolicy None and a client against a server without type nodes.
 
 Discovery and fallback slice (v1.43.0): `WatchServers` and `WatchEndpoints`
 (Discovery Client Find Servers Dynamic and Get Endpoints Dynamic) and
@@ -302,16 +308,40 @@ Discovery and fallback slice (v1.43.0): `WatchServers` and `WatchEndpoints`
 Client security slice (v1.43.0): `TrustList` and `Client.SetTrustList`, the
 whole pulled trust list with its revocation lists (Pull Model for Global
 Certificate and TrustList Management), and `OnUntrustedCertificate` and
-`InsecureAcceptAnyValidCertificate` (Security Administration), opt in. Standard
-UA Client 2025 has 46 of 48 evidenced, 2 partial and none missing.
+`InsecureAcceptAnyValidCertificate` (Security Administration), opt in. Client
+and server validate the certificate of the peer again at every renewal of the
+SecurityToken, with the trust list of that time (OPC 10000-4 §6.1.7).
 
-Standard UA Client 2025 is not claimed; the gaps are listed in the report and in LIMITATIONS.md.
+Obsolete security policies (v1.43.0): Basic128Rsa15 and Basic256 are refused
+by a client unless `AllowObsoleteSecurityPolicies` names them (Security Policy
+Required).
 
-Next slices: close the rest of the client Profile; make the claim depend on
-the limits the server is configured with as well, and then serve the
-ConformanceUnits Property; ledger rows against independent peers for the
-units tested Go to Go only; the Part 14 UDP UADP Periodic Fixed publisher
-and subscriber Profiles.
+Client default certificate (v1.43.0): `WithDefaultCertificate` (Security
+Default ApplicationInstance Certificate). All 48 mandatory units of Standard
+UA Client 2025 are evidenced, 27 of its optional ones. A client has no
+ServerProfileArray, so nothing is announced on the wire; nothing is certified
+by the OPC Foundation.
+
+Limits slice (v1.43.0): the claim of the server depends on the limits it is
+configured with (sessions, continuation points, operation limits, Publish
+requests, monitored items), and ServerCapabilities.ConformanceUnits lists the
+evidenced units the configuration provides (`WithConformanceUnits` replaces
+the list), see [server-guide.md](server-guide.md).
+
+PubSub inventory (v1.43.0): the Publisher and the Subscriber UDP UADP Periodic
+Fixed 2022 Profile of Part 14, which the pinned export contains, are targets
+of the inventory, with the roles publisher and subscriber. 6 of 14 mandatory
+units of the Publisher and 6 of 15 of the Subscriber are evidenced, the others
+are partial, so neither Profile is. A server does not list them: its
+ServerProfileArray and ConformanceUnits hold the units of the Server category.
+
+Next slices: the partial units of the two PubSub Profiles (several
+DataSetMessages without PayloadHeader, with the GroupVersion,
+NetworkMessageNumber and DataSetOffset of the readers; AscendingWriterId that
+fills up NetworkMessages; the Address of a WriterGroup and the default port
+of UDP; unsolicited announcements of changes; discovery requests of a reader
+only once it receives messages); ledger rows against independent peers for
+the units tested Go to Go only.
 
 ## Phase 6: UAFX Part 84
 
@@ -326,8 +356,17 @@ to `pubsub/sks` with the pull model (Part 81 §6.7.3.2, §6.7.3.3, E.5):
 the SecurityGroups of a set, kept as `sks/` records of the Store, and names
 the SKS in the SecurityKeyServices; `fxserver.ConnectionOptions.SecurityKeys`
 (`sks.Puller`, `sks.EndpointDialer`) pulls the keys on the
-AutomationComponents. Not done: the push model and PubSubKeyPushTargets;
-no ledger row (no peer of opcua-interop implements UAFX). The
+AutomationComponents. Not done: the push model and PubSubKeyPushTargets of a
+set; no ledger row (no peer of opcua-interop implements UAFX). The push model
+of the SKS itself is done (OPC 10000-14 §8.6, §8.7): `security.KeyPusher`,
+`sks.PushDialer` and the KeyPushTargets of the address space
+(`server.SKSKeyPusher`), InvalidateKeys and ForceKeyRotation (§8.4.2,
+§8.4.3), which push too, the SecurityGroupFolder Methods (§8.5.4, §8.5.5),
+and the check of the target that the caller is the SKS of its
+SecurityKeyServices (§9.1.3.3). Not done: PubSubKeyPushTargets of a
+PubSubConfiguration file (§8.6.2, CloseAndUpdate); push targets that survive
+a restart; the Force key reset bit of a Publisher (§7.2.4.4.2);
+SupportedSecurityPolicyUris (§8.5.1); no ledger row. The
 AutomationComponentLog and the ConnectionManagerLog (Part 81 §6.2.2, §6.7.2;
 OPC 10000-26 §5): `fxserver.ConnectionOptions.Log` and
 `fxserver.ConnectionManagerOptions.Log` add the LogObjects with GetRecords,

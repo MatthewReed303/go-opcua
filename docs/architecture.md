@@ -77,6 +77,7 @@ Packages are tiered by intended audience and stability commitment:
 | `internal/testutil/` | Test server/client helpers for integration tests |
 | `internal/goname/` | Shared identifier normalization for code generators |
 | `internal/qos/` | QosCategory and DatagramQos of PubSub datagrams: normalization, validation by direction and comparison, for `pubsub/` and the capabilities of `uafx/fxserver/` |
+| `internal/appcert/` | Default ApplicationInstanceCertificate of `opcua.WithDefaultCertificate` and `server.WithDefaultCertificate` |
 | `internal/trustlist/` | Validation of a certificate against a TrustListDataType, revocation lists included, for the client and the push management of `server/` |
 | `internal/websocket/` | RFC 6455 framing, messages and handshake of the `opc.wss` transport |
 | `internal/mqtt/`, `internal/amqp/`, `internal/mdns/` | MQTT 3.1.1 / 5.0 and AMQP 1.0 clients of the PubSub transports; the mDNS responder of multicast discovery |
@@ -319,8 +320,8 @@ All subsequent messages use symmetric encryption, which is much faster than asym
 | Policy | Symmetric | Asymmetric | Status |
 |--------|-----------|------------|--------|
 | None | — | — | Active |
-| Basic128Rsa15 | AES-128 / HMAC-SHA1 | RSA-15 | Deprecated |
-| Basic256 | AES-256 / HMAC-SHA1 | RSA-OAEP | Deprecated |
+| Basic128Rsa15 | AES-128 / HMAC-SHA1 | RSA-15 | Deprecated, client opt-in |
+| Basic256 | AES-256 / HMAC-SHA1 | RSA-OAEP | Deprecated, client opt-in |
 | Basic256Sha256 | AES-256 / HMAC-SHA256 | RSA-OAEP | Active |
 | Aes128_Sha256_RsaOaep | AES-128 / HMAC-SHA256 | RSA-OAEP | Modern |
 | Aes256_Sha256_RsaPss | AES-256 / HMAC-SHA256 | RSA-OAEP-SHA256, RSA-PSS-SHA256 | Modern |
@@ -355,6 +356,13 @@ Security tokens have a limited lifetime negotiated during `OpenSecureChannel`. T
 ```
 
 The `uasc.SecureChannel` manages instances (old and new channel states) during renewal. A custom condition locker pauses outgoing messages while token renewal is in progress, preventing messages from being sent with a stale token.
+
+Both sides validate the certificate of the other again at each renewal (Part 4
+§6.1.7), with the validation of a new channel: the client before it sends the
+renewal, without holding the locker (`Config.RenewalCertificateValidator`, set
+by `opcua.Client`), the server before it answers
+(`Config.ClientCertificateValidator`). A refusal closes the channel
+([security guide](security.md#certificates-of-open-connections)).
 
 ---
 
