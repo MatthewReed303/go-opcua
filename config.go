@@ -244,7 +244,7 @@ func ReconnectInterval(d time.Duration) Option {
 }
 
 // Lifetime sets the lifetime of the secure channel in milliseconds.
-// The RequestedLifetime is a UInt32 (Part 4 §5.5.2.2): a negative duration
+// The RequestedLifetime is a UInt32 (Part 4 §5.6.2.2): a negative duration
 // is sent as 0 and one longer than about 49.7 days as the largest value.
 func Lifetime(d time.Duration) Option {
 	return func(cfg *Config) error {
@@ -730,7 +730,7 @@ func SecurityFromEndpoint(ep *ua.EndpointDescription, authType ua.UserTokenType)
 // endpoint from, the answer of GetEndpoints. That answer comes over a
 // channel without security; CreateSession returns the server's endpoints
 // again, over the SecureChannel, and the client verifies the one list with
-// the other (Part 4 §5.6.2, serverEndpoints). When they differ, the client
+// the other (Part 4 §5.7.2.2, serverEndpoints). When they differ, the client
 // closes the session before ActivateSession and Connect fails with an error
 // matching ua.StatusBadSecurityChecksFailed.
 //
@@ -900,7 +900,7 @@ func AuthPrivateKeySigner(key crypto.Signer) Option {
 //
 // tokenData is the opaque token value whose format depends on the token type
 // advertised by the server's UserTokenPolicy (e.g. SAML, JWT, WS-Security).
-// See OPC-UA Part 4, §7.36.6 for details on IssuedIdentityToken encoding.
+// See OPC-UA Part 4, §7.40.6 for details on IssuedIdentityToken encoding.
 //
 // The policy ID is typically set via SecurityFromEndpoint.
 // It can also be set explicitly with AuthPolicyID (in any order).

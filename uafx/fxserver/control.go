@@ -21,6 +21,7 @@ import (
 	"github.com/otfabric/go-opcua/uafx"
 	"github.com/otfabric/go-opcua/uafx/fxacid"
 	"github.com/otfabric/go-opcua/uafx/fxdataid"
+	"github.com/otfabric/go-opcua/uafx/fxmethod"
 )
 
 // ControlGroups (Part 81 §6.5) restrict the Variables and Methods of a
@@ -326,15 +327,8 @@ func (c *Connections) serverMaxInactiveLockTime() time.Duration {
 }
 
 // The MaxInactiveLockTime Property of ServerCapabilities (OPC 10000-100
-// §7.4) and the Methods of LockingServicesType (§7.5 to §7.8) in the DI
-// namespace (package diid).
-const (
-	diMaxInactiveLockTime = diid.MaxInactiveLockTime
-	diInitLock            = diid.LockingServicesTypeInitLock
-	diRenewLock           = diid.LockingServicesTypeRenewLock
-	diExitLock            = diid.LockingServicesTypeExitLock
-	diBreakLock           = diid.LockingServicesTypeBreakLock
-)
+// §7.4) in the DI namespace (package diid).
+const diMaxInactiveLockTime = diid.MaxInactiveLockTime
 
 // durationOf returns the Duration (milliseconds, Part 3 §8.13) v holds.
 func durationOf(v *ua.Variant) time.Duration {
@@ -383,23 +377,17 @@ func (c *Connections) setupGroup(n *ua.NodeID) error {
 		c.ctl.locks[lock.String()] = l
 		c.showLock(l)
 		for _, m := range []struct {
-			name string
-			decl uint32
-			h    server.MethodHandler
-		}{
-			{"InitLock", diInitLock, c.lockHandler(l, c.initLock)},
-			{"RenewLock", diRenewLock, c.lockHandler(l, c.renewLock)},
-			{"ExitLock", diExitLock, c.lockHandler(l, c.exitLock)},
-			{"BreakLock", diBreakLock, c.lockHandler(l, c.breakLock)},
-		} {
-			mid := c.diChild(lock, m.name)
+			lockMethod
+			f func(ctx context.Context, l *itemLock) (int32, ua.StatusCode)
+		}{{initLock, c.initLock}, {renewLock, c.renewLock}, {exitLock, c.exitLock}, {breakLock, c.breakLock}} {
+			mid := c.diChild(lock, m.Name)
 			if mid == nil {
 				continue
 			}
-			if err := c.ensureArgumentsIn(mid, ua.NewNumericNodeID(c.ns.DI, m.decl)); err != nil {
+			if err := c.ensureArgumentsIn(mid, m.NodeID(c.ns.DI)); err != nil {
 				return err
 			}
-			c.srv.RegisterSerialMethod(lock, mid, m.h)
+			c.srv.RegisterSerialMethod(lock, mid, m.handler(c.lockHandler(l, m.f)))
 		}
 	}
 	c.write(g.isControlled, false)
@@ -785,18 +773,17 @@ func (c *Connections) tickLocks() {
 	c.showLock(changed...)
 }
 
-// lockHandler serves a Method of the Lock l with f, which returns the
-// LockStatus.
-func (c *Connections) lockHandler(l *itemLock, f func(ctx context.Context, l *itemLock) (int32, ua.StatusCode)) server.MethodHandler {
-	return func(ctx context.Context, _, _ *ua.NodeID, _ []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
+// lockHandler calls f, which returns the status of a Method of the Lock l
+// (0 is OK), and shows the Lock.
+func (c *Connections) lockHandler(l *itemLock, f func(ctx context.Context, l *itemLock) (int32, ua.StatusCode)) func(ctx context.Context) (int32, ua.StatusCode) {
+	return func(ctx context.Context) (int32, ua.StatusCode) {
 		c.call.Lock()
 		defer c.call.Unlock()
 		st, sc := f(ctx, l)
-		if sc != ua.StatusOK {
-			return nil, sc
+		if sc == ua.StatusOK {
+			c.showLock(l)
 		}
-		c.showLock(l)
-		return []*ua.Variant{ua.MustVariant(st)}, ua.StatusOK
+		return st, sc
 	}
 }
 
@@ -880,21 +867,6 @@ func (c *Connections) groupHandler(g *controlGroup, f func(ctx context.Context, 
 	}
 }
 
-// lockContext returns the LockContext argument; ok is false when it is not
-// a String.
-func lockContext(args []*ua.Variant) (string, bool) {
-	if len(args) != 1 || args[0] == nil {
-		return "", false
-	}
-	switch v := args[0].Value().(type) {
-	case nil:
-		return "", true
-	case string:
-		return v, true
-	}
-	return "", false
-}
-
 // ownerOf returns the owner a LockContext names (Part 81 Table 64): the
 // ConnectionEndpoint whose NodeId it is in string form, or the client of
 // that ApplicationUri; the caller's client for a null or empty one. It is
@@ -932,18 +904,18 @@ func nodeIDString(s string) bool {
 
 // establishControl is EstablishControl (Part 81 §6.5.3).
 func (c *Connections) establishControl(ctx context.Context, g *controlGroup, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
-	lc, ok := lockContext(args)
-	if !ok {
-		return nil, ua.StatusBadInvalidArgument
-	}
-	if sc := c.authorize(ctx, ControlRequest{Operation: ControlEstablish, Group: g.id, LockContext: lc}); sc != ua.StatusOK {
+	var in fxmethod.ControlGroupTypeEstablishControlInput
+	if sc := unpack(ctx, fxmethod.ControlGroupTypeEstablishControl, args, &in); sc != ua.StatusOK {
 		return nil, sc
 	}
-	st := lockInvalid
-	if o := c.ownerOf(ctx, lc); o != nil {
-		st = c.control(g, o)
+	if sc := c.authorize(ctx, ControlRequest{Operation: ControlEstablish, Group: g.id, LockContext: in.LockContext}); sc != ua.StatusOK {
+		return nil, sc
 	}
-	return []*ua.Variant{ua.MustVariant(st)}, ua.StatusOK
+	out := fxmethod.ControlGroupTypeEstablishControlOutput{LockStatus: lockInvalid}
+	if o := c.ownerOf(ctx, in.LockContext); o != nil {
+		out.LockStatus = c.control(g, o)
+	}
+	return out.Pack(), ua.StatusOK
 }
 
 // control takes the Locks of g for o and makes o its controller.
@@ -964,8 +936,8 @@ func (c *Connections) control(g *controlGroup, o *lockOwner) int32 {
 // releaseControl is ReleaseControl (Part 81 §6.5.4). A ControlGroup a
 // ConnectionEndpoint controls is released by CloseConnections (§6.5.2).
 func (c *Connections) releaseControl(ctx context.Context, g *controlGroup, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
-	if len(args) != 0 {
-		return nil, ua.StatusBadInvalidArgument
+	if err := fxmethod.ControlGroupTypeReleaseControl.UnpackArguments(false, args); err != nil {
+		return nil, server.ArgumentStatus(ctx, err)
 	}
 	if sc := c.authorize(ctx, ControlRequest{Operation: ControlRelease, Group: g.id}); sc != ua.StatusOK {
 		return nil, sc
@@ -1009,11 +981,17 @@ func (c *Connections) release(g *controlGroup) {
 	c.setControlled(g, nil)
 }
 
-// reassignControl is ReassignControl (Part 81 §6.5.5).
+// reassignControl is ReassignControl (Part 81 §6.5.5): a null, invalid or
+// non-existing LockContext is Bad_InvalidArgument (Table 70), with the
+// inputArgumentResult Bad_OutOfRange (OPC 10000-4 §5.12.2.4, Table 62).
 func (c *Connections) reassignControl(ctx context.Context, g *controlGroup, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
-	lc, ok := lockContext(args)
-	if !ok || lc == "" {
-		return nil, ua.StatusBadInvalidArgument
+	var in fxmethod.ControlGroupTypeReassignControlInput
+	if sc := unpack(ctx, fxmethod.ControlGroupTypeReassignControl, args, &in); sc != ua.StatusOK {
+		return nil, sc
+	}
+	lc := in.LockContext
+	if lc == "" {
+		return nil, server.InvalidArguments(ctx, []ua.StatusCode{ua.StatusBadOutOfRange})
 	}
 	if sc := c.authorize(ctx, ControlRequest{Operation: ControlReassign, Group: g.id, LockContext: lc}); sc != ua.StatusOK {
 		return nil, sc
@@ -1023,9 +1001,10 @@ func (c *Connections) reassignControl(ctx context.Context, g *controlGroup, args
 	}
 	o := c.ownerOf(ctx, lc)
 	if o == nil {
-		return nil, ua.StatusBadInvalidArgument
+		return nil, server.InvalidArguments(ctx, []ua.StatusCode{ua.StatusBadOutOfRange})
 	}
-	return []*ua.Variant{ua.MustVariant(c.reassign(g, o))}, ua.StatusOK
+	out := fxmethod.ControlGroupTypeReassignControlOutput{LockStatus: c.reassign(g, o)}
+	return out.Pack(), ua.StatusOK
 }
 
 // reassign gives the held Locks of g to o and makes o its controller.

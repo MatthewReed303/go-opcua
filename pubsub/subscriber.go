@@ -67,6 +67,12 @@ type readerSnap struct {
 	metaTopic string
 	// timeout is the MessageReceiveTimeout of the reader.
 	timeout time.Duration
+	// groupVersion, nmNumber, dsOffset and classID are those of a UADP
+	// reader.
+	groupVersion uint32
+	nmNumber     uint16
+	dsOffset     uint16
+	classID      *ua.GUID
 }
 
 func (p *PubSub) snapshotReaders(c *connection) []readerSnap {
@@ -79,7 +85,8 @@ func (p *PubSub) snapshotReaders(c *connection) []readerSnap {
 			if !r.running {
 				continue
 			}
-			s := readerSnap{r: r, pub: r.pub, hasPub: r.hasPub, wgid: r.cfg.WriterGroupID, dswid: r.cfg.DataSetWriterID, mode: r.mode, groupID: r.groupID, timeout: r.timeout}
+			s := readerSnap{r: r, pub: r.pub, hasPub: r.hasPub, wgid: r.cfg.WriterGroupID, dswid: r.cfg.DataSetWriterID, mode: r.mode, groupID: r.groupID, timeout: r.timeout,
+				groupVersion: r.groupVersion, nmNumber: r.nmNumber, dsOffset: r.dsOffset, classID: r.classID}
 			if r.brokerTS != nil {
 				s.topic, s.metaTopic = r.brokerTS.QueueName, r.brokerTS.MetaDataQueueName
 			}
@@ -89,10 +96,15 @@ func (p *PubSub) snapshotReaders(c *connection) []readerSnap {
 	return out
 }
 
-// samePublisher compares PublisherIds by value: the JSON mapping carries
-// them as strings, so a numeric id may come back with another type.
-func samePublisher(a, b message.PublisherID) bool {
-	return a.String() == b.String()
+// samePublisher compares PublisherIds: "PublisherIds are only equal if they
+// have the same DataTypes and equal values" (Part 14 §7.2.4.4.2 Table 154). The
+// JSON mapping carries them as strings (§7.2.5.3): there the values
+// decide.
+func samePublisher(a, b message.PublisherID, enc encoding) bool {
+	if enc == encJSON {
+		return a.String() == b.String()
+	}
+	return a.Equal(b)
 }
 
 // pubOf returns the PublisherId of a DataSetMessage: its own (JSON) or the
@@ -114,6 +126,35 @@ func wgOf(nm *message.NetworkMessage) (uint16, bool) {
 		return nm.GroupHeader.WriterGroupID, true
 	}
 	return 0, false
+}
+
+// numberOf returns the NetworkMessageNumber of a UADP NetworkMessage. The
+// field "is required if more than one NetworkMessage is needed to transfer all
+// DataSets of the group" (Part 14 §6.3.1.1.4 Table 97): without it the
+// NetworkMessage is the only one, number 1 (§6.3.1.3.4).
+func numberOf(nm *message.NetworkMessage) uint16 {
+	m := nm.UADPMask
+	if m&ua.UADPNetworkMessageContentMaskGroupHeader != 0 && m&ua.UADPNetworkMessageContentMaskNetworkMessageNumber != 0 {
+		return nm.GroupHeader.NetworkMessageNumber
+	}
+	return 1
+}
+
+// hasPayloadHeader reports whether a UADP NetworkMessage has a PayloadHeader.
+func hasPayloadHeader(nm *message.NetworkMessage) bool {
+	return nm.UADPMask&ua.UADPNetworkMessageContentMaskPayloadHeader != 0
+}
+
+// version tells whether a UADP NetworkMessage has the GroupVersion a reader
+// expects (Part 14 §6.3.1.4.1), 0 for any. One without the field is not of a
+// version the reader knows.
+func (s *readerSnap) version(nm *message.NetworkMessage, enc encoding) bool {
+	if enc != encUADP || s.groupVersion == 0 || nm.Type != message.NetworkMessageDataSet {
+		return true
+	}
+	m := nm.UADPMask
+	return m&ua.UADPNetworkMessageContentMaskGroupHeader != 0 && m&ua.UADPNetworkMessageContentMaskGroupVersion != 0 &&
+		nm.GroupHeader.GroupVersion == s.groupVersion
 }
 
 // topicMatch matches an MQTT topic against a filter with + and #.
@@ -151,7 +192,7 @@ func (s *readerSnap) matches(nm *message.NetworkMessage, dsm *message.DataSetMes
 			if enc != encJSON || dsm != nil {
 				return false
 			}
-		} else if !samePublisher(id, s.pub) {
+		} else if !samePublisher(id, s.pub, enc) {
 			return false
 		}
 	}
@@ -165,6 +206,16 @@ func (s *readerSnap) matches(nm *message.NetworkMessage, dsm *message.DataSetMes
 		if !ok || wg != s.wgid {
 			return false
 		}
+	}
+	if s.classID != nil && enc == encUADP &&
+		(nm.UADPMask&ua.UADPNetworkMessageContentMaskDataSetClassID == 0 || !sameGUID(nm.DataSetClassID, s.classID)) {
+		// The "DataSet class related filter" (Part 14 §6.3.1.4.4).
+		return false
+	}
+	if s.nmNumber != 0 && enc == encUADP && (nm.Chunk == nil || !hasPayloadHeader(nm)) && numberOf(nm) != s.nmNumber {
+		// The chunks of a DataSetMessage have numbers of their own:
+		// their PayloadHeader says whose it is.
+		return false
 	}
 	if s.dswid != 0 {
 		if dsm != nil {
@@ -265,13 +316,25 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 	// hdr are the readers whose filter the header of the message matched,
 	// for the diagnostics.
 	var hdr []*readerSnap
+	// cur are those of them that expect its GroupVersion; head is the header.
+	var cur []readerSnap
+	var head *message.NetworkMessage
+	// positions are the readers of the positions of opts.Layout.
+	var positions []*readerSnap
+	// failed are the readers of DataSetMessages that could not be decoded
+	// beside others, with the first error.
+	var failed []*readerSnap
+	var failure error
 	opts := &decodeOptions{}
 	opts.DecodeOptions = uadp.DecodeOptions{
 		Accept: func(h *message.NetworkMessage) bool {
-			hdr = hdr[:0]
+			head, hdr, cur = h, hdr[:0], cur[:0]
 			for i := range snap {
 				if snap[i].matches(h, nil, enc, m.Topic) {
 					hdr = append(hdr, &snap[i])
+					if snap[i].version(h, enc) {
+						cur = append(cur, snap[i])
+					}
 				}
 			}
 			return len(hdr) > 0
@@ -299,7 +362,32 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 			return max(mode, ua.MessageSecurityModeNone), ks, nil
 		},
 		MetaData: func(pub message.PublisherID, wgid, dswid uint16) *ua.DataSetMetaDataType {
-			return p.lookupMetaData(snap, pub, wgid, dswid)
+			if enc == encUADP {
+				return p.lookupMetaData(cur, enc, pub, wgid, dswid)
+			}
+			return p.lookupMetaData(snap, enc, pub, wgid, dswid)
+		},
+		Layout: func(*message.NetworkMessage) []uadp.MessagePosition {
+			var ps []uadp.MessagePosition
+			ps, positions = p.layoutOf(cur, len(hdr) > len(cur))
+			return ps
+		},
+		// A DataSetMessage that cannot be decoded costs the readers that
+		// take it; "A Subscriber can skip DataSetMessages" it does not
+		// expect (§7.2.4.5.2).
+		MessageError: func(i int, dswid uint16, err error) {
+			for j := range cur {
+				s := &cur[j]
+				switch {
+				case positions != nil && s != positions[i] && (positions[i] != nil || s.dsOffset != 0):
+				case positions == nil && s.dswid != 0 && s.dswid != dswid:
+				default:
+					failed = append(failed, s)
+					if failure == nil {
+						failure = err
+					}
+				}
+			}
 		},
 	}
 
@@ -324,7 +412,7 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 			p.decodeFailed(c, gen, snap, hdr, err)
 			return
 		}
-		p.applyMetaData(c, gen, md.PublisherID, md.DataSetWriterID, md.MetaData, ua.MessageSecurityModeNone, "")
+		p.applyMetaData(c, gen, enc, md.PublisherID, md.DataSetWriterID, md.MetaData, ua.MessageSecurityModeNone, "")
 		return
 	}
 	if enc == encJSON {
@@ -354,7 +442,15 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 		if errors.Is(err, uadp.ErrFiltered) {
 			return
 		}
-		p.decodeFailed(c, gen, snap, hdr, err)
+		// Without a reader of its GroupVersion a message that passed the
+		// security checks is of another layout, not malformed.
+		old := head != nil && len(hdr) > len(cur) && !isSecurityError(err)
+		if !old || len(cur) > 0 {
+			p.decodeFailed(c, gen, snap, hdr, err)
+		}
+		if old {
+			p.groupVersionMismatch(c, gen, hdr, head, enc, keyGroup)
+		}
 		return
 	}
 	if nm.Action != nil && nm.Chunk == nil {
@@ -386,6 +482,15 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 			}
 			return
 		}
+		if hasPayloadHeader(nm) {
+			// The number of its last chunk is not that of the message.
+			for i := range snap {
+				snap[i].nmNumber = 0
+			}
+		}
+	}
+	if failure != nil {
+		p.decodeFailed(c, gen, nil, failed, failure)
 	}
 	got := securityOf(nm)
 	if nm.Type == message.NetworkMessageDiscoveryResponse {
@@ -400,7 +505,7 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 				p.decodeFailed(c, gen, snap, hdr, err)
 				return
 			}
-			p.applyMetaData(c, gen, nm.PublisherID, d.DataSetWriterID, d.MetaData, securityOf(nm), keyGroup)
+			p.applyMetaData(c, gen, enc, nm.PublisherID, d.DataSetWriterID, d.MetaData, securityOf(nm), keyGroup)
 		}
 		return
 	}
@@ -413,19 +518,96 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 		return
 	}
 	p.countReceived(hdr, got, keyGroup)
-	for _, dsm := range nm.Messages {
+	p.refuseVersion(hdr, nm, enc, got, keyGroup)
+	for j, dsm := range nm.Messages {
+		if dsm == nil {
+			continue // MessageError
+		}
 		for i := range snap {
 			s := &snap[i]
-			if !s.matches(nm, dsm, enc, m.Topic) || !s.secured(got, keyGroup) {
+			if positions != nil && positions[j] != nil {
+				if s.r != positions[j].r {
+					continue
+				}
+			} else if s.dsOffset != 0 && enc == encUADP && !hasPayloadHeader(nm) {
 				continue
 			}
-			r := s.r
-			if !r.running || r.group.state != ua.PubSubStateOperational {
+			if !s.matches(nm, dsm, enc, m.Topic) || !s.version(nm, enc) || !s.secured(got, keyGroup) || !s.r.active() {
 				continue
 			}
-			p.processDSM(r, nm, dsm, enc, recv)
+			p.processDSM(s.r, nm, dsm, enc, recv)
 		}
 	}
+}
+
+// active reports whether the reader takes messages. p.mu is held.
+func (r *dataSetReader) active() bool {
+	return r.running && r.group.state == ua.PubSubStateOperational
+}
+
+// layoutOf returns the places of the DataSetMessages in a NetworkMessage
+// without PayloadHeader that the readers have a DataSetOffset for (Part 14
+// §6.3.1.4.3), with the reader of each, and the beginning of the payload, with
+// no reader, if one has none. refused: readers of another GroupVersion matched
+// the header. The result is nil if no reader knows a place and none was
+// refused.
+func (p *PubSub) layoutOf(readers []readerSnap, refused bool) ([]uadp.MessagePosition, []*readerSnap) {
+	p.lock()
+	defer p.unlock()
+	first, known := false, refused && len(readers) == 0
+	ps := []uadp.MessagePosition{}
+	var of []*readerSnap
+	for i := range readers {
+		s := &readers[i]
+		if s.dsOffset == 0 {
+			first = true
+			continue
+		}
+		known = true
+		pos := uadp.MessagePosition{DataSetOffset: s.dsOffset, DataSetWriterID: s.dswid}
+		if s.r.md != nil && len(s.r.md.Fields) > 0 {
+			pos.MetaData = s.r.md
+		}
+		ps = append(ps, pos)
+		of = append(of, s)
+	}
+	switch {
+	case !known:
+		return nil, nil
+	case first:
+		ps = append(ps, uadp.MessagePosition{})
+		of = append(of, nil)
+	}
+	return ps, of
+}
+
+// groupVersionMismatch refuses a message that could not be decoded for the
+// readers of another GroupVersion.
+func (p *PubSub) groupVersionMismatch(c *connection, gen uint64, hdr []*readerSnap, nm *message.NetworkMessage, enc encoding, keyGroup string) {
+	p.lock()
+	defer p.unlock()
+	if c.gen == gen {
+		p.refuseVersion(hdr, nm, enc, securityOf(nm), keyGroup)
+	}
+}
+
+// refuseVersion counts a NetworkMessage of another GroupVersion than a reader
+// expects: the layout the reader knows is not that of the message. p.mu is
+// held.
+func (p *PubSub) refuseVersion(hdr []*readerSnap, nm *message.NetworkMessage, enc encoding, got ua.MessageSecurityMode, keyGroup string) {
+	for _, s := range hdr {
+		if !s.version(nm, enc) && s.secured(got, keyGroup) && s.r.active() {
+			p.versionMismatch(s.r)
+		}
+	}
+}
+
+// versionMismatch counts a message of another version than the reader knows
+// and asks for the DataSetMetaData of that version. p.mu is held.
+func (p *PubSub) versionMismatch(r *dataSetReader) {
+	r.ctr.VersionMismatches++
+	p.count(&r.base, CounterFailedDataSetMessages, 1)
+	p.metaDataMismatch(r)
 }
 
 // reassemble adds a received chunk to the reassembly of its connection
@@ -553,7 +735,7 @@ func (p *PubSub) decodeFailed(c *connection, gen uint64, snap []readerSnap, hdr 
 
 // lookupMetaData returns the DataSetMetaData of the reader that takes the
 // messages of a writer. Without a PayloadHeader the writer id is 0.
-func (p *PubSub) lookupMetaData(snap []readerSnap, pub message.PublisherID, wgid, dswid uint16) *ua.DataSetMetaDataType {
+func (p *PubSub) lookupMetaData(snap []readerSnap, enc encoding, pub message.PublisherID, wgid, dswid uint16) *ua.DataSetMetaDataType {
 	p.lock()
 	defer p.unlock()
 	// The reader with the most specific filter: an unfiltered reader may
@@ -562,13 +744,18 @@ func (p *PubSub) lookupMetaData(snap []readerSnap, pub message.PublisherID, wgid
 	bestScore := -1
 	for i := range snap {
 		s := &snap[i]
-		if s.hasPub && !samePublisher(s.pub, pub) {
+		if s.hasPub && !samePublisher(s.pub, pub, enc) {
 			continue
 		}
 		if s.wgid != 0 && wgid != 0 && s.wgid != wgid {
 			continue
 		}
 		if s.dswid != 0 && dswid != 0 && s.dswid != dswid {
+			continue
+		}
+		if dswid == 0 && s.dsOffset != 0 {
+			// The message of an unknown writer is at the beginning of
+			// the payload, that of this reader at its DataSetOffset.
 			continue
 		}
 		if s.r.md == nil || len(s.r.md.Fields) == 0 {
@@ -616,7 +803,7 @@ var errMetaDataTooLarge = errors.New("pubsub: DataSetMetaData too large")
 // of a writer with DataSetMetaData received from it. mode and keyGroup are
 // the security of the message the DataSetMetaData came with: readers that
 // require more do not take it.
-func (p *PubSub) applyMetaData(c *connection, gen uint64, pub message.PublisherID, dswid uint16, md *ua.DataSetMetaDataType, mode ua.MessageSecurityMode, keyGroup string) {
+func (p *PubSub) applyMetaData(c *connection, gen uint64, enc encoding, pub message.PublisherID, dswid uint16, md *ua.DataSetMetaDataType, mode ua.MessageSecurityMode, keyGroup string) {
 	if md == nil {
 		return
 	}
@@ -627,7 +814,7 @@ func (p *PubSub) applyMetaData(c *connection, gen uint64, pub message.PublisherI
 	}
 	for _, g := range c.rgs {
 		for _, r := range g.readers {
-			if !r.running || (r.hasPub && !samePublisher(r.pub, pub)) || (r.cfg.DataSetWriterID != 0 && r.cfg.DataSetWriterID != dswid) {
+			if !r.running || (r.hasPub && !samePublisher(r.pub, pub, enc)) || (r.cfg.DataSetWriterID != 0 && r.cfg.DataSetWriterID != dswid) {
 				continue
 			}
 			if r.mode > ua.MessageSecurityModeNone && (mode < r.mode || r.groupID != keyGroup) {
@@ -714,6 +901,16 @@ func hasMajorVersion(dsm *message.DataSetMessage, enc encoding) bool {
 	return dsm.UADPMask&ua.UADPDataSetMessageContentMaskMajorVersion != 0
 }
 
+// minorMismatch reports whether a UADP DataSetMessage has another MinorVersion
+// than the DataSetMetaData of its reader, "used as consistency check with the
+// DataSetMetaData available on the Subscriber side" (Part 14 §7.2.4.5.4
+// Table 162).
+func minorMismatch(md *ua.DataSetMetaDataType, dsm *message.DataSetMessage) bool {
+	return md != nil && md.ConfigurationVersion != nil && md.ConfigurationVersion.MinorVersion != 0 &&
+		dsm.UADPMask&ua.UADPDataSetMessageContentMaskMinorVersion != 0 &&
+		dsm.MetaDataVersion.MinorVersion != md.ConfigurationVersion.MinorVersion
+}
+
 // processDSM handles a DataSetMessage for a reader: sequence and version
 // checks, state, merging of delta frames, delivery and target writes. p.mu is
 // held.
@@ -790,10 +987,19 @@ func (p *PubSub) processDSM(r *dataSetReader, nm *message.NetworkMessage, dsm *m
 	}
 	if !keepAlive && r.md != nil && r.md.ConfigurationVersion != nil && r.md.ConfigurationVersion.MajorVersion != 0 &&
 		hasMajorVersion(dsm, enc) && dsm.MetaDataVersion.MajorVersion != r.md.ConfigurationVersion.MajorVersion {
-		r.ctr.VersionMismatches++
-		p.count(&r.base, CounterFailedDataSetMessages, 1)
-		p.metaDataMismatch(r)
+		p.versionMismatch(r)
 		return
+	}
+	if !keepAlive && enc == encUADP && minorMismatch(r.md, dsm) {
+		if !hasMajorVersion(dsm, enc) {
+			// The MinorVersion changes with the MajorVersion too (Part 14
+			// §6.2.3.2.6): alone it does not say that the DataSetMetaData
+			// of the reader still describes the fields.
+			p.versionMismatch(r)
+			return
+		}
+		// Fields were appended: the others are those the reader knows.
+		p.metaDataMismatch(r)
 	}
 
 	r.lastRecv = recv
@@ -866,7 +1072,11 @@ func (p *PubSub) processDSM(r *dataSetReader, nm *message.NetworkMessage, dsm *m
 		fields = st.fields
 	}
 	for j, f := range msgFields {
-		fields[idxs[j]] = normalizeValue(f.Value, mdFields, idxs[j])
+		v := normalizeValue(f.Value, mdFields, idxs[j])
+		if enc == encUADP {
+			v = headerStatus(v, dsm)
+		}
+		fields[idxs[j]] = v
 	}
 
 	ds := &ReceivedDataSet{
@@ -967,12 +1177,34 @@ func sameFieldName(a, b string) bool {
 	return a == b
 }
 
+// headerStatus applies the Status of a UADP DataSetMessage header to a field
+// (Part 14 §6.2.4.2 Table 34): a Bad one leaves no value, an Uncertain one is
+// that of the RawData fields, which have none of their own.
+func headerStatus(dv *ua.DataValue, dsm *message.DataSetMessage) *ua.DataValue {
+	switch {
+	case isBad(dsm.Status):
+		return &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: dsm.Status}
+	case !isGood(dsm.Status) && dsm.FieldEncoding == message.FieldEncodingRawData:
+		cp := *dv
+		cp.Status = dsm.Status
+		cp.EncodingMask |= ua.DataValueStatusCode
+		return &cp
+	}
+	return dv
+}
+
 // normalizeValue turns a field received with the Variant encoding whose
-// value is a StatusCode in place of the value (a Bad status) back into a
-// DataValue with that status.
+// value is a StatusCode in place of the value (a Bad status) or a DataValue
+// of the value and an Uncertain status back into a DataValue with that status
+// (Part 14 §6.2.4.2 Table 34).
 func normalizeValue(dv *ua.DataValue, md []*ua.FieldMetaData, i int) *ua.DataValue {
 	if dv == nil {
 		return &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: ua.StatusBadNoData}
+	}
+	if dv.Value != nil && i < len(md) && md[i] != nil && md[i].BuiltInType != uint8(ua.TypeIDDataValue) {
+		if in, ok := dv.Value.Value().(*ua.DataValue); ok && in != nil && !isGood(in.Status) {
+			return in
+		}
 	}
 	if dv.Value != nil && dv.Value.Type() == ua.TypeIDStatusCode && i < len(md) && md[i] != nil && md[i].BuiltInType != uint8(ua.TypeIDStatusCode) {
 		if sc, ok := dv.Value.Value().(ua.StatusCode); ok && isBad(sc) {

@@ -329,7 +329,7 @@ iteration then ends with `ctx.Err()`). For all four, `Good_NoData` is an empty
 result and a Bad status of the node is the error (a `ua.StatusCode`).
 
 `HistoryReleaseContinuationPoints` sends a HistoryRead with
-`releaseContinuationPoints` set (Part 4 §5.10.3) for continuation points from
+`releaseContinuationPoints` set (Part 4 §5.11.3) for continuation points from
 the low-level `HistoryRead*` calls; `details` is a pointer to the
 HistoryReadDetails the points came from (`*ua.ReadRawModifiedDetails`,
 `*ua.ReadEventDetails`, ...). It returns the status of each node:
@@ -530,7 +530,7 @@ func (n *Node) References(ctx context.Context, refs uint32, dir ua.BrowseDirecti
 func (n *Node) BrowseAll(ctx context.Context, refs uint32, dir ua.BrowseDirection, mask ua.NodeClass, includeSubtypes bool) iter.Seq2[*ua.ReferenceDescription, error]
 ```
 
-These helpers (and `Client.BrowseAll`, `Node.TypeDefinition`, `Node.Walk*`, `Node.BrowseWithDepth`, `Client.MethodArguments`) return a Bad StatusCode of a Browse or BrowseNext result as the error, a `ua.StatusCode` (Part 4 §5.8.2.2): an unknown node is `Bad_NodeIdUnknown`, not an empty list. Good and Uncertain results return their references. The recursive helpers do not descend into targets on other servers (ServerIndex != 0).
+These helpers (and `Client.BrowseAll`, `Node.TypeDefinition`, `Node.Walk*`, `Node.BrowseWithDepth`, `Client.MethodArguments`) return a Bad StatusCode of a Browse or BrowseNext result as the error, a `ua.StatusCode` (Part 4 §5.9.2.4): an unknown node is `Bad_NodeIdUnknown`, not an empty list. Good and Uncertain results return their references. The recursive helpers do not descend into targets on other servers (ServerIndex != 0).
 
 #### Browse path translation
 
@@ -729,7 +729,8 @@ recovery that attempts, per subscription:
 
 1. **TransferSubscriptions** onto the new session
 2. **Republish** of available sequence numbers
-3. **Recreate** the subscription if transfer fails, with its parameters, the
+3. **Recreate** the subscription if the server refuses the transfer or the
+   republish, with its parameters, the
    publishing mode last set with `SetPublishingMode`, its monitored items (in
    their monitoring mode) and the triggering links of `SetTriggering`, which
    are created again with the new server ids of the items
@@ -744,6 +745,18 @@ The handler is called synchronously from the reconnect goroutine and must not
 block — a slow handler stalls recovery for every remaining subscription. Prefer
 enqueueing work (channel / goroutine) and returning immediately. The handler is
 invoked once per subscription after each recovery attempt.
+
+The session is activated on the new secure channel. It is replaced only when
+the server refuses ActivateSession, or has not answered it 10 times in a row
+(OPC 10000-4 §6.7).
+
+When the connection or the session is lost again while TransferSubscriptions
+or Republish is under way, the recovery starts over (OPC 10000-4 §6.7): it
+re-establishes the connection, sends TransferSubscriptions again if the server
+has not answered it, and continues with the Republish of the message expected
+next. The event then covers the whole recovery. A request during which this
+happens 10 times in a row is given up, and the subscriptions concerned are
+recreated.
 
 ```go
 type SubscriptionRecoveryOutcome string
@@ -952,7 +965,7 @@ All option functions return `Option` and are passed to `NewClient`:
 | `SecurityModeString(s string)` | Security mode by name |
 | `SecurityPolicy(s string)` | Security policy URI |
 | `SecurityFromEndpoint(ep *ua.EndpointDescription, authType ua.UserTokenType)` | Derive security mode, policy, and auth token type from a discovered endpoint. CreateSession compares the endpoint with the server's endpoints, and, when `ep` is one of the endpoints `GetEndpoints` returned, the whole answer it came in (see `DiscoveredEndpoints`) |
-| `DiscoveredEndpoints(endpoints []*ua.EndpointDescription)` | The endpoint list the endpoint was selected from; CreateSession compares it with the ServerEndpoints of its response (Part 4 §5.6.2) and Connect fails with `ua.StatusBadSecurityChecksFailed` when they differ. See [docs/security.md](docs/security.md#auto-detection) |
+| `DiscoveredEndpoints(endpoints []*ua.EndpointDescription)` | The endpoint list the endpoint was selected from; CreateSession compares it with the ServerEndpoints of its response (Part 4 §5.7.2.2) and Connect fails with `ua.StatusBadSecurityChecksFailed` when they differ. See [docs/security.md](docs/security.md#auto-detection) |
 | `InsecureSkipDiscoveredEndpointsCheck()` | Turn the comparison of the discovered endpoint list off (the behaviour of v1.32.1) |
 | `SessionName(s string)` | Session name |
 | `SessionTimeout(d time.Duration)` | Session timeout |
@@ -2178,7 +2191,7 @@ func (n *Node) Access(flag ua.AccessLevelType) bool
 `AddRef(o, rt, forward)` records the reference on both nodes: `n` gets the
 reference to `o` and `o` the opposite direction to `n`, so Browse with
 BrowseDirection Inverse or Both finds it from either end (Part 3 §7.1, Part 4
-§5.8.2). Adding a reference again, also from the other end, does not
+§5.9.2). Adding a reference again, also from the other end, does not
 duplicate it. `RemoveRef` removes one end only; `NodeNameSpace.DeleteNode`
 also removes the inverse ends of the deleted node's forward references.
 
@@ -3045,7 +3058,7 @@ type SessionInfo struct {
 type SessionCloseReason int // String()
 const (
     SessionClosedByClient SessionCloseReason // CloseSession
-    SessionTimedOut                          // session timeout (Part 4 §5.6.2)
+    SessionTimedOut                          // session timeout (Part 4 §5.7.2)
     SessionClosedByServer                    // server shutdown
 )
 
@@ -3361,6 +3374,8 @@ type Argument struct {
 }
 func NewMethod(m Method, in, out []Argument) *Method
 func (m *Method) ArgumentsIn(ns uint16) (in, out []*ua.Argument)        // with the namespace index of the server
+func (m *Method) ArgumentsFor(index func(namespaceURI string) uint16) (in, out []*ua.Argument) // DataTypes of several namespaces
+func (m *Method) NullArguments(output bool, args []*ua.Variant) []*ua.Variant // the null value for an empty Variant
 func (m *Method) PackArguments(output bool, values ...any) ([]*ua.Variant, error)
 func (m *Method) UnpackArguments(output bool, args []*ua.Variant, dst ...any) error // dst: pointers
 ```
@@ -3375,6 +3390,12 @@ type DirectoryTypeRegisterApplicationInput struct { Application *ua.ExtensionObj
 type DirectoryTypeRegisterApplicationOutput struct { ApplicationID *ua.NodeID }
 func CallDirectoryTypeRegisterApplication(ctx context.Context, c uamethod.Caller, obj, method *ua.NodeID, in *DirectoryTypeRegisterApplicationInput) (*DirectoryTypeRegisterApplicationOutput, error)
 ```
+
+Package `uafx/fxmethod` has those of the UAFX AutomationComponent and
+ConnectionManager (OPC 10000-81), which `uafx`, `uafx/fxcm` and
+`uafx/fxserver` use ([docs/uafx.md](docs/uafx.md#method-contracts)).
+Package `di/dimethod` has those of LockingServicesType of the DI model (OPC
+10000-100 §7.5 to §7.8), with which `uafx/fxserver` serves its Locks.
 
 ---
 

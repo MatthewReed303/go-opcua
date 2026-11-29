@@ -65,7 +65,7 @@ func (s *Server) initHandlers() {
 	s.RegisterHandler(id.HistoryUpdateRequestEncodingDefaultBinary, attr.HistoryUpdate)
 
 	method := &MethodService{s}
-	// CallRequest is the correct service-level handler per Part 4 §5.11.2.
+	// CallRequest is the correct service-level handler per Part 4 §5.12.2.
 	// CallMethodRequest is the per-method detail within a CallRequest, not a service message.
 	s.RegisterHandler(id.CallRequestEncodingDefaultBinary, method.Call)
 
@@ -266,7 +266,7 @@ func logPanic(l *slog.Logger, what string, r any, args ...any) {
 	l.Error("recovered from panic while "+what, args...)
 }
 
-// checkSession enforces the session state machine of Part 4 §5.6: apart from
+// checkSession enforces the session state machine of Part 4 §5.7: apart from
 // the Discovery services and the services that establish a session, every
 // service is only available within a session that has been activated.
 //

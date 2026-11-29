@@ -141,7 +141,8 @@ type Counters struct {
 	SequenceDiscards uint64
 	SequenceResyncs  uint64
 	// VersionMismatches counts DataSetMessages discarded because their
-	// MetaData version does not match the reader's.
+	// MetaData version or the GroupVersion of their NetworkMessage does not
+	// match the reader's.
 	VersionMismatches uint64
 	// Timeouts counts MessageReceiveTimeouts of readers.
 	Timeouts uint64
@@ -150,8 +151,10 @@ type Counters struct {
 	// StateChanges counts state transitions.
 	StateChanges uint64
 	// Panics counts panics the runtime recovered from: in an application
-	// callback (DataSetHandler, DataSource, TargetWriter, event handler) or
-	// while decoding a received message. They are logged with their stack.
+	// callback (DataSetHandler, DataSource, TargetWriter, event handler,
+	// WithTransportConfig hook, ...), in its log handler or while decoding a
+	// received message. All but those of the log handler are logged with
+	// their stack.
 	Panics uint64
 
 	// ChunksSent and ChunksReceived count UADP chunk NetworkMessages

@@ -12,6 +12,7 @@ import (
 	"github.com/otfabric/go-opcua/server"
 	"github.com/otfabric/go-opcua/ua"
 	"github.com/otfabric/go-opcua/uafx/fxacid"
+	"github.com/otfabric/go-opcua/uafx/fxmethod"
 )
 
 func (c *Connections) closeHandler(ac *automationComponent) server.MethodHandler {
@@ -27,21 +28,11 @@ func (c *Connections) closeHandler(ac *automationComponent) server.MethodHandler
 // Uncertain when an element fails (Table 23) and one StatusCode per element
 // (Table 24).
 func (c *Connections) closeCall(ctx context.Context, ac *automationComponent, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
-	if len(args) != 2 || args[0] == nil || args[1] == nil {
-		return nil, ua.StatusBadArgumentsMissing
+	var in fxmethod.AutomationComponentTypeCloseConnectionsInput
+	if sc := unpack(ctx, fxmethod.AutomationComponentTypeCloseConnections, args, &in); sc != ua.StatusOK {
+		return nil, sc
 	}
-	var nodes []*ua.NodeID
-	switch v := args[0].Value().(type) {
-	case []*ua.NodeID:
-		nodes = v
-	case nil:
-	default:
-		return nil, ua.StatusBadTypeMismatch
-	}
-	remove, ok := args[1].Value().(bool)
-	if !ok {
-		return nil, ua.StatusBadTypeMismatch
-	}
+	nodes, remove := in.ConnectionEndpoints, in.Remove
 	c.call.Lock()
 	defer c.call.Unlock()
 	if c.closed.Load() {
@@ -49,7 +40,7 @@ func (c *Connections) closeCall(ctx context.Context, ac *automationComponent, ar
 		// lists Uncertain only, for errors of single Connections; this
 		// is no such error, and Bad_InvalidState is the general code of
 		// an operation that cannot run in the current state (Part 4
-		// §7.38, Table 182): a library interpretation, as for
+		// §7.38.2, Table 178): a library interpretation, as for
 		// EstablishConnections (Table 9).
 		return nil, ua.StatusBadInvalidState
 	}
@@ -67,7 +58,8 @@ func (c *Connections) closeCall(ctx context.Context, ac *automationComponent, ar
 	}
 	c.refreshAll()
 	c.persistServerPubSub(ctx)
-	return []*ua.Variant{ua.MustVariant(results)}, status
+	out := fxmethod.AutomationComponentTypeCloseConnectionsOutput{Results: results}
+	return out.Pack(), status
 }
 
 func (c *Connections) closeOne(ctx context.Context, n *ua.NodeID, remove bool, scope map[string]bool) ua.StatusCode {

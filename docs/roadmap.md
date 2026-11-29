@@ -25,7 +25,7 @@ Small fixes that customers run into today.
 | Item | Evidence | Reference |
 |---|---|---|
 | UserRolePermissions returns the full RolePermissions, not those of the session's roles | `server/node.go:227` | Part 3, UserRolePermissions Attribute |
-| Cancel drops the cancelled Publish requests without a response; requests put back are lost when the queue is full | `server/session_service.go:600-622` | Part 4 §5.6.5 |
+| Cancel drops the cancelled Publish requests without a response; requests put back are lost when the queue is full | `server/session_service.go:600-622` | Part 4 §5.7.5 |
 | A re-created subscription comes back with PublishingEnabled true and without its triggering links | `subscription.go:655`, LIMITATIONS.md | Part 4, CreateSubscription, SetTriggering |
 | `ImportNodeSetXML` does not remap the namespace indexes of the document and does not reuse a namespace URI the server has | `server/nodeset2_import.go:81-94`; the remapper `internal/nodeset/remap.go` is used by UAFX only | Part 6 Annex F |
 | DeleteRawModified deletes the sample at EndTime, which ReadRaw never returns | `server/historian_ext.go:117-154`, `server/historian.go:175` | Part 11, ReadRawModifiedDetails and DeleteRawModifiedDetails |
@@ -128,6 +128,13 @@ another namespace as an ExtensionObject, NodeIds by namespace URI) and
 emits a contracts package per namespace; `gds/gdsmethod` has the
 DirectoryType and CertificateDirectoryType Methods (OPC 10000-12 §6.5,
 §7.9), which the Directory of `gds/gdsserver` and `gds.PullClient` use.
+The UAFX families are done: the generator reads the NodeSets a family
+requires, and `uafx/fxmethod` has the Methods of AutomationComponentType,
+FunctionalEntityType, FxAssetType, ControlGroupType,
+ConfigurationDataFolderType, ConnectionManagerType and
+ConnectionManagerConfigurationType (OPC 10000-81 §6.2 to §6.7, F.3), whose
+DataTypes are those of the UAFX Data NodeSet, for `uafx`, `uafx/fxcm` and
+`uafx/fxserver`; Verify and VerifyAsset are contracts only.
 The alarm families are done: ConditionType, DialogConditionType,
 AcknowledgeableConditionType, AlarmConditionType, ShelvedStateMachineType
 and AlarmMetricsType (OPC 10000-9 §5.5 to §5.8, §9.4), for the alarm Methods
@@ -136,6 +143,12 @@ of the server (`server/alarms_methods.go`, `server/alarms_methods105.go`,
 has the EventTypes of the AlwaysGeneratesEvent references of its Method
 (OPC 10000-3 §7.16; `Method.Events`), and the server generates the audit
 event of each alarm Method from them.
+The logs and Locks of UAFX are done: LogObjectType (OPC 10000-26 §5.3,
+§5.4) in `uamethod`, for GetRecords of `uafx/fxserver` and
+`uafx.GetRecords` (ReleaseContinuationPoint is a contract only), and
+LockingServicesType (OPC 10000-100 §7.5 to §7.8) in `di/dimethod`, for the
+Locks of the ControlGroups and ConnectionConfigurationSets of
+`uafx/fxserver`.
 The Call service checks the built-in type and ValueRank of the arguments
 of every namespace against the InputArguments Property (a DataType of a
 companion specification by its supertypes), and a handler names the
@@ -148,11 +161,7 @@ the semantic constraints of a Method (value ranges, enumerations, required
 Strings), with their own status per argument, are checked by each handler
 (the GDS Directory with `gds/gdsmethod`); a server binding of the
 generated contracts would check them once for core, GDS, PubSub, UAFX and
-companion specifications. Also remaining:
-the UAFX AutomationComponentType and FunctionalEntityType Methods, whose
-arguments are DataTypes of a third NodeSet (UAFX Data, see
-`TestNextFamilies`), the Methods of UAFX still being written by hand; and
-the mandatory children and state machine transitions, which are not
+companion specifications. Also remaining: the mandatory children and state machine transitions, which are not
 generated.
 
 ## Phase 3: core symmetry
@@ -330,16 +339,26 @@ the list), see [server-guide.md](server-guide.md).
 
 PubSub inventory (v1.43.0): the Publisher and the Subscriber UDP UADP Periodic
 Fixed 2022 Profile of Part 14, which the pinned export contains, are targets
-of the inventory, with the roles publisher and subscriber. 6 of 14 mandatory
-units of the Publisher and 6 of 15 of the Subscriber are evidenced, the others
+of the inventory, with the roles publisher and subscriber. 9 of 14 mandatory
+units of the Publisher and 8 of 15 of the Subscriber are evidenced, the others
 are partial, so neither Profile is. A server does not list them: its
 ServerProfileArray and ConformanceUnits hold the units of the Server category.
 
-Next slices: the partial units of the two PubSub Profiles (several
-DataSetMessages without PayloadHeader, with the GroupVersion,
-NetworkMessageNumber and DataSetOffset of the readers; AscendingWriterId that
-fills up NetworkMessages; the Address of a WriterGroup and the default port
-of UDP; unsolicited announcements of changes; discovery requests of a reader
+Fixed layout (v1.43.0): the DataSetOrderings, several DataSetMessages without
+PayloadHeader, and the ConfiguredSize, NetworkMessageNumber, DataSetOffset and
+GroupVersion of writers and readers, see "Distribution and fixed layout" of
+[pubsub.md](pubsub.md).
+
+RawData and timing (v1.43.0): the padding, default values and restrictions of
+RawData, reserved bits, PublisherIds by DataType, SamplingOffset and
+PublishingOffset in aligned PublishingIntervals, the DataSetClassId of a reader
+and the HeaderLayoutUri, see "RawData" and "Timing in the PublishingInterval" of
+[pubsub.md](pubsub.md).
+
+Next slices: the partial units of the two PubSub Profiles (ReceiveOffset and
+ProcessingOffset; a GroupVersion that follows the configuration, which touches
+the reconcile of a refused change and the persisted and adopted configuration;
+the Address of a WriterGroup and the default port of UDP; unsolicited announcements of changes; discovery requests of a reader
 only once it receives messages); ledger rows against independent peers for
 the units tested Go to Go only.
 
@@ -443,13 +462,9 @@ SubscriberConfiguration ReceiveQos).
 
 ## Release housekeeping
 
-- v1.43.0: `.otfabric/docsync.json` accepts the DS-REL finding of v1.43.0,
-  whose notes are older than a day while it is developed. Remove the entry in
-  a PR of its own right after v1.43.0 is tagged: before the tag, the removal
-  fails the check it restores.
-- docsync: DS-REL does not tell notes of a release under development from
-  those of a forgotten one. Follow-up there: an explicit draft state of a
-  release section, with the rule enforced for finalized notes.
+- v1.43.0: the section in RELEASE.md carries `**Status:** draft`, which docsync
+  (v0.6.0) accepts for longer than a day. The PR that finalizes the notes
+  removes the line (the Release workflow does not refuse a draft); the version is then to be tagged within a day.
 
 ## Later, on demand
 

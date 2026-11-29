@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"time"
 
@@ -24,22 +25,15 @@ import (
 // checks the availability of its keys.
 const keyCheckInterval = time.Second
 
-// runWriterGroup publishes a writer group every PublishingInterval, starting
-// after its offset once the subscriptions of its connection are in place
-// (ready), until ctx ends.
+// runWriterGroup publishes a writer group every PublishingInterval, at its
+// offsets if it has a schedule, starting once the subscriptions of its
+// connection are in place (ready), until ctx ends.
 func (p *PubSub) runWriterGroup(ctx context.Context, g *writerGroup, gen uint64, ready <-chan struct{}) {
 	defer p.wg.Done()
 	select {
 	case <-ctx.Done():
 		return
 	case <-ready:
-	}
-	first := time.NewTimer(g.offset)
-	select {
-	case <-ctx.Done():
-		first.Stop()
-		return
-	case <-first.C:
 	}
 	if g.interval <= 0 {
 		// A group of Action writers on a reliable transport only answers
@@ -56,7 +50,11 @@ func (p *PubSub) runWriterGroup(ctx context.Context, g *writerGroup, gen uint64,
 			}
 		}
 	}
-	p.publishCycle(ctx, g, gen)
+	if g.schedule != nil {
+		p.runSchedule(ctx, g, gen)
+		return
+	}
+	p.publishCycle(ctx, g, gen, 0)
 	t := time.NewTicker(g.interval)
 	defer t.Stop()
 	for {
@@ -64,7 +62,7 @@ func (p *PubSub) runWriterGroup(ctx context.Context, g *writerGroup, gen uint64,
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			p.publishCycle(ctx, g, gen)
+			p.publishCycle(ctx, g, gen, 0)
 		}
 	}
 }
@@ -83,6 +81,31 @@ type outDSM struct {
 	qos   byte
 	// own: the writer has its own queue, its messages are sent alone.
 	own bool
+	// filler: not a message, the place of a writer without one in a
+	// NetworkMessage of static layout.
+	filler bool
+	// lost: counted as not sent.
+	lost bool
+	// err is why it is sent as not valid.
+	err error
+	// size is the encoded size, set by measure.
+	size int
+}
+
+// newOut returns a DataSetMessage of w with the queue it is sent to.
+func newOut(w *dataSetWriter, dsm *message.DataSetMessage) *outDSM {
+	g := w.group
+	o := &outDSM{dsm: dsm, w: w}
+	if g.brokerTS != nil {
+		o.topic = g.brokerTS.QueueName
+		o.qos = qosOf(g.brokerTS.RequestedDeliveryGuarantee, 0)
+	}
+	if w.brokerTS != nil && w.brokerTS.QueueName != "" {
+		o.topic = w.brokerTS.QueueName
+		o.qos = qosOf(w.brokerTS.RequestedDeliveryGuarantee, o.qos)
+		o.own = true
+	}
+	return o
 }
 
 // sendStats are the counters of one publish cycle.
@@ -103,13 +126,14 @@ type sendStats struct {
 }
 
 // publishCycle samples the writers of a group, builds their DataSetMessages
-// and sends them.
-func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64) {
+// and sends them, at their offsets from begin if the group has a schedule.
+func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, begin int64) {
 	if !g.pubMu.lock(ctx) {
 		return
 	}
 	defer g.pubMu.unlock()
 
+	start := time.Now()
 	ks, mode, ok := p.groupKeys(g, gen)
 	if !ok {
 		return
@@ -163,6 +187,7 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64) {
 
 	now := time.Now()
 	var outs []*outDSM
+	withMessage := map[*dataSetWriter]bool{}
 	var metas []*dataSetWriter
 	p.lock()
 	if g.gen != gen {
@@ -175,17 +200,10 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64) {
 			continue
 		}
 		for _, dsm := range p.buildMessages(w, values[i], now) {
-			o := &outDSM{dsm: dsm, w: w}
-			if g.brokerTS != nil {
-				o.topic = g.brokerTS.QueueName
-				o.qos = qosOf(g.brokerTS.RequestedDeliveryGuarantee, 0)
-			}
-			if w.brokerTS != nil && w.brokerTS.QueueName != "" {
-				o.topic = w.brokerTS.QueueName
-				o.qos = qosOf(w.brokerTS.RequestedDeliveryGuarantee, o.qos)
-				o.own = true
-			}
+			o := newOut(w, dsm)
+			o.err = w.checkRawData(dsm)
 			outs = append(outs, o)
+			withMessage[w] = true
 		}
 		if w.brokerTS != nil && w.brokerTS.MetaDataQueueName != "" && w.pds != nil {
 			upd := duration(w.brokerTS.MetaDataUpdateTime)
@@ -197,6 +215,20 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64) {
 			// DiscoveryAnnounceRate (Part 14 §6.4.1.2.3, §6.4.1.3.4).
 			metas = append(metas, w)
 		}
+	}
+	for _, w := range g.writers {
+		if len(withMessage) == 0 || withMessage[w] || w.isAction() || !w.placed() {
+			continue
+		}
+		// "If the DataSetWriter is disabled and the DataSetOffset is not
+		// 0, the valid flag of the DataSetFlags1 in the DataSetMessage
+		// header at the offset shall be false" (Part 14 §6.3.1.3.5); so
+		// is that of a writer without a message in this interval.
+		dsm := p.newDSM(w, message.DataSetMessageKeyFrame, now)
+		dsm.Valid = false
+		o := newOut(w, dsm)
+		o.filler = true
+		outs = append(outs, o)
 	}
 	p.unlock()
 
@@ -212,7 +244,7 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64) {
 		}
 		return nil
 	}
-	enc := &encoder{p: p, g: g, tc: tc, pubID: pubID, ks: ks, mode: mode, lookup: lookup, now: now, st: st}
+	enc := &encoder{p: p, g: g, tc: tc, pubID: pubID, ks: ks, mode: mode, lookup: lookup, now: now, st: st, start: start, begin: begin}
 	if len(outs) > 0 {
 		enc.sendData(ctx, outs)
 	}
@@ -354,28 +386,40 @@ func (p *PubSub) buildMessages(w *dataSetWriter, vals []*ua.DataValue, now time.
 	case w.pds == nil || (w.pds.events == nil && len(w.pds.items) == 0):
 		// Heartbeat writer.
 	case w.pds.events != nil:
-		for _, ev := range w.events {
+		n := len(w.events)
+		if w.placed() {
+			// The one place of the writer takes one event in an
+			// interval; the others wait.
+			n = min(n, 1)
+		}
+		for _, ev := range w.events[:n] {
 			dsm := p.newDSM(w, message.DataSetMessageEvent, now)
+			if g.enc == encUADP {
+				// "The fields of Event DataSetMessages shall be encoded
+				// as Variant" (Part 14 §7.2.4.5.7).
+				dsm.FieldEncoding = message.FieldEncodingVariant
+			}
 			for i, v := range ev {
-				dsm.Fields = append(dsm.Fields, p.field(w, i, &ua.DataValue{EncodingMask: ua.DataValueValue, Value: v}))
+				dsm.Fields = append(dsm.Fields, p.field(w, dsm.FieldEncoding, i, &ua.DataValue{EncodingMask: ua.DataValueValue, Value: v}))
 			}
 			out = append(out, dsm)
 		}
-		w.events = nil
+		w.events = w.events[n:]
 	default:
 		kfc := w.cfg.KeyFrameCount
 		if kfc == 0 {
 			kfc = 1
 		}
 		if w.needKey || kfc == 1 || w.sinceKey >= kfc-1 || len(w.last) != len(vals) {
-			dsm := p.newDSM(w, message.DataSetMessageKeyFrame, now)
-			for i, v := range vals {
-				dsm.Fields = append(dsm.Fields, p.field(w, i, v))
+			out = append(out, p.keyFrame(w, vals, now))
+		} else if w.rawData() {
+			// "RawField encoding shall only be applied to Data Key Frame
+			// DataSetMessages" (Part 14 §7.2.4.5.11); the KeyFrameCount
+			// is the maximum between two of them (§6.2.4.3).
+			w.sinceKey++
+			if !slices.EqualFunc(w.last, vals, sameValue) {
+				out = append(out, p.keyFrame(w, vals, now))
 			}
-			w.last = vals
-			w.sinceKey = 0
-			w.needKey = false
-			out = append(out, dsm)
 		} else {
 			w.sinceKey++
 			var dsm *message.DataSetMessage
@@ -386,7 +430,7 @@ func (p *PubSub) buildMessages(w *dataSetWriter, vals []*ua.DataValue, now time.
 				if dsm == nil {
 					dsm = p.newDSM(w, message.DataSetMessageDeltaFrame, now)
 				}
-				dsm.Fields = append(dsm.Fields, p.field(w, i, v))
+				dsm.Fields = append(dsm.Fields, p.field(w, dsm.FieldEncoding, i, v))
 				w.last[i] = v
 			}
 			if dsm != nil {
@@ -418,6 +462,80 @@ func (p *PubSub) buildMessages(w *dataSetWriter, vals []*ua.DataValue, now time.
 	return out
 }
 
+// keyFrame builds the key frame of a writer.
+func (p *PubSub) keyFrame(w *dataSetWriter, vals []*ua.DataValue, now time.Time) *message.DataSetMessage {
+	dsm := p.newDSM(w, message.DataSetMessageKeyFrame, now)
+	for i, v := range vals {
+		dsm.Fields = append(dsm.Fields, p.field(w, dsm.FieldEncoding, i, v))
+	}
+	if w.rawData() {
+		dsm.Status = rawDataStatus(vals)
+	}
+	w.last = vals
+	w.sinceKey = 0
+	w.needKey = false
+	return dsm
+}
+
+// rawData reports whether the fields of the writer have the RawData field
+// encoding of UADP; for JSON the bit of the DataSetFieldContentMask is
+// another option (Part 14 §6.2.4.2 Table 32).
+func (w *dataSetWriter) rawData() bool {
+	return w.group.enc == encUADP && fieldEncoding(w.cfg.DataSetFieldContentMask) == message.FieldEncodingRawData
+}
+
+// noRawValue reports whether a field has no value RawData can carry.
+func noRawValue(dv *ua.DataValue) bool { return isBad(dv.Status) || variantValue(dv.Value) == nil }
+
+// rawDataStatus returns the header Status of a RawData key frame, whose fields
+// have none of their own (Part 14 §6.2.4.2 Table 34): Uncertain if one is,
+// Uncertain_SubNormal if some have no value, Bad if none has one.
+func rawDataStatus(vals []*ua.DataValue) ua.StatusCode {
+	st, bad := ua.StatusGood, 0
+	for _, v := range vals {
+		switch {
+		case noRawValue(v):
+			bad++
+		case !isGood(v.Status):
+			st = ua.StatusUncertain
+		}
+	}
+	switch {
+	case bad == 0:
+		return st
+	case bad == len(vals):
+		return ua.StatusBad
+	default:
+		return ua.StatusUncertainSubNormal
+	}
+}
+
+var errRawDataStatus = errors.New("pubsub: a RawData field has no value and the DataSetMessageContentMask no Status to say so")
+
+// checkRawData checks a RawData DataSetMessage: "The DataSetMessage valid bit
+// 0 in DataSetFlags1 shall be set to false if the fields do not fulfil these
+// requirements at the time the DataSetMessage is created" (Part 14
+// §7.2.4.5.11). Nor is one valid whose default values nothing tells from
+// values.
+func (w *dataSetWriter) checkRawData(dsm *message.DataSetMessage) error {
+	if !w.rawData() || len(dsm.Fields) == 0 || dsm.FieldEncoding != message.FieldEncodingRawData {
+		return nil
+	}
+	d := w.pds
+	if !d.rawChecked {
+		d.rawChecked, d.rawErr = true, uadp.CheckRawData(d.md)
+	}
+	err := d.rawErr
+	if err == nil && w.uadpMask&ua.UADPDataSetMessageContentMaskStatus == 0 && (dsm.Status == ua.StatusBad || dsm.Status == ua.StatusUncertainSubNormal) {
+		err = errRawDataStatus
+	}
+	if err != nil {
+		dsm.Valid, dsm.Fields = false, nil
+		err = fmt.Errorf("%w (writer %q)", err, w.name)
+	}
+	return err
+}
+
 func (p *PubSub) newDSM(w *dataSetWriter, t message.DataSetMessageType, now time.Time) *message.DataSetMessage {
 	g := w.group
 	mask := w.cfg.DataSetFieldContentMask
@@ -433,6 +551,10 @@ func (p *PubSub) newDSM(w *dataSetWriter, t message.DataSetMessageType, now time
 		Status:            ua.StatusGood,
 		DataSetWriterName: w.name,
 		WriterGroupName:   g.name,
+		ConfiguredSize:    w.size,
+	}
+	if w.placed() {
+		dsm.DataSetOffset = w.dsOffset
 	}
 	if w.pds != nil && w.pds.md != nil && w.pds.md.ConfigurationVersion != nil {
 		dsm.MetaDataVersion = *w.pds.md.ConfigurationVersion
@@ -459,20 +581,31 @@ func fieldEncoding(mask ua.DataSetFieldContentMask) message.FieldEncoding {
 }
 
 // field builds a message field from a sample, keeping only what the
-// DataSetFieldContentMask selects.
-func (p *PubSub) field(w *dataSetWriter, i int, dv *ua.DataValue) *message.Field {
+// DataSetFieldContentMask selects, in the field encoding enc.
+func (p *PubSub) field(w *dataSetWriter, enc message.FieldEncoding, i int, dv *ua.DataValue) *message.Field {
 	f := &message.Field{Index: uint16(i)}
 	if md := w.pds.md; md != nil && i < len(md.Fields) {
 		f.Name = md.Fields[i].Name
 	}
 	mask := w.cfg.DataSetFieldContentMask
-	switch fieldEncoding(mask) {
+	if w.rawData() && enc == message.FieldEncodingRawData && noRawValue(dv) {
+		// The default value is sent (Part 14 §6.2.4.2 Table 34).
+		f.Value = &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: ua.StatusBad}
+		return f
+	}
+	switch enc {
 	case message.FieldEncodingVariant, message.FieldEncodingRawData:
 		v := dv.Value
-		if isBad(dv.Status) && fieldEncoding(mask) == message.FieldEncodingVariant {
+		switch {
+		case enc != message.FieldEncodingVariant:
+		case isBad(dv.Status):
 			// With the Variant encoding a Bad status is sent in place of
-			// the value (Part 14 §7.2.2.3.5).
+			// the value (Part 14 §6.2.4.2 Table 34).
 			v = ua.MustVariant(dv.Status)
+		case w.group.enc == encUADP && !isGood(dv.Status) && v != nil:
+			// "If the status is uncertain in variant encoding, the
+			// value and the status are encoded as DataValue" (Table 34).
+			v = ua.MustVariant(&ua.DataValue{EncodingMask: ua.DataValueValue | ua.DataValueStatusCode, Value: v, Status: dv.Status})
 		}
 		if v == nil {
 			v = ua.MustVariant(nil)
@@ -520,32 +653,47 @@ type encoder struct {
 	now    time.Time
 	st     *sendStats
 	number uint16
+	// start is when the cycle started, begin the beginning of the
+	// PublishingInterval of a schedule and paced the number of
+	// NetworkMessages that waited for their offset.
+	start time.Time
+	begin int64
+	paced int
 }
 
 var errTooLarge = errors.New("pubsub: DataSetMessage exceeds MaxNetworkMessageSize")
 
-// sendData packs DataSetMessages into NetworkMessages: per queue, in the
-// DataSetOrdering of the group, split to fit MaxNetworkMessageSize.
+// sendData packs DataSetMessages into NetworkMessages: those with a static
+// position where it is (sendStatic), the others per queue, in the
+// DataSetOrdering of the group, as many as fit into MaxNetworkMessageSize.
 func (e *encoder) sendData(ctx context.Context, outs []*outDSM) {
 	g := e.g
+	for _, o := range outs {
+		if o.err != nil {
+			e.fail(o.err, true)
+			e.lose([]*outDSM{o})
+		}
+	}
 	ordering := ua.DataSetOrderingTypeUndefined
 	single := false
 	if g.enc == encUADP {
 		ordering = g.uadpMsg.DataSetOrdering
-		if g.uadpMsg.NetworkMessageContentMask&ua.UADPNetworkMessageContentMaskPayloadHeader == 0 {
-			// Without a PayloadHeader a NetworkMessage carries one
-			// DataSetMessage.
-			single = true
-		}
-	}
-	if ordering == ua.DataSetOrderingTypeAscendingWriterIDSingle {
-		single = true
+		// Any distribution is allowed for Undefined. Without a
+		// PayloadHeader nothing in a NetworkMessage tells its
+		// DataSetMessages apart: each is sent alone.
+		single = ordering == ua.DataSetOrderingTypeAscendingWriterIDSingle ||
+			(ordering == ua.DataSetOrderingTypeUndefined && !e.payloadHeader())
 	}
 	if ordering != ua.DataSetOrderingTypeUndefined {
 		sort.SliceStable(outs, func(i, j int) bool {
 			return outs[i].dsm.DataSetWriterID < outs[j].dsm.DataSetWriterID
 		})
 	}
+	maxSize := int(g.cfg.MaxNetworkMessageSize)
+	if maxSize == 0 {
+		maxSize = e.tc.MaxMessageSize()
+	}
+	outs = e.sendStatic(ctx, outs, ordering, maxSize)
 	// Bucket by queue: the group queue first, then the writer queues.
 	var chunks [][]*outDSM
 	var shared []*outDSM
@@ -568,60 +716,308 @@ func (e *encoder) sendData(ctx context.Context, outs []*outDSM) {
 	if len(shared) > 0 {
 		chunks = append([][]*outDSM{shared}, chunks...)
 	}
-
-	maxSize := int(g.cfg.MaxNetworkMessageSize)
-	if maxSize == 0 {
-		maxSize = e.tc.MaxMessageSize()
+	for _, chunk := range chunks {
+		if g.enc != encUADP {
+			e.sendMessages(ctx, chunk, maxSize)
+			continue
+		}
+		for _, part := range e.pack(chunk, maxSize) {
+			e.sendMessages(ctx, part, maxSize)
+		}
 	}
-	for len(chunks) > 0 {
-		chunk := chunks[0]
-		chunks = chunks[1:]
-		nm := e.dataMessage(chunk)
-		b, err := e.encode(nm)
-		if err != nil {
+}
+
+// payloadHeader reports whether the UADP NetworkMessages of the group have a
+// PayloadHeader.
+func (e *encoder) payloadHeader() bool {
+	return e.hasMask(ua.UADPNetworkMessageContentMaskPayloadHeader)
+}
+
+func (e *encoder) hasMask(m ua.UADPNetworkMessageContentMask) bool {
+	return e.g.uadpMsg.NetworkMessageContentMask&m != 0
+}
+
+// pack distributes UADP DataSetMessages over NetworkMessages in their order:
+// "the Publisher shall fill up each NetworkMessage with DataSets with an
+// ascending order of the related DataSetWriterIds as long as the accumulated
+// DataSet sizes will not exceed the MaxNetworkMessageSize" (Part 14
+// §6.3.1.1.3). A NetworkMessage with several has a payload of at most 65535
+// bytes ("If the payload size exceeds 65535, the DataSetMessages shall be
+// allocated to separate NetworkMessages", §7.2.4.5.3), with PayloadHeader at
+// most 255 (Table 160), one DataSetClassId (Table 97, Table 154) and no
+// PromotedFields (Table 154). One DataSetMessage may exceed maxSize: it is
+// sent in chunks.
+func (e *encoder) pack(outs []*outDSM, maxSize int) [][]*outDSM {
+	if len(outs) == 1 && outs[0].dsm.ConfiguredSize == 0 && outs[0].dsm.FieldEncoding != message.FieldEncodingRawData {
+		return [][]*outDSM{outs}
+	}
+	header, trailer, err := e.p.codecs(encUADP).Overhead(e.dataMessage(outs[:1], 1), e.options())
+	if err != nil {
+		e.fail(err, true)
+		e.lose(outs)
+		return nil
+	}
+	ph := e.payloadHeader()
+	var parts [][]*outDSM
+	var cur []*outDSM
+	bytes := 0
+	for _, o := range outs {
+		if err := e.measure(o, int(o.dsm.ConfiguredSize)); err != nil {
 			e.fail(err, true)
-			e.lose(chunk)
-			continue
-		}
-		if maxSize > 0 && len(b) > maxSize {
-			if len(chunk) > 1 {
-				h := len(chunk) / 2
-				chunks = append([][]*outDSM{chunk[:h], chunk[h:]}, chunks...)
-				continue
+			if !ph {
+				// Without it the positions of the others would change.
+				e.lose(outs)
+				return nil
 			}
-			if g.enc != encUADP {
-				e.fail(fmt.Errorf("%w: %d > %d bytes (writer %q)", errTooLarge, len(b), maxSize, chunk[0].w.name), true)
-				e.lose(chunk)
-				continue
-			}
-			e.sendChunks(ctx, chunk[0], maxSize)
+			e.lose([]*outDSM{o})
 			continue
 		}
-		e.number++
-		var own *dataSetWriter
-		if chunk[0].own {
-			own = chunk[0].w
+		if len(cur) > 0 && !e.fits(cur[0], o, len(cur)+1, bytes+o.size, header, trailer, maxSize) {
+			parts = append(parts, cur)
+			cur, bytes = nil, 0
 		}
-		b, ct, err := e.p.body(g.conn, e.tc, g.enc, b)
-		if err != nil {
-			e.fail(err, true)
-			e.lose(chunk)
+		cur = append(cur, o)
+		bytes += o.size
+	}
+	if len(cur) > 0 {
+		parts = append(parts, cur)
+	}
+	return parts
+}
+
+// fits tells whether o joins the NetworkMessage of first: it has n
+// DataSetMessages of together size bytes then. header and trailer are those of
+// a NetworkMessage of one.
+func (e *encoder) fits(first, o *outDSM, n, size, header, trailer, maxSize int) bool {
+	if e.payloadHeader() {
+		if n > uadp.MaxMessages {
+			return false
+		}
+		header += 2 * (n - 1) // DataSetWriterIds
+		size += 2 * n         // Sizes
+	}
+	return size <= uadp.MaxPayloadSize && (maxSize <= 0 || header+size+trailer <= maxSize) && e.joins(first, o)
+}
+
+// joins tells whether the header of the NetworkMessage of first describes o
+// too.
+func (e *encoder) joins(first, o *outDSM) bool {
+	return !e.hasMask(ua.UADPNetworkMessageContentMaskPromotedFields) &&
+		(!e.hasMask(ua.UADPNetworkMessageContentMaskDataSetClassID) || sameClass(first.classID(), o.classID()))
+}
+
+// classID returns the DataSetClassId of the DataSet of the writer, nil if it
+// has none.
+func (o *outDSM) classID() *ua.GUID {
+	if o.w.pds == nil || o.w.pds.md == nil || !hasFieldID(o.w.pds.md.DataSetClassID) {
+		return nil
+	}
+	return o.w.pds.md.DataSetClassID
+}
+
+func sameClass(a, b *ua.GUID) bool { return (a == nil && b == nil) || sameGUID(a, b) }
+
+// measure encodes a DataSetMessage that has room bytes in its NetworkMessage,
+// 0 if it takes what it needs. One that is larger, "the Publisher shall set
+// bit 0 of the DataSetFlags1 to false to indicate that the DataSetMessage is
+// not valid" (Part 14 §6.3.1.3.3), and one with a fixed place that cannot be
+// encoded (§7.2.4.5.11) is sent as not valid and counts as not sent.
+func (e *encoder) measure(o *outDSM, room int) error {
+	n, err := e.p.codecs(encUADP).MessageSize(e.dataMessage([]*outDSM{o}, 1), o.dsm, e.options())
+	if err == nil && (room == 0 || n <= room) {
+		o.size = max(n, room)
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("%w: %d > %d bytes (writer %q)", errNoRoom, n, room, o.w.name)
+	}
+	raw := o.dsm.FieldEncoding == message.FieldEncodingRawData && e.payloadHeader()
+	if room == 0 && !o.w.placed() && !raw {
+		return err
+	}
+	e.fail(err, true)
+	e.lose([]*outDSM{o})
+	o.dsm.Valid, o.dsm.Fields = false, nil
+	o.size = room
+	if room == 0 {
+		// Its header only, which was encoded before.
+		o.size, _ = e.p.codecs(encUADP).MessageSize(e.dataMessage([]*outDSM{o}, 1), o.dsm, e.options())
+	}
+	return nil
+}
+
+var (
+	errNoRoom = errors.New("pubsub: DataSetMessage exceeds its ConfiguredSize or reaches the DataSetOffset of the next one")
+	errLayout = errors.New("pubsub: NetworkMessageNumber and DataSetOffset of the writers contradict the DataSetOrdering or the header of their NetworkMessage")
+)
+
+// slotKey is a NetworkMessage of static layout: the NetworkMessageNumber and
+// the writer with a queue of its own, nil for the queue of the group.
+type slotKey struct {
+	number uint16
+	own    *dataSetWriter
+}
+
+// sendStatic sends the DataSetMessages of the writers with a static position
+// (Part 14 §6.3.1.3): each at its DataSetOffset in the NetworkMessage with
+// its NetworkMessageNumber. It returns the others, which go into
+// NetworkMessages with higher numbers. A layout that cannot be sent is an
+// error: nothing is sent in another place than the configured one.
+func (e *encoder) sendStatic(ctx context.Context, outs []*outDSM, ordering ua.DataSetOrderingType, maxSize int) []*outDSM {
+	slots := map[slotKey][]*outDSM{}
+	var keys []slotKey
+	var rest []*outDSM
+	for _, o := range outs {
+		if !o.w.placed() {
+			rest = append(rest, o)
 			continue
 		}
-		opts := transport.PublishOptions{Topic: chunk[0].topic, QoS: chunk[0].qos,
-			ContentType: ct, MessageType: transport.MessageTypeData, Properties: messageProperties(g, own)}
-		if !e.send(ctx, b, opts) {
-			e.lose(chunk)
+		k := slotKey{number: o.w.nmNumber}
+		if o.own {
+			k.own = o.w
+		}
+		if slots[k] == nil {
+			keys = append(keys, k)
+		}
+		slots[k] = append(slots[k], o)
+		e.number = max(e.number, k.number)
+	}
+	if len(keys) == 0 {
+		return outs
+	}
+	sort.SliceStable(keys, func(i, j int) bool { return keys[i].number < keys[j].number })
+	var sequence []*outDSM
+	for _, k := range keys {
+		slot := slots[k]
+		sort.SliceStable(slot, func(i, j int) bool { return slot[i].w.dsOffset < slot[j].w.dsOffset })
+		sequence = append(sequence, slot...)
+	}
+	if ordering != ua.DataSetOrderingTypeUndefined && !ascending(append(sequence, rest...), ordering == ua.DataSetOrderingTypeAscendingWriterIDSingle) {
+		e.fail(errLayout, true)
+		e.lose(outs)
+		return nil
+	}
+	for _, k := range keys {
+		e.sendSlot(ctx, slots[k], k.number, maxSize)
+	}
+	return rest
+}
+
+// ascending checks the DataSetOrdering of DataSetMessages with a static
+// position, in the order they are sent: the DataSetWriterIds ascend and, for
+// AscendingWriterIdSingle, no two share a NetworkMessage.
+func ascending(outs []*outDSM, single bool) bool {
+	for i, o := range outs {
+		if i == 0 || o.own || outs[i-1].own {
 			continue
 		}
-		g.nmSeq++
-		for _, o := range chunk {
-			if o.dsm.Type == message.DataSetMessageKeepAlive {
-				e.st.ka[o.w]++
-			} else {
-				e.st.dsm[o.w]++
-			}
+		p := outs[i-1]
+		if o.dsm.DataSetWriterID < p.dsm.DataSetWriterID || (single && o.w.placed() && o.w.nmNumber == p.w.nmNumber) {
+			return false
 		}
+	}
+	return true
+}
+
+// sendSlot sends a NetworkMessage of static layout, unless no writer has a
+// message for it.
+func (e *encoder) sendSlot(ctx context.Context, slot []*outDSM, number uint16, maxSize int) {
+	live := false
+	last := slot[len(slot)-1]
+	for i, o := range slot {
+		if i > 0 && !e.joins(slot[0], o) {
+			e.fail(errLayout, true)
+			e.lose(slot)
+			return
+		}
+		if o.filler {
+			continue
+		}
+		live = true
+		room := int(o.dsm.ConfiguredSize)
+		if room == 0 && i+1 < len(slot) {
+			room = int(slot[i+1].w.dsOffset) - int(o.w.dsOffset)
+		}
+		// A placed message is sent, as not valid if need be.
+		_ = e.measure(o, room)
+	}
+	if !live {
+		return
+	}
+	b, err := e.encode(e.dataMessage(slot, number))
+	if payload := int(last.w.dsOffset) + last.size - int(slot[0].w.dsOffset); err == nil && len(slot) > 1 && payload > uadp.MaxPayloadSize {
+		err = fmt.Errorf("%w: NetworkMessage %d of static layout, payload of %d > %d bytes", errTooLarge, number, payload, uadp.MaxPayloadSize)
+	}
+	if err == nil && maxSize > 0 && len(b) > maxSize {
+		err = fmt.Errorf("%w: NetworkMessage %d of static layout, %d > %d bytes", errTooLarge, number, len(b), maxSize)
+	}
+	if err != nil {
+		e.fail(err, true)
+		e.lose(slot)
+		return
+	}
+	e.transmit(ctx, slot, b, encUADP.contentType())
+}
+
+// sendMessages sends DataSetMessages in one NetworkMessage. If it exceeds
+// maxSize, a JSON one is halved and a UADP one, which has a single
+// DataSetMessage then (pack), is sent in chunks.
+func (e *encoder) sendMessages(ctx context.Context, outs []*outDSM, maxSize int) {
+	b, err := e.encode(e.dataMessage(outs, e.number+1))
+	large := maxSize > 0 && len(b) > maxSize
+	var ct string
+	if err == nil && !large {
+		b, ct, err = e.p.body(e.g.conn, e.tc, e.g.enc, b)
+	}
+	if err != nil {
+		e.fail(err, true)
+		e.lose(outs)
+		return
+	}
+	if large {
+		switch h := len(outs) / 2; {
+		case h > 0:
+			e.sendMessages(ctx, outs[:h], maxSize)
+			e.sendMessages(ctx, outs[h:], maxSize)
+		case e.g.enc == encUADP:
+			e.sendChunks(ctx, outs[0], maxSize)
+		default:
+			e.fail(fmt.Errorf("%w: %d > %d bytes (writer %q)", errTooLarge, len(b), maxSize, outs[0].w.name), true)
+			e.lose(outs)
+		}
+		return
+	}
+	e.number++
+	e.transmit(ctx, outs, b, ct)
+}
+
+// transmit sends an encoded NetworkMessage of DataSetMessages.
+func (e *encoder) transmit(ctx context.Context, outs []*outDSM, b []byte, contentType string) {
+	g := e.g
+	var own *dataSetWriter
+	if outs[0].own {
+		own = outs[0].w
+	}
+	opts := transport.PublishOptions{Topic: outs[0].topic, QoS: outs[0].qos,
+		ContentType: contentType, MessageType: transport.MessageTypeData, Properties: messageProperties(g, own)}
+	if !e.pace(ctx) || !e.send(ctx, b, opts) {
+		e.lose(outs)
+		return
+	}
+	g.nmSeq++
+	for _, o := range outs {
+		e.sent(o)
+	}
+}
+
+// sent counts a DataSetMessage that was sent; one that is not valid is none.
+func (e *encoder) sent(o *outDSM) {
+	switch {
+	case !o.dsm.Valid:
+	case o.dsm.Type == message.DataSetMessageKeepAlive:
+		e.st.ka[o.w]++
+	default:
+		e.st.dsm[o.w]++
 	}
 }
 
@@ -631,7 +1027,7 @@ func (e *encoder) sendData(ctx context.Context, outs []*outDSM) {
 // the group is secured, its own security header and nonce.
 func (e *encoder) sendChunks(ctx context.Context, o *outDSM, maxSize int) {
 	g := e.g
-	parts, err := e.p.codecs(g.enc).EncodeChunks(e.dataMessage([]*outDSM{o}), e.options(), maxSize)
+	parts, err := e.p.codecs(g.enc).EncodeChunks(e.dataMessage([]*outDSM{o}, e.number+1), e.options(), maxSize)
 	if err != nil {
 		e.fail(fmt.Errorf("%w: chunks of writer %q: %w", errTooLarge, o.w.name, err), true)
 		e.lose([]*outDSM{o})
@@ -650,17 +1046,13 @@ func (e *encoder) sendChunks(ctx context.Context, o *outDSM, maxSize int) {
 	opts := transport.PublishOptions{Topic: o.topic, QoS: o.qos,
 		ContentType: g.enc.contentType(), MessageType: transport.MessageTypeData, Properties: messageProperties(g, own)}
 	for _, b := range parts {
-		if !e.send(ctx, b, opts) {
+		if !e.pace(ctx) || !e.send(ctx, b, opts) {
 			e.lose([]*outDSM{o})
 			return
 		}
 		e.st.chunks++
 	}
-	if o.dsm.Type == message.DataSetMessageKeepAlive {
-		e.st.ka[o.w]++
-	} else {
-		e.st.dsm[o.w]++
-	}
+	e.sent(o)
 }
 
 // announceMetaData sends the cyclic DataSetMetaData announcement of a
@@ -703,8 +1095,9 @@ func (e *encoder) announceMetaData(ctx context.Context, w *dataSetWriter) {
 	e.st.announced++
 }
 
-// dataMessage builds the NetworkMessage of a chunk.
-func (e *encoder) dataMessage(chunk []*outDSM) *message.NetworkMessage {
+// dataMessage builds the NetworkMessage of DataSetMessages, which has the
+// NetworkMessageNumber number in its PublishingInterval.
+func (e *encoder) dataMessage(chunk []*outDSM, number uint16) *message.NetworkMessage {
 	g := e.g
 	nm := &message.NetworkMessage{
 		Type:        message.NetworkMessageDataSet,
@@ -719,7 +1112,7 @@ func (e *encoder) dataMessage(chunk []*outDSM) *message.NetworkMessage {
 		nm.GroupHeader = message.GroupHeader{
 			WriterGroupID:        g.cfg.WriterGroupID,
 			GroupVersion:         g.uadpMsg.GroupVersion,
-			NetworkMessageNumber: e.number + 1,
+			NetworkMessageNumber: number,
 			SequenceNumber:       g.nmSeq + 1,
 		}
 	} else {
@@ -727,8 +1120,10 @@ func (e *encoder) dataMessage(chunk []*outDSM) *message.NetworkMessage {
 		nm.MessageID = uuid.NewString()
 		nm.WriterGroupName = g.name
 	}
-	if len(chunk) == 1 && chunk[0].w.pds != nil && chunk[0].w.pds.md != nil && hasFieldID(chunk[0].w.pds.md.DataSetClassID) {
-		nm.DataSetClassID = chunk[0].w.pds.md.DataSetClassID
+	if len(chunk) == 1 || g.enc == encUADP {
+		// The DataSetMessages of a UADP NetworkMessage with a
+		// DataSetClassId have the same one (pack).
+		nm.DataSetClassID = chunk[0].classID()
 	}
 	return nm
 }
@@ -752,6 +1147,10 @@ func (e *encoder) options() *uadp.EncodeOptions {
 // lose records the writers of DataSetMessages that were not sent.
 func (e *encoder) lose(chunk []*outDSM) {
 	for _, o := range chunk {
+		if o.filler || o.lost {
+			continue
+		}
+		o.lost = true
 		e.st.failed[o.w]++
 		if o.dsm.Type != message.DataSetMessageKeepAlive {
 			e.st.lost[o.w] = true

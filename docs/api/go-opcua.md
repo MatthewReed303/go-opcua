@@ -261,7 +261,7 @@ An interval of 0 or less is DefaultDiscoveryWatchInterval; the shortest is 100 m
 func WithAuditEntryID(ctx context.Context, auditEntryID string) context.Context
 ```
 
-WithAuditEntryID returns a context whose requests carry auditEntryID as the AuditEntryId of their RequestHeader (Part 4 §7.33), unless the request sets one itself. A server reports it as the ClientAuditEntryId of the audit events of the request.
+WithAuditEntryID returns a context whose requests carry auditEntryID as the AuditEntryId of their RequestHeader (Part 4 §7.32), unless the request sets one itself. A server reports it as the ClientAuditEntryId of the audit events of the request.
 
 ### func WithSpanContext
 
@@ -519,7 +519,7 @@ func (c *Client) ActivateSession(ctx context.Context, s *Session) error
 
 ActivateSession activates the session and associates it with the client. If the client already has a session it will be closed. To retain the current session call DetachSession.
 
-See Part 4, 5.6.3.
+See Part 4, 5.7.3.
 
 #### func (Client) AddComment
 
@@ -537,7 +537,7 @@ func (c *Client) AddNodes(ctx context.Context, req *ua.AddNodesRequest) (*ua.Add
 
 AddNodes adds one or more nodes to the server address space.
 
-Part 4, Section 5.7.2.
+Part 4, Section 5.8.2.
 
 #### func (Client) AddReferences
 
@@ -547,7 +547,7 @@ func (c *Client) AddReferences(ctx context.Context, req *ua.AddReferencesRequest
 
 AddReferences adds one or more references to one or more nodes.
 
-Part 4, Section 5.7.4.
+Part 4, Section 5.8.3.
 
 #### func (Client) Browse
 
@@ -623,7 +623,7 @@ func (c *Client) CloseSession(ctx context.Context) error
 
 CloseSession closes the current session.
 
-See Part 4, 5.6.4.
+See Part 4, 5.7.4.
 
 #### func (Client) ConditionRefresh
 
@@ -678,7 +678,7 @@ CreateSession creates a new session which is not yet activated and not associate
 
 If no UserIdentityToken is given explicitly before calling CreateSesion, it automatically sets anonymous identity token with the same PolicyID that the server sent in Create Session Response. The default PolicyID "Anonymous" wii be set if it's missing in response.
 
-See Part 4, 5.6.2.
+See Part 4, 5.7.2.
 
 #### func (Client) DecodeExtensionObjects
 
@@ -696,7 +696,7 @@ func (c *Client) DeleteNodes(ctx context.Context, req *ua.DeleteNodesRequest) (*
 
 DeleteNodes deletes one or more nodes from the server address space.
 
-Part 4, Section 5.7.3.
+Part 4, Section 5.8.4.
 
 #### func (Client) DeleteReferences
 
@@ -706,7 +706,7 @@ func (c *Client) DeleteReferences(ctx context.Context, req *ua.DeleteReferencesR
 
 DeleteReferences deletes one or more references from one or more nodes.
 
-Part 4, Section 5.7.5.
+Part 4, Section 5.8.5.
 
 #### func (Client) DetachSession
 
@@ -784,7 +784,7 @@ FindServersOnNetwork finds the servers available at an endpoint.
 func (c *Client) FindServersOnNetworkWithFilter(ctx context.Context, startingRecordID, maxRecordsToReturn uint32, capabilityFilter []string) (*ua.FindServersOnNetworkResponse, error)
 ```
 
-FindServersOnNetworkWithFilter calls FindServersOnNetwork with the parameters of the service (Part 4 §5.4.3). Only records with an id of at least startingRecordID are returned, at most maxRecordsToReturn of them (0 means no limit), and only servers that have all the capabilities in capabilityFilter. To page through a large table, call it again with the id after the last record returned; if LastCounterResetTime of the response has changed, start over.
+FindServersOnNetworkWithFilter calls FindServersOnNetwork with the parameters of the service (Part 4 §5.5.3). Only records with an id of at least startingRecordID are returned, at most maxRecordsToReturn of them (0 means no limit), and only servers that have all the capabilities in capabilityFilter. To page through a large table, call it again with the id after the last record returned; if LastCounterResetTime of the response has changed, start over.
 
 #### func (Client) FindServersWithFilter
 
@@ -792,7 +792,7 @@ FindServersOnNetworkWithFilter calls FindServersOnNetwork with the parameters of
 func (c *Client) FindServersWithFilter(ctx context.Context, localeIDs, serverURIs []string) (*ua.FindServersResponse, error)
 ```
 
-FindServersWithFilter calls FindServers with the optional filters of the service (Part 4 §5.4.2): localeIDs selects the language of the returned application names, serverURIs restricts the result to the named servers. Both may be nil.
+FindServersWithFilter calls FindServers with the optional filters of the service (Part 4 §5.5.2): localeIDs selects the language of the returned application names, serverURIs restricts the result to the named servers. Both may be nil.
 
 #### func (Client) GetEndpoints
 
@@ -828,7 +828,7 @@ func (c *Client) HistoryDeleteAtTime(ctx context.Context, details ...*ua.DeleteA
 
 HistoryDeleteAtTime deletes historical data values at specific timestamps.
 
-Part 4, Section 5.10.5 / Part 11, Section 6.8.6.
+Part 4, Section 5.11.5 / Part 11, Section 6.9.6.
 
 #### func (Client) HistoryDeleteEvents
 
@@ -838,7 +838,7 @@ func (c *Client) HistoryDeleteEvents(ctx context.Context, details ...*ua.DeleteE
 
 HistoryDeleteEvents deletes historical events matching specific event IDs.
 
-Part 4, Section 5.10.5 / Part 11, Section 6.8.7.
+Part 4, Section 5.11.5 / Part 11, Section 6.9.7.
 
 #### func (Client) HistoryDeleteRawModified
 
@@ -848,7 +848,7 @@ func (c *Client) HistoryDeleteRawModified(ctx context.Context, details ...*ua.De
 
 HistoryDeleteRawModified deletes raw or modified historical data within a time range.
 
-Part 4, Section 5.10.5 / Part 11, Section 6.8.5.
+Part 4, Section 5.11.5 / Part 11, Section 6.9.5.
 
 #### func (Client) HistoryReadAnnotations
 
@@ -890,7 +890,7 @@ func (c *Client) HistoryReadRawModified(ctx context.Context, nodes []*ua.History
 func (c *Client) HistoryReleaseContinuationPoints(ctx context.Context, details any, nodes ...*ua.HistoryReadValueID) ([]ua.StatusCode, error)
 ```
 
-HistoryReleaseContinuationPoints releases the continuation points of HistoryRead calls the client does not continue: it sends a HistoryRead with releaseContinuationPoints set (Part 4 §5.10.3), which frees the points on the server and returns no history.
+HistoryReleaseContinuationPoints releases the continuation points of HistoryRead calls the client does not continue: it sends a HistoryRead with releaseContinuationPoints set (Part 4 §5.11.3), which frees the points on the server and returns no history.
 
 details are the HistoryReadDetails of the reads the points came from, a pointer to one of the HistoryReadDetails structures (Part 11 §6.5), e.g. \*ua.ReadRawModifiedDetails or \*ua.ReadEventDetails; nodes are the nodes with the continuation points to release. The result holds the status of each node in the order of nodes: Good when the point was released, Bad\_ContinuationPointInvalid for a point the server does not know (already used, released, expired, or of another session). Without nodes nothing is sent.
 
@@ -902,7 +902,7 @@ func (c *Client) HistoryUpdateData(ctx context.Context, details ...*ua.UpdateDat
 
 HistoryUpdateData updates historical data values for one or more nodes.
 
-Part 4, Section 5.10.5 / Part 11, Section 6.8.2.
+Part 4, Section 5.11.5 / Part 11, Section 6.9.2.
 
 #### func (Client) HistoryUpdateEvents
 
@@ -912,7 +912,7 @@ func (c *Client) HistoryUpdateEvents(ctx context.Context, details ...*ua.UpdateE
 
 HistoryUpdateEvents updates historical events for one or more nodes.
 
-Part 4, Section 5.10.5 / Part 11, Section 6.8.4.
+Part 4, Section 5.11.5 / Part 11, Section 6.9.4.
 
 #### func (Client) HistoryUpdateStructureData
 
@@ -1186,7 +1186,7 @@ func (c *Client) RegisterNodes(ctx context.Context, req *ua.RegisterNodesRequest
 
 RegisterNodes registers node ids for more efficient reads.
 
-Part 4, Section 5.8.5.
+Part 4, Section 5.9.5.
 
 #### func (Client) RegisterServer
 
@@ -1194,7 +1194,7 @@ Part 4, Section 5.8.5.
 func (c *Client) RegisterServer(ctx context.Context, server *ua.RegisteredServer) (*ua.RegisterServerResponse, error)
 ```
 
-RegisterServer registers a server with the discovery server the client is connected to, renews its registration, or (server.IsOnline false) removes it (Part 4 §5.4.5).
+RegisterServer registers a server with the discovery server the client is connected to, renews its registration, or (server.IsOnline false) removes it (Part 4 §5.5.5).
 
 The service needs a SecureChannel but no session: call [Client.Dial](#func-client-dial), not [Client.Connect](#func-client-connect). A discovery server normally only accepts registrations on a secured channel opened with the certificate of the server that is being registered.
 
@@ -1206,7 +1206,7 @@ A registration expires unless it is renewed; Part 4 recommends every 10 minutes.
 func (c *Client) RegisterServer2(ctx context.Context, server *ua.RegisteredServer, configurations ...any) (*ua.RegisterServer2Response, error)
 ```
 
-RegisterServer2 is RegisterServer with discovery configurations (Part 4 §5.4.6), typically one \*ua.MdnsDiscoveryConfiguration with the mDNS server name and the capabilities of the server. The response has one result per configuration: BadNotSupported means that the discovery server ignored that configuration; the server is registered nevertheless.
+RegisterServer2 is RegisterServer with discovery configurations (Part 4 §5.5.6), typically one \*ua.MdnsDiscoveryConfiguration with the mDNS server name and the capabilities of the server. The response has one result per configuration: BadNotSupported means that the discovery server ignored that configuration; the server is registered nevertheless.
 
 A discovery server that predates the service answers with BadServiceUnsupported (or BadNotSupported); use [Client.RegisterServer](#func-client-registerserver) then.
 
@@ -1236,7 +1236,7 @@ Republish requests retransmission of a notification message for a subscription.
 
 The response is returned to the caller without mutating subscription delivery state or inserting into notification channels. Automatic reconnect recovery uses a separate internal path that may dispatch recovered notifications.
 
-Part 4, Section 5.13.6.
+Part 4, Section 5.14.6.
 
 #### func (Client) RequestServerStateChange
 
@@ -1408,7 +1408,7 @@ func (c *Client) SetPublishingMode(ctx context.Context, publishingEnabled bool, 
 
 SetPublishingMode enables or disables publishing of notification messages for one or more subscriptions.
 
-Part 4, Section 5.13.4.
+Part 4, Section 5.14.4.
 
 #### func (Client) SetServerDiagnosticsEnabled
 
@@ -1473,7 +1473,7 @@ Parameters that have not been set use their defaults:
 
 The caller must call [Subscription.Cancel](#func-subscription-cancel) when done to clean up resources. For a fluent builder API, see [Client.NewSubscription](#func-client-newsubscription).
 
-See OPC-UA Part 4, Section 5.13.1 for the specification.
+See OPC-UA Part 4, Section 5.14.2 for the specification.
 
 #### func (Client) SubscriptionDiagnostics
 
@@ -1531,7 +1531,7 @@ func (c *Client) TransferSubscriptions(ctx context.Context, subscriptionIDs []ui
 
 TransferSubscriptions asks the server to transfer the given subscriptions to the current session. Returns the full TransferSubscriptionsResponse, including per-subscription TransferResults.
 
-Part 4, Section 5.13.7.
+Part 4, Section 5.14.7.
 
 #### func (Client) TranslateBrowsePathsToNodeIDs
 
@@ -1551,7 +1551,7 @@ func (c *Client) UnregisterNodes(ctx context.Context, req *ua.UnregisterNodesReq
 
 UnregisterNodes unregisters node ids previously registered with RegisterNodes.
 
-Part 4, Section 5.8.6.
+Part 4, Section 5.9.6.
 
 #### func (Client) Unshelve
 
@@ -1996,7 +1996,7 @@ func (n *Node) BrowseAll(ctx context.Context, refType uint32, dir ua.BrowseDirec
 
 BrowseAll returns an iterator over all references for the node, automatically following continuation points. Results are streamed without accumulating in memory.
 
-A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.8.2.2) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
+A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.9.2.4) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
 
 #### func (Node) BrowseName
 
@@ -2022,7 +2022,7 @@ func (n *Node) Children(ctx context.Context, refs uint32, mask ua.NodeClass) ([]
 
 Children returns the child nodes which match the node class mask.
 
-A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.8.2.2) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
+A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.9.2.4) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
 
 #### func (Node) DataType
 
@@ -2080,7 +2080,7 @@ func (n *Node) ReferencedNodes(ctx context.Context, refs uint32, dir ua.BrowseDi
 
 ReferencedNodes returns the nodes referenced by this node.
 
-A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.8.2.2) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
+A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.9.2.4) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
 
 #### func (Node) References
 
@@ -2090,7 +2090,7 @@ func (n *Node) References(ctx context.Context, refType uint32, dir ua.BrowseDire
 
 References returns all references for the node, automatically following continuation points for large result sets.
 
-A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.8.2.2) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
+A Bad StatusCode of the BrowseResult or of a BrowseNext result (e.g. Bad\_NodeIdUnknown for an unknown node, Part 4 §5.9.2.4) is returned as the error, a [ua.StatusCode](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusCode).
 
 #### func (Node) String
 
@@ -2259,7 +2259,7 @@ func AuthIssuedToken(tokenData []byte) Option
 
 AuthIssuedToken sets the authentication mode to an externally-issued token.
 
-tokenData is the opaque token value whose format depends on the token type advertised by the server's UserTokenPolicy (e.g. SAML, JWT, WS-Security). See OPC-UA Part 4, §7.36.6 for details on IssuedIdentityToken encoding.
+tokenData is the opaque token value whose format depends on the token type advertised by the server's UserTokenPolicy (e.g. SAML, JWT, WS-Security). See OPC-UA Part 4, §7.40.6 for details on IssuedIdentityToken encoding.
 
 The policy ID is typically set via SecurityFromEndpoint. It can also be set explicitly with AuthPolicyID (in any order).
 
@@ -2349,7 +2349,7 @@ Dialer sets the uacp.Dialer to establish the connection to the server.
 func DiscoveredEndpoints(endpoints []*ua.EndpointDescription) Option
 ```
 
-DiscoveredEndpoints gives the client the endpoint list it selected its endpoint from, the answer of GetEndpoints. That answer comes over a channel without security; CreateSession returns the server's endpoints again, over the SecureChannel, and the client verifies the one list with the other (Part 4 §5.6.2, serverEndpoints). When they differ, the client closes the session before ActivateSession and Connect fails with an error matching ua.StatusBadSecurityChecksFailed.
+DiscoveredEndpoints gives the client the endpoint list it selected its endpoint from, the answer of GetEndpoints. That answer comes over a channel without security; CreateSession returns the server's endpoints again, over the SecureChannel, and the client verifies the one list with the other (Part 4 §5.7.2.2, serverEndpoints). When they differ, the client closes the session before ActivateSession and Connect fails with an error matching ua.StatusBadSecurityChecksFailed.
 
 The lists differ when an endpoint of one has no endpoint in the other with the same security policy, security mode, security level, transport profile and user token policies (in any order), the same application URI when both name their application, and the same server certificate, compared as bytes, when both carry one. The order of the lists does not matter, nor does the endpoint URL: the client may reach the server under another name than the one the server uses.
 
@@ -2437,7 +2437,7 @@ This is INSECURE and should only be used for development and testing.
 func Lifetime(d time.Duration) Option
 ```
 
-Lifetime sets the lifetime of the secure channel in milliseconds. The RequestedLifetime is a UInt32 (Part 4 §5.5.2.2): a negative duration is sent as 0 and one longer than about 49.7 days as the largest value.
+Lifetime sets the lifetime of the secure channel in milliseconds. The RequestedLifetime is a UInt32 (Part 4 §5.6.2.2): a negative duration is sent as 0 and one longer than about 49.7 days as the largest value.
 
 #### func Locales
 
@@ -2581,7 +2581,7 @@ RequestTimeout sets the timeout for all requests over SecureChannel.
 func ReturnDiagnostics(mask uint32) Option
 ```
 
-ReturnDiagnostics sets the ReturnDiagnostics mask of the RequestHeader of every request the client sends (Part 4 §7.33), e.g. ua.ReturnDiagnosticsAll. A request that sets a mask of its own keeps it.
+ReturnDiagnostics sets the ReturnDiagnostics mask of the RequestHeader of every request the client sends (Part 4 §7.32), e.g. ua.ReturnDiagnosticsAll. A request that sets a mask of its own keeps it.
 
 The server then returns DiagnosticInfos: the operation diagnostics are in the DiagnosticInfos of the response (resolve them with ResponseHeader.Diagnostic), and a request the server rejects fails with a \*ServiceError that carries the service diagnostics and unwraps to the StatusCode.
 
@@ -3033,7 +3033,7 @@ type Session struct {
 }
 ```
 
-Session is a OPC/UA session as described in Part 4, 5.6.
+Session is a OPC/UA session as described in Part 4, 5.7.
 
 #### func (Session) MaxRequestMessageSize
 
@@ -3206,7 +3206,7 @@ func (s *Subscription) SetPublishingMode(ctx context.Context, publishingEnabled 
 
 SetPublishingMode enables or disables publishing of notification messages for this subscription.
 
-Part 4, Section 5.13.4.
+Part 4, Section 5.14.4.
 
 #### func (Subscription) SetTriggering
 

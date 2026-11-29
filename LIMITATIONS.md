@@ -170,10 +170,11 @@ behaviour you may notice, and the deviations of peers are in
 - Part 20 files: the server adds no FileSystem Object of its own (the
   application adds one with `AddFileDirectory`); a FileDirectory reads the
   backend when it is added and follows only the changes of its Methods; the
-  generated Method contracts (`uamethod`, and `gds/gdsmethod` for the GDS
-  Directory) cover FileType, FileDirectoryType and the families of
-  docs/roadmap.md phase 2; the UAFX Method handlers and clients, outside
-  them, keep their argument code. Audit events of the alarm Methods are
+  generated Method contracts (`uamethod`, `gds/gdsmethod` for the GDS
+  Directory, `di/dimethod` for the Locks of OPC 10000-100 and
+  `uafx/fxmethod` for UAFX) cover FileType, FileDirectoryType and the
+  families of docs/roadmap.md phase 2.
+  Audit events of the alarm Methods are
   generated for the calls that reach their handlers: a call the Call service
   refuses (access, number or type of the arguments) has none. `filetransfer.Directory.Entries` recognizes the Objects
   whose TypeDefinition is FileType or FileDirectoryType, not those of a
@@ -318,13 +319,12 @@ behaviour you may notice, and the deviations of peers are in
   lists). Nothing is certified by the OPC Foundation.
 
   The Part 14 Profiles UDP UADP Periodic Fixed 2022 are not fully evidenced:
-  6 of 14 mandatory ConformanceUnits of the Publisher and 6 of 15 of the
-  Subscriber are, the others are partial. The main gaps: no NetworkMessage
-  without PayloadHeader with several DataSetMessages; the GroupVersion,
-  NetworkMessageNumber and DataSetOffset of a reader are ignored, so that a
-  reader of the fixed layout takes the messages of every writer of its group;
-  AscendingWriterId halves a NetworkMessage that is too large instead of
-  filling it up; an Address of a WriterGroup or DataSetReader is refused;
+  9 of 14 mandatory ConformanceUnits of the Publisher and 8 of 15 of the
+  Subscriber are, the others are partial. The main gaps: the PublishingInterval,
+  ReceiveOffset and ProcessingOffset of a reader are not applied; the
+  GroupVersion does not follow a DataSetWriter added or removed at run time,
+  and a reader that meets another GroupVersion needs a new configuration; an
+  Address of a WriterGroup or DataSetReader is refused;
   changed DataSetMetaData and configurations are not announced unsolicited;
   a reader without DataSetMetaData probes before it received a message.
 

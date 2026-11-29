@@ -58,10 +58,8 @@ func (e *encoder) check() error {
 		switch n := len(nm.Messages); {
 		case n == 0:
 			return malformed("a DataSet NetworkMessage needs a DataSetMessage")
-		case n > maxMessages:
-			return malformed("%d DataSetMessages, at most %d fit into a NetworkMessage", n, maxMessages)
-		case n > 1 && !e.has(ua.UADPNetworkMessageContentMaskPayloadHeader):
-			return malformed("%d DataSetMessages need the PayloadHeader", n)
+		case n > maxMessages && e.has(ua.UADPNetworkMessageContentMaskPayloadHeader):
+			return malformed("%d DataSetMessages, at most %d fit into a NetworkMessage with PayloadHeader", n, maxMessages)
 		}
 	case message.NetworkMessageDiscoveryResponse:
 		if nm.Discovery == nil {
@@ -85,7 +83,7 @@ func (e *encoder) encode() ([]byte, error) {
 	payloadHeader := nm.Type == message.NetworkMessageDataSet && e.has(ua.UADPNetworkMessageContentMaskPayloadHeader)
 
 	b := ua.NewBuffer(make([]byte, 0, 256))
-	if err := e.writeHeader(b, payloadHeader); err != nil {
+	if err := e.writeHeader(b, payloadHeader, e.sec != nil); err != nil {
 		return nil, err
 	}
 	if e.sec != nil {
@@ -130,7 +128,7 @@ func (e *encoder) encode() ([]byte, error) {
 
 // writeHeader writes the NetworkMessage header up to the PromotedFields, the
 // security header excluded.
-func (e *encoder) writeHeader(b *ua.Buffer, payloadHeader bool) error {
+func (e *encoder) writeHeader(b *ua.Buffer, payloadHeader, secured bool) error {
 	nm := e.nm
 	// Flags. ExtendedFlags1 and 2 are written only if a bit of them is set
 	// (open62541: UA_NetworkMessage_ExtendedFlags1Enabled).
@@ -155,13 +153,15 @@ func (e *encoder) writeHeader(b *ua.Buffer, payloadHeader bool) error {
 	if e.has(ua.UADPNetworkMessageContentMaskDataSetClassID) {
 		ext1 |= ext1DataSetClassID
 	}
-	if e.sec != nil {
+	if secured {
 		ext1 |= ext1Security
 	}
 	if e.has(ua.UADPNetworkMessageContentMaskTimestamp) {
 		ext1 |= ext1Timestamp
 	}
-	if e.has(ua.UADPNetworkMessageContentMaskPicoSeconds) {
+	// "This bit shall be false if the Timestamp bit is false" (Part 14
+	// §7.2.4.4.2 Table 154).
+	if e.has(ua.UADPNetworkMessageContentMaskPicoSeconds) && ext1&ext1Timestamp != 0 {
 		ext1 |= ext1PicoSeconds
 	}
 	if ext2 != 0 {
@@ -264,28 +264,26 @@ func writePublisherID(b *ua.Buffer, p message.PublisherID) {
 	}
 }
 
-// encodePayload writes the Sizes (if there is more than one DataSetMessage)
-// and the DataSetMessages.
+// encodePayload writes the Sizes (with a PayloadHeader, if there is more than
+// one DataSetMessage) and the DataSetMessages. Without PayloadHeader the
+// receiver knows their positions from its configuration.
 func (e *encoder) encodePayload(b *ua.Buffer, payloadHeader bool) error {
-	msgs := e.nm.Messages
-	if len(msgs) == 1 {
-		return e.encodeDataSetMessage(b, msgs[0])
+	sizes := payloadHeader && len(e.nm.Messages) > 1
+	pos := b.Len()
+	if sizes {
+		pos += 2 * len(e.nm.Messages)
 	}
-	bodies := make([][]byte, len(msgs))
-	for i, m := range msgs {
-		mb := ua.NewBuffer(nil)
-		if err := e.encodeDataSetMessage(mb, m); err != nil {
-			return err
-		}
-		// Part 14: a DataSetMessage that does not fit into the UInt16
-		// size belongs into a NetworkMessage of its own.
-		if mb.Len() > math.MaxUint16 {
-			return malformed("DataSetMessage %d has %d bytes, more than its UInt16 size", i, mb.Len())
-		}
-		bodies[i] = mb.Bytes()
+	bodies, err := e.layOut(pos)
+	if err != nil {
+		return err
 	}
-	if payloadHeader {
-		for _, body := range bodies {
+	if sizes {
+		for i, body := range bodies {
+			// Part 14: a DataSetMessage that does not fit into the
+			// UInt16 size belongs into a NetworkMessage of its own.
+			if len(body) > math.MaxUint16 {
+				return malformed("DataSetMessage %d has %d bytes, more than its UInt16 size", i, len(body))
+			}
 			b.WriteUint16(uint16(len(body)))
 		}
 	}
@@ -313,6 +311,12 @@ func (e *encoder) encodeDataSetMessage(b *ua.Buffer, m *message.DataSetMessage) 
 		return malformed("DataSetMessage type %d", m.Type)
 	}
 
+	mask := m.UADPMask
+	if mask&ua.UADPDataSetMessageContentMaskTimestamp == 0 {
+		// PicoSeconds: "This bit shall be false if the Timestamp bit is
+		// false" (Part 14 §7.2.4.5.4 Table 162).
+		mask &^= ua.UADPDataSetMessageContentMaskPicoSeconds
+	}
 	f1 := byte(m.FieldEncoding) << dsf1EncodingShift
 	if m.Valid {
 		f1 |= dsf1Valid
@@ -320,7 +324,7 @@ func (e *encoder) encodeDataSetMessage(b *ua.Buffer, m *message.DataSetMessage) 
 	f2 := byte(m.Type)
 	for _, f := range dsmFields {
 		switch {
-		case m.UADPMask&f.mask == 0:
+		case mask&f.mask == 0:
 		case f.flags2:
 			f2 |= f.flag
 		default:
@@ -337,7 +341,7 @@ func (e *encoder) encodeDataSetMessage(b *ua.Buffer, m *message.DataSetMessage) 
 		b.WriteUint8(f2)
 	}
 	for _, f := range dsmFields {
-		if m.UADPMask&f.mask != 0 {
+		if mask&f.mask != 0 {
 			f.enc(b, m)
 		}
 	}
@@ -368,8 +372,9 @@ func (e *encoder) encodeKeyFrame(b *ua.Buffer, m *message.DataSetMessage) error 
 		if md != nil && len(md.Fields) != len(m.Fields) {
 			return malformed("RawData key frame with %d fields, the DataSetMetaData has %d", len(m.Fields), len(md.Fields))
 		}
+		rt := newRawTypes(md)
 		for i, f := range m.Fields {
-			if err := writeRawField(b, md, i, fieldVariant(f)); err != nil {
+			if err := rt.writeRawField(b, i, f); err != nil {
 				return err
 			}
 		}
@@ -393,6 +398,7 @@ func (e *encoder) encodeDeltaFrame(b *ua.Buffer, m *message.DataSetMessage) erro
 	if m.FieldEncoding == message.FieldEncodingRawData {
 		md = e.metaData(m)
 	}
+	rt := newRawTypes(md)
 	b.WriteUint16(uint16(len(m.Fields)))
 	for _, f := range m.Fields {
 		if f == nil {
@@ -400,7 +406,7 @@ func (e *encoder) encodeDeltaFrame(b *ua.Buffer, m *message.DataSetMessage) erro
 		}
 		b.WriteUint16(f.Index)
 		if m.FieldEncoding == message.FieldEncodingRawData {
-			if err := writeRawField(b, md, int(f.Index), fieldVariant(f)); err != nil {
+			if err := rt.writeRawField(b, int(f.Index), f); err != nil {
 				return err
 			}
 			continue

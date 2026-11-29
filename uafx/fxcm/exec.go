@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-opcua/uafx"
 	"github.com/otfabric/go-opcua/uafx/fxacid"
 	"github.com/otfabric/go-opcua/uafx/fxdataid"
+	"github.com/otfabric/go-opcua/uafx/fxmethod"
 )
 
 // run is the work of one Run.
@@ -1327,7 +1328,7 @@ func sessionScoped(mask uafx.FxCommandMask) bool {
 	return mask != 0 && mask&^(uafx.ReserveCommunicationIDsCmd|uafx.VerifyAssetCmd|uafx.VerifyFunctionalEntityCmd) == 0
 }
 
-// bad reports whether st is a Bad StatusCode (OPC 10000-4 §7.39).
+// bad reports whether st is a Bad StatusCode (OPC 10000-4 §7.38.1).
 func bad(st ua.StatusCode) bool { return st.Uint32()&0x80000000 != 0 }
 
 func assetFailure(res *uafx.EstablishConnectionsResult) (Failure, bool) {
@@ -2584,7 +2585,8 @@ func (x *run) closeSent(ctx context.Context, t *target, ac *ua.NodeID, recs []*r
 	ev := Event{Kind: EventCall, Set: x.r.key, Run: x.r.id, Method: "CloseConnections", Address: addr.Address,
 		Connections: recordConnections(recs, send), Trace: trace}
 	defer func() { x.m.observe(ev) }()
-	out, err := sess.Call(cctx, &ua.CallMethodRequest{ObjectID: ac, MethodID: closeM, InputArguments: []*ua.Variant{ua.MustVariant(nodes), ua.MustVariant(remove)}})
+	in := fxmethod.AutomationComponentTypeCloseConnectionsInput{ConnectionEndpoints: nodes, Remove: remove}
+	out, err := sess.Call(cctx, &ua.CallMethodRequest{ObjectID: ac, MethodID: closeM, InputArguments: in.Pack()})
 	if err != nil {
 		x.m.counters.closeFailed.Add(1)
 		ev.Err = err
@@ -2602,10 +2604,11 @@ func (x *run) closeSent(ctx context.Context, t *target, ac *ua.NodeID, recs []*r
 		proven = !ambiguousStatus(out.StatusCode)
 		return nil, k, failure(uafx.FxErrorCloseConnectionError, out.StatusCode, "CloseConnections")
 	}
-	var results []ua.StatusCode
-	if len(out.OutputArguments) == 1 && out.OutputArguments[0] != nil {
-		results, _ = out.OutputArguments[0].Value().([]ua.StatusCode)
+	var res fxmethod.AutomationComponentTypeCloseConnectionsOutput
+	if err := res.Unpack(out.OutputArguments); err != nil {
+		return nil, k, failure(uafx.FxErrorCloseConnectionError, ua.StatusBadUnexpectedError, "CloseConnections: %v", err)
 	}
+	results := res.Results
 	if len(results) != len(send) {
 		return nil, k, failure(uafx.FxErrorCloseConnectionError, ua.StatusBadUnexpectedError, "CloseConnections: %d results for %d endpoints", len(results), len(send))
 	}

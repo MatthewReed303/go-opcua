@@ -507,7 +507,7 @@ func TestGoLDS_AsyncuaClient_RegisterServer(t *testing.T) {
 
 // peerDataChangeDeviation lists, per go-client-to-peer direction, the cases
 // of assertPeerDataChangeFilter ("deadband", "sampling-interval") whose server
-// deviates from Part 4 §7.22.2 / §5.12.1.2; that case skips with the reason,
+// deviates from Part 4 §7.22.2 / §5.13.1.2; that case skips with the reason,
 // the others are asserted.
 var peerDataChangeDeviation = map[string]map[string]string{
 	dirGoClientToAsyncuaServer: {
@@ -593,7 +593,7 @@ func TestAsyncuaServer_NodeManagementUnsupported(t *testing.T) {
 }
 
 // TestAsyncuaServer_ClientRepublish: Republish of a sequence number the
-// server does not hold must fail with BadMessageNotAvailable (Part 4 §5.13.6).
+// server does not hold must fail with BadMessageNotAvailable (Part 4 §5.14.6.3).
 func TestAsyncuaServer_ClientRepublish(t *testing.T) {
 	requireAsyncuaImage(t)
 	t.Run("coverage/subscription.client.republish/go-client-to-asyncua-server", func(t *testing.T) {
