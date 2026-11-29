@@ -4,6 +4,7 @@ package server
 
 import (
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-opcua/id"
@@ -152,6 +153,7 @@ func (s *Subscription) queueEvent(item *MonitoredItem, ef *ua.EventFieldList, ex
 // the fields its SelectClauses request. Its SourceNode is the Server object
 // (Part 5 §6.4.33).
 func (s *Subscription) overflowEvent(item *MonitoredItem) *ua.EventFieldList {
+	s.countSub(func(c *subscriptionCounters) *atomic.Uint32 { return &c.eventOverflows })
 	ev := &BaseEvent{
 		EventID:    newEventID(),
 		EventType:  ua.NewNumericNodeID(0, id.EventQueueOverflowEventType),
@@ -161,9 +163,11 @@ func (s *Subscription) overflowEvent(item *MonitoredItem) *ua.EventFieldList {
 		Message:    ua.NewLocalizedText("Event queue overflow"),
 		Severity:   1,
 	}
+	var srv *Server
 	var clauses []*ua.SimpleAttributeOperand
 	if s.srv != nil && s.srv.srv != nil && s.srv.srv.eventItems != nil {
-		if emi := s.srv.srv.eventItems.get(item.ID); emi != nil {
+		srv = s.srv.srv
+		if emi := srv.eventItems.get(item.ID); emi != nil {
 			clauses = emi.SelectClauses
 		}
 	}
@@ -171,7 +175,7 @@ func (s *Subscription) overflowEvent(item *MonitoredItem) *ua.EventFieldList {
 	if item.Req != nil && item.Req.RequestedParameters != nil {
 		h = item.Req.RequestedParameters.ClientHandle
 	}
-	return &ua.EventFieldList{ClientHandle: h, EventFields: selectEventFields(ev, clauses)}
+	return &ua.EventFieldList{ClientHandle: h, EventFields: srv.selectEventFields(ev, clauses)}
 }
 
 // queueLooseEvent queues an event that was sent to EventNotifyChannel

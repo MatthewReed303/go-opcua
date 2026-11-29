@@ -1627,7 +1627,7 @@ type EventMonitoredItem struct {
 }
 ```
 
-EventMonitoredItem extends MonitoredItem with event-specific state: the validated SelectClauses, the OfType filter (if any), and the full WhereClause stored for runtime evaluation during emission.
+EventMonitoredItem extends MonitoredItem with event-specific state: the SelectClauses, nil for one that has an error, the WhereClause, and the type of an OfType element of it, which applies to an item without a WhereClause only.
 
 ### type EventSourceAccessController
 
@@ -1897,6 +1897,14 @@ func (f *FileObject) Read(ctx context.Context, h uint32, length int32) ([]byte, 
 
 Read is the Read Method (OPC 10000-20 §4.2.4): up to length bytes from the position of the handle, at most MaxByteStringLength; an empty result is the end of the file. "Only positive values are allowed" for length: zero or less is Bad\_InvalidArgument ("non-positive length", Table 6). A handle not opened for reading is Bad\_InvalidState.
 
+#### func (FileObject) RegisterFileMethod
+
+```go
+func (f *FileObject) RegisterFileMethod(objectID, methodID *ua.NodeID, name string, handler MethodHandler)
+```
+
+RegisterFileMethod is [Server.RegisterSerialMethod](#func-server-registerserialmethod) of the Method of FileType name of the file, for one that the caller serves itself ([Server.NewFile](#func-server-newfile)), with the audit events of the Methods that write the file: Open for writing, Write, and Close of a handle that was opened for writing report an AuditUpdateMethodEventType event (Part 4 §6.5.9), also for a call that the Call service refuses. The Data of a Write is null in the event. handler is the handler of the Method; nil is that of [FileObject.Method](#func-fileobject-method).
+
 #### func (FileObject) SetPosition
 
 ```go
@@ -1987,8 +1995,8 @@ type Historian struct {
 
 	// continuations stores active continuation points.
 
-	// modifications records HistoryUpdate changes for ReadModified; modSeq
-	// orders them.
+	// modifications records HistoryUpdate changes for ReadModified, as many
+	// per node as its samples; modSeq orders them.
 
 	// events holds the event history per notifier (EnableEvents), keyed by
 	// NodeID.String(); eventCPs the continuation points of event reads.
@@ -2039,7 +2047,7 @@ AggregateFunctions implements [AggregateFunctionLister](#type-aggregatefunctionl
 func (h *Historian) DeleteAtTime(nodeID *ua.NodeID, reqTimes []time.Time) *ua.HistoryUpdateResult
 ```
 
-DeleteAtTime implements AtTimeHistoryDeleter.
+DeleteAtTime implements AtTimeHistoryDeleter: it "deletes all raw values, ModifiedValues, and Annotations in the history database for the specified timestamps" (Part 11 §6.9.6.2), and so leaves nothing of them for ReadModified. A time with none of these is Bad\_NoEntryExists.
 
 #### func (Historian) DeleteEvents
 
@@ -2055,7 +2063,7 @@ DeleteEvents implements EventHistoryDeleter: it deletes every event with one of 
 func (h *Historian) DeleteRawModified(nodeID *ua.NodeID, isDeleteModified bool, startTime, endTime time.Time) *ua.HistoryUpdateResult
 ```
 
-DeleteRawModified implements RawHistoryDeleter. Modified-only deletes are unsupported.
+DeleteRawModified implements RawHistoryDeleter. Modified-only deletes are unsupported. The deleted samples are kept for ReadModified: a value "deleted ... after it was stored in the historian" is a ModifiedValue (Part 11 §3.1.7).
 
 The range is that of DeleteRawModifiedDetails (Part 11 §6.9.5.1): "Both startTime and endTime shall be defined. The startTime shall be less than the endTime, and values up to but not including the endTime are deleted. It is permissible for startTime = endTime, in which case the value at the startTime is deleted." A range without a defined start or end time, or that ends before it starts, deletes nothing and is Bad\_HistoryOperationInvalid (see \[checkDeleteRawRange]). A range without a sample is Bad\_NoData (§6.9.5.2). The end time is excluded as by a raw read (ReadRaw), so a delete removes the samples a read of the same range returns.
 
@@ -2082,6 +2090,14 @@ func (h *Historian) EventsEnabled(notifier *ua.NodeID) bool
 ```
 
 EventsEnabled reports whether the event history of notifier is kept.
+
+#### func (Historian) ForUser
+
+```go
+func (h *Historian) ForUser(userName string) HistoryProvider
+```
+
+ForUser returns the Historian for the updates of the user userName: they go to the same histories, and ReadModified has userName as the UserName of their ModificationInfos (Part 11 §6.6.3). The server makes the HistoryUpdates of the clients with it; those made with the Historian itself have no UserName. What it returns has the methods of the Historian.
 
 #### func (Historian) IsEnabled
 
@@ -2155,7 +2171,7 @@ ReadRaw implements [HistoryProvider](#type-historyprovider): the samples of node
 
 At most numValues of them (0: no limit) are returned, with a continuation point when there are more. With returnBounds the Bounding Values at both ends of the time domain are returned too and count for numValues, as in the examples of §4.6 (Table 1); one that is not found is a null value with the status Bad\_BoundNotFound. Without values the result is Good\_NoData.
 
-"For cases where there are multiple values for a given timestamp ... the Server shall return the most recent value", with the Extra Data bit. A sample with an Annotation at its SourceTimestamp has that bit too (Part 4 §7.38.1, Table 177): Part 11 §5.1.2 has a client find the times of the Annotations of a node in the values of a raw read of the node that carry the ExtraData flag.
+"For cases where there are multiple values for a given timestamp ... the Server shall return the most recent value", with the Extra Data bit. A sample with a modification (§3.1.7) or an Annotation at its SourceTimestamp has that bit too (Part 4 §7.38.1, Table 177): Part 11 §5.1.2 has a client find the times of the Annotations of a node in the values of a raw read of the node that carry the ExtraData flag.
 
 #### func (Historian) ReadRawAnnotations
 
@@ -2210,7 +2226,7 @@ UpdateAnnotations implements [AnnotationHistoryProvider](#type-annotationhistory
   - Update: replace (Good\_EntryReplaced) or insert (Good\_EntryInserted)
   - Remove: Bad\_NoEntryExists when none has it; else remove, Good
 
-A full history drops its oldest Annotation for a new one; an Annotation older than all of a full history cannot be stored, Bad\_OutOfRange. A value without a SourceTimestamp, or without an Annotation but for Remove, is Bad\_InvalidArgument. A node that is not enabled is Bad\_HistoryOperationUnsupported; a PerformUpdateType that is none of the four is Bad\_InvalidArgument.
+A full history drops its oldest Annotation for a new one; an Annotation older than all of a full history cannot be stored, Bad\_OutOfRange. A value without a SourceTimestamp, or without an Annotation but for Remove, is Bad\_InvalidArgument. The ServerTimestamp of an Annotation is the time it was received. A node that is not enabled is Bad\_HistoryOperationUnsupported; a PerformUpdateType that is none of the four is Bad\_InvalidArgument.
 
 #### func (Historian) UpdateData
 
@@ -2220,11 +2236,13 @@ func (h *Historian) UpdateData(nodeID *ua.NodeID, perform ua.PerformUpdateType, 
 
 UpdateData implements HistoryDataUpdater.
 
-Semantics (per HistoryUpdate PerformUpdateType):
+Semantics, per value (OperationResults, Part 11 §6.9.2.2 to §6.9.2.4):
 
-  - Insert: BadEntryExists when a sample at the SourceTimestamp exists; else insert
-  - Replace: BadNoEntryExists when missing; else replace value
-  - Update: insert when missing, replace when present (both succeed)
+  - Insert: Bad\_EntryExists when a sample at the SourceTimestamp exists; else insert, Good
+  - Replace: Bad\_NoEntryExists when none has it; else replace, Good
+  - Update: replace (Good\_EntryReplaced) or insert (Good\_EntryInserted)
+
+A full history drops its oldest sample for a new one; a value older than all of a full history cannot be stored, Bad\_OutOfRange. A value without a SourceTimestamp or a Value is Bad\_InvalidArgument, as is a PerformUpdateType that is none of the three (§6.9.2.1). A value without a ServerTimestamp gets the time it was received (Part 4 §7.11.4). What was inserted and what was replaced is kept for ReadModified.
 
 #### func (Historian) UpdateEvents
 
@@ -2297,7 +2315,7 @@ type HistoryDataUpdater interface {
 }
 ```
 
-HistoryDataUpdater optionally supports HistoryUpdate UpdateDataDetails.
+HistoryDataUpdater optionally supports HistoryUpdate UpdateDataDetails with one OperationResult per value: Bad\_EntryExists of an Insert and Bad\_NoEntryExists of a Replace, and "it should use Good\_EntryInserted or Good\_EntryReplaced" of an Update (Part 11 §6.9.2.2 to §6.9.2.4); a time the history cannot store is Bad\_OutOfRange. The values are what the client sent: one without a ServerTimestamp should get the time it was received.
 
 ### type HistoryProvider
 
@@ -2308,7 +2326,11 @@ type HistoryProvider interface {
 }
 ```
 
-HistoryProvider is the baseline server-facing HistoryRead surface (raw). Optional capabilities are discovered via type assertion on the same value.
+HistoryProvider is the baseline server-facing HistoryRead surface (raw).
+
+A value should have both its SourceTimestamp and its ServerTimestamp: the server returns those the TimestampsToReturn of the request names, and Bad\_TimestampNotSupported for a stored value whose ServerTimestamp the client asked for and the provider does not have (Part 11 §4.5). A value that is not stored (Interpolated or Calculated, Bad\_NoData, Bad\_BoundNotFound) needs its SourceTimestamp only. The server does not change the values it is given.
+
+Optional capabilities are discovered via type assertion on the same value.
 
 ### type IssuedTokenExpiry
 
@@ -2426,6 +2448,9 @@ type MapNamespace struct {
 	// This can be used to be alerted when a value is changed from the opc server
 	ExternalNotification chan string
 
+	// nullTypes are the types of the keys a client wrote a null value to,
+	// which has none. Guarded by Mu.
+
 	// later are the Nodes whose change is announced once Mu is free, by
 	// the one goroutine that announces says is running. Guarded by laterMu.
 
@@ -2434,7 +2459,9 @@ type MapNamespace struct {
 
 MapNamespace provides a convenient way to have data mapped to the OPC server without having to map your application data to the OPC-UA data abstraction.
 
-It (currently) supports ints, floats, strings, and timestamps. No maps inside of maps and no arrays.
+It (currently) supports ints, floats, strings, and timestamps. No maps inside of maps.
+
+The DataType and the ValueRank of a key are those of its value. A client writes values of that type and rank (Part 4 §5.11.4.2).
 
 To notify subscribers of changes, be sure to call ChangeNotification(key) after changing the value. To be notified of changes from the opc-ua server to the map, receive on ExternalNotification channel.
 
@@ -4243,7 +4270,7 @@ WithMetrics sets a metrics callback handler for the server. All methods are call
 func WithModelChangeEvents(enabled bool) Option
 ```
 
-WithModelChangeEvents sets whether the server maintains the NodeVersion Property of the nodes that have one and reports their changes in GeneralModelChangeEvents, and whether it reports SemanticChangeEvents and the SemanticsChanged bit of data change Notifications (Part 3 §9.32, §9.33, §5.6.2). It is on by default. WithModelChangeEvents(false) restores the behaviour of v1.42 and earlier: no NodeVersion changes, no GeneralModelChangeEvent, no SemanticChangeEvent and no SemanticsChanged bit. A server whose address space has no NodeVersion Property and no Property with the SemanticChange bit behaves the same either way.
+WithModelChangeEvents sets whether the server maintains the NodeVersion Property of the nodes that have one and reports their changes in GeneralModelChangeEvents, and whether it reports SemanticChangeEvents and the SemanticsChanged bit of data change Notifications (Part 3 §9.32, §9.33, §5.6.2), and updates the ViewVersion Property of the Views that have one (§5.4). It is on by default. WithModelChangeEvents(false) restores the behaviour of v1.42 and earlier: no NodeVersion or ViewVersion changes, no GeneralModelChangeEvent, no SemanticChangeEvent and no SemanticsChanged bit. A server whose address space has no NodeVersion or ViewVersion Property and no Property with the SemanticChange bit behaves the same either way.
 
 #### func WithModelDefaultPermissions
 
@@ -4271,7 +4298,7 @@ Multicast discovery tells everybody on the local network segment that the server
 func WithNodeVersionOnAddNodes(enabled bool) Option
 ```
 
-WithNodeVersionOnAddNodes sets whether every node the AddNodes service adds gets a NodeVersion Property, so that the changes of the nodes that clients add are reported in GeneralModelChangeEvents (see [WithModelChangeEvents](#func-withmodelchangeevents)); DeleteNodes deletes the Property with its node. The nodes that AddNodes adds beneath it from its TypeDefinition get none. It is off by default.
+WithNodeVersionOnAddNodes sets whether every node the AddNodes service adds gets a NodeVersion Property, so that the changes of the nodes that clients add are reported in GeneralModelChangeEvents (see [WithModelChangeEvents](#func-withmodelchangeevents)); DeleteNodes deletes the Property with its node. A Property gets none (Part 3 §5.6.2), and neither do the nodes that AddNodes adds beneath a node from its TypeDefinition: NodeVersion is an optional Property. It is off by default.
 
 #### func WithOperationLimits
 
@@ -5627,7 +5654,8 @@ type Server struct {
 
 	// methods stores registered server-side method handlers keyed by "objectID\x00methodID".
 
-	// refusedCalls are the reports of the audit events of refused calls,
+	// refusedCalls are the reports of the audit events of refused calls and
+	// refusedObservers those of ObserveRefusedCalls,
 	// by the key of methods (AuditRefusedCalls).
 
 	// files are the FileObjects, whose handles end with their session.
@@ -5680,6 +5708,8 @@ type Server struct {
 	// ps is the PubSub runtime and its information model (pubsub.go).
 
 	// nsMeta: NamespaceMetadata Objects and namespace defaults.
+
+	// viewTracker has the content of the Views (view_events.go).
 
 	// diag holds the server diagnostics (diagnostics.go).
 
@@ -5948,6 +5978,8 @@ The method only runs over a SignAndEncrypt secure channel and for callers the SK
 
 "The OPC UA Client calling this Method shall be the SKS application with the ApplicationUri that matches the ApplicationUri in the SecurityKeyServices parameter of the WriterGroup, ReaderGroup or DataSetReader objects using the SecurityGroupId" (§9.1.3.3): on a server with a PubSub runtime ([WithPubSub](#func-withpubsub)), or with the option [SKSConfiguration](#func-sksconfiguration), the client certificate of the secure channel must be for the ApplicationUri of an element of the SecurityKeyServices of a WriterGroup, ReaderGroup or DataSetReader of the configuration that secures messages with the SecurityGroupId (a DataSetReader without SecurityKeyServices has those of its ReaderGroup, §6.2.9.11, and a group without has the DefaultSecurityKeyServices of the server, §6.2.12.4), else the call is Bad\_UserAccessDenied: also when the configuration has no such object, or none of them names an SKS. Without either there is no configuration to compare with, and the Authorizer alone decides.
 
+It creates no nodes, but the namespace DefaultSKSNamespaceURI if the server does not have it, as EnableSecurityKeyService does, whose index the indexes of the namespaces added later follow. With SKSNamespace it creates none.
+
 #### func (Server) EnableSecurityKeyService
 
 ```go
@@ -6066,6 +6098,14 @@ NewFile returns a FileObject of the server that is not in the address space: see
 ```go
 func (s *Server) Node(nid *ua.NodeID) *Node
 ```
+
+#### func (Server) ObserveRefusedCalls
+
+```go
+func (s *Server) ObserveRefusedCalls(objectID, methodID *ua.NodeID, report RefusedCallReport)
+```
+
+ObserveRefusedCalls makes report learn of the calls [Server.AuditRefusedCalls](#func-server-auditrefusedcalls) is for, whether auditing is on or not, for an application that keeps a log of its own of the calls of a Method (the LogRecords of OPC 10000-26). It gets those of a Session only: a request without one, or that the server refuses as a whole, is not seen. report must bound what it keeps, as any Session may cause it, also one that may not call the Method. It holds until another handler of the Method is registered or report is nil; call it after registering the handler.
 
 #### func (Server) PersistPubSubConfiguration
 
@@ -6449,7 +6489,7 @@ WebSocketAddr returns the address the opc.wss listener is bound to, nil before S
 func (s *Server) WriteValue(ctx context.Context, nodeID *ua.NodeID, value *ua.Variant) ua.StatusCode
 ```
 
-WriteValue writes value to the Value of the Variable nodeID for the session of the Method call in ctx, with the checks the Write service makes for that session (Part 4 §5.11.4): the AccessController (CheckWrite), the AccessRestrictions of the node, and the CurrentWrite bit of AccessLevel and UserAccessLevel (Part 3 §5.6.2). A ValueWriter of the node takes the value as with Write. It lets a Method of a companion specification write what its caller asks for, such as the ConfigurationData of EstablishConnections (OPC 10000-81 §6.2.4.3.7), with the caller's rights instead of those of the server.
+WriteValue writes value to the Value of the Variable nodeID for the session of the Method call in ctx, with the checks the Write service makes for that session (Part 4 §5.11.4): the AccessController (CheckWrite), the AccessRestrictions of the node, and the CurrentWrite bit of AccessLevel and UserAccessLevel (Part 3 §5.6.2), and the type of the value (Bad\_TypeMismatch). A ValueWriter of the node takes the value as with Write. It lets a Method of a companion specification write what its caller asks for, such as the ConfigurationData of EstablishConnections (OPC 10000-81 §6.2.4.3.7), with the caller's rights instead of those of the server.
 
 It returns Bad\_SessionIDInvalid outside a Method call with a session and Bad\_NodeIDUnknown for a node the server does not have.
 
@@ -6796,6 +6836,9 @@ type Subscription struct {
 	// seq is SequenceID for the goroutines other than run, which alone
 	// changes SequenceID (TransferSubscriptions reads it).
 
+	// lifetimeCount is the lifetime counter of run, state its state
+	// (diagnostics.go).
+
 	//SeqNums                   map[uint32]struct{}
 	T *time.Ticker
 
@@ -6803,10 +6846,8 @@ type Subscription struct {
 	EventNotifyChannel chan *ua.EventFieldList
 	ModifyChannel      chan *ua.ModifySubscriptionRequest
 
-	// sentMessages stores the last N notification messages for retransmission via Republish.
-
-	// sentItems has, by sequence number, what of these messages needs access
-	// rights when the message is sent again (monitored_item_access.go).
+	// loose is the retransmission queue of a subscription without a session
+	// (retransmission.go); deleted is set once the subscription is deleted.
 
 	// the running flag and shutdown channel are used to signal the background task that it should stop.
 	// multiple places can kill the subscription so make sure you check the running flag using the mutex
@@ -7002,6 +7043,22 @@ func (t *TrustListObject) Changed()
 ```
 
 Changed tells the object that the trust list Load returns changed: the LastUpdateTime and Size properties are updated.
+
+### type UserHistoryProvider
+
+```go
+type UserHistoryProvider interface {
+	// HistoryForUser returns the provider the server makes a HistoryUpdate
+	// with, in place of the one SetHistorian was given; nil for that one
+	// itself. It is called for each HistoryUpdateDetails. userName is the
+	// ClientUserId of the session (Part 5 §6.4.3), empty for an anonymous
+	// one. The server uses [Historian.ForUser] for a [*Historian]; a provider
+	// that embeds one implements HistoryForUser itself.
+	HistoryForUser(userName string) HistoryProvider
+}
+```
+
+UserHistoryProvider is optionally implemented by a provider that keeps who made a modification, the userName of the ModificationInfo ("The name of the user that made the modification. Support for this field is optional", Part 11 §6.6.3).
 
 ### type UsernameValidator
 

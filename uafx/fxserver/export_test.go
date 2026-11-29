@@ -8,6 +8,7 @@ import (
 	"github.com/otfabric/go-opcua/pubsub"
 	"github.com/otfabric/go-opcua/server"
 	"github.com/otfabric/go-opcua/ua"
+	"github.com/otfabric/go-opcua/uafx"
 	"github.com/otfabric/go-opcua/uafx/fxcm"
 )
 
@@ -241,4 +242,33 @@ func Cleanup(c *Connections, ep *ua.NodeID) time.Duration {
 		}
 	}
 	return 0
+}
+
+// WithNamespaces returns the component record v of the PublishedDataSet name
+// with uris as the Namespaces of its DataSetMetaData, another as it is.
+func WithNamespaces(v []byte, name string, uris []string) ([]byte, error) {
+	cr, err := decodeComponent(v)
+	if err != nil {
+		return nil, err
+	}
+	d, ok := cr.Config.Value.(*ua.PublishedDataSetDataType)
+	if !ok || d.Name != name {
+		return v, nil
+	}
+	d.DataSetMetaData.Namespaces = uris
+	return encodeComponent(cr)
+}
+
+// BuildSet builds the nodes of a set named name with the configuration c, as
+// for a set of the Manager, and drops them again after they showed v.
+func BuildSet(cm *ConnectionManager, name string, c, v *uafx.ConnectionConfigurationSetConf) error {
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	s, err := cm.buildSetLocked(fxcm.SetKey{Name: name}, c, shapeOf(c))
+	if err != nil {
+		return err
+	}
+	cm.refreshSetLocked(s, &cmView{conf: v, set: s, c: cm})
+	cm.dropSetLocked(s)
+	return nil
 }

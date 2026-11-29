@@ -25,6 +25,19 @@
 | **Server Object Methods** (Part 5 §9) | GetMonitoredItems, ResendData, SetSubscriptionDurable, RequestServerStateChange | Implemented; durable subscriptions in memory only, the state change through `WithServerStateChange`; see [Methods of the Server Object](#methods-of-the-server-object) |
 | **Query** | QueryFirst, QueryNext | Opt-in with `WithQuery(true)` (`BadServiceUnsupported` otherwise); results honour the access controller and AccessRestrictions |
 
+A Write of a Value whose type is not the DataType of the Variable or a subtype
+is `Bad_TypeMismatch` (Part 4 §5.11.4.2): the built-in type of a simple DataType,
+Int32 for an Enumeration, the built-in types below an abstract DataType, and the
+structures (by the encodings in the address space) of a structured one, also
+those of an array or a matrix; every type for BaseDataType. A ByteString is taken for an array of Byte. The ValueRank
+decides whether a value may have another shape than the current one. A value of
+the type of the current one is taken for a Variable whose DataType the address
+space does not have, or that has none of its own: a `NewVariableNode` with a value
+function has the DataType of its value. A key of a `MapNamespace` has the DataType
+and the ValueRank of its value, and takes values of those. The check comes before a `ValueWriter`, and applies to
+`Server.WriteValue`; `Node.SetAttribute` is the server's own and takes values of
+the type of the current one.
+
 Every service checks the number of operations of a request against the
 OperationLimits of the server (`WithOperationLimits`, default 32 each, a zero
 field is no limit) and fails a larger request with `BadTooManyOperations`. A request without operations is `BadNothingToDo`.
@@ -139,11 +152,8 @@ the client did not send, no internal error text, peer address or secret.
 ### What is not tracked
 
 `SessionAbortCount` stays 0: a session outlives the loss of its secure
-channel and ends by CloseSession or timeout. In `SubscriptionDiagnostics`,
-`CurrentKeepAliveCount`, `CurrentLifetimeCount`, `LatePublishRequestCount`,
-`DiscardedMessageCount`, `MonitoringQueueOverflowCount` and
-`EventQueueOverFlowCount` are 0. The arrays have no variable per element
-(Part 5 lets a server omit them). Publish responses sent after the request
+channel and ends by CloseSession or timeout. The arrays have no variable per
+element (Part 5 lets a server omit them). Publish responses sent after the request
 waited (the usual case) carry no DiagnosticInfos.
 
 ### Connection and session events
@@ -235,6 +245,15 @@ The server does not know what the methods of an application change (Part 4
 AuditUpdateMethodEventType event for each call, or report an event of your own
 with `Server.ReportAuditEvent` in the handler and with
 `Server.AuditRefusedCalls` for the calls that do not reach it.
+`Server.ObserveRefusedCalls` tells a log of your own of those calls, also with
+auditing off; it gets the calls of Sessions only.
+
+The server reports AuditUpdateMethodEventType itself where no Part has a subtype
+for the Method: "These method calls shall generate an audit Event of type
+AuditUpdateMethodEventType or subtypes of it" (Part 4 §6.5.9). It is abstract
+(Part 5 §6.4.27, Table 51), as the EventTypes of Part 3 are: they are never
+instantiated in the AddressSpace, and their "Event occurrences" are "only exposed
+via a Subscription" (Part 3 §4.7.2).
 
 ### Method audit events
 
@@ -254,8 +273,23 @@ invocations" (Part 4 §6.5.9). No event has a secret: the PrivateKey of
 UpdateCertificate, the password of StartNewKeyPairRequest, the keys of
 SetSecurityKeys and a PubSub argument with a property whose name contains
 "password" or "secret" are null, and so are all the arguments of a refused
-call in which one of the first three may be anywhere. CreateSigningRequest and
-the FileType Methods (Open, Read, Write, Close) report none.
+call in which one of the first three may be anywhere. CreateSigningRequest
+reports none.
+
+The FileType Methods that write a file (`AddFile`, `ServeFile`, a
+FileDirectory, a TrustList, the PubSubConfiguration, the
+ConnectionManagerConfiguration of `uafx/fxserver`) report an
+AuditUpdateMethodEventType event: Open for writing, Write, and Close of a
+handle that is not the caller's for reading. The InputArguments have the Mode
+or the FileHandle and null for the others: no event has the content of a file.
+A FileObject of `Server.NewFile` reports them for the Methods registered with
+`FileObject.RegisterFileMethod`.
+
+A Call request the server refuses as a whole (no session, more Methods than
+MaxNodesPerMethodCall, a handler that panics) reports one
+AuditUpdateMethodEventType event with Status false and without arguments. Its
+SourceNode and MethodId are the Object and the Method of a request with one
+Method; for several they are the Server object and null.
 
 MethodId and the Message name the method. A change the application or the
 server makes without a call (`Condition.Enable`, an acknowledgement by
@@ -400,7 +434,7 @@ application that changes a default documents its own value.
 | Subscriptions | 1024 in all, 64 per Session | `WithMaxSubscriptions`, `WithMaxSubscriptionsPerSession` | MaxSubscriptions, MaxSubscriptionsPerSession |
 | Publish requests | max(100, MaxSubscriptionsPerSession + 1) queued per Session; the oldest is answered `Bad_TooManyPublishRequests` | follows `WithMaxSubscriptionsPerSession` | |
 | MonitoredItems | 100000 in all, 20000 per Session, 10000 per Subscription | `WithMaxMonitoredItems`, `WithMaxMonitoredItemsPerSession`, `WithMaxMonitoredItemsPerSubscription` | MaxMonitoredItems, MaxMonitoredItemsPerSubscription |
-| Retransmission queue | 10 NotificationMessages per Subscription | | |
+| Retransmission queue | 2 × the Publish requests per Session, at least 200 NotificationMessages, shared by the Subscriptions of the Session; the oldest sent is dropped | follows `WithMaxSubscriptionsPerSession` | |
 | Queue of a sampled (data) MonitoredItem | 100; up to 10000 in a durable Subscription | `WithDurableSubscriptions` | MaxMonitoredItemsQueueSize (the larger) |
 | Queue of an event MonitoredItem | 1000 for QueueSize 0, at most 10000 | | |
 | Operations per call | 32 per service | `WithOperationLimits` | OperationLimits |
@@ -664,12 +698,18 @@ go func() {
 }()
 ```
 
-**Supported types:** `string`, `int` (stored as `int64`), `float64`, `bool`, `time.Time`
+**Supported types:** `string`, `int` (read and written as `int64`), `float64`, `bool`, `time.Time`
+and the other types of a `ua.Variant`, with arrays of them
+
+The DataType and ValueRank of a key are those of its value: a client that writes a
+value of another type gets `Bad_TypeMismatch`, one that writes to a key the map does
+not have `Bad_NodeIdUnknown`. A key keeps its type when a client writes a null value;
+`SetValue` gives it another.
 
 **Best for:** IoT, sensor data, edge devices, minimal overhead.
 
-The Objects node of either namespace has the NamespaceUri as its BrowseName, in
-the namespace itself: `2:http://example.com/sensors` for namespace 2. The keys of
+The Objects node of either namespace is of the FolderType and has the NamespaceUri
+as its BrowseName, in the namespace itself: `2:http://example.com/sensors` for namespace 2. The keys of
 a `MapNamespace` are in its namespace as well (`2:temperature`), and a browse path
 leads to them and through them.
 
@@ -821,8 +861,9 @@ answers them with `Bad_ServiceUnsupported`. Turn them on with
 
 A Node of any NodeClass is added with the NodeAttributes it specifies (Part 4
 §7.24) and the defaults for the others, for a Variable those of its VariableType,
-below its parent by a ReferenceType of any namespace and with its TypeDefinition.
-Attributes that do not belong to the NodeClass are `Bad_NodeAttributesInvalid`, a
+below its parent by a ReferenceType of any namespace and with its TypeDefinition. A
+VariableType of a NodeSet has the IsAbstract, DataType, ValueRank, ArrayDimensions and
+Value that the NodeSet gives it (Part 3 §5.6.5). Attributes that do not belong to the NodeClass are `Bad_NodeAttributesInvalid`, a
 ReferenceType that is abstract or not hierarchical `Bad_ReferenceNotAllowed`, no
 parent `Bad_ParentNodeIdInvalid`, a BrowseName that the parent has already by this
 ReferenceType `Bad_BrowseNameDuplicated`, and a TypeDefinition that is missing for
@@ -873,6 +914,20 @@ them (§7.7.3):
 
 The View is computed for each request, from its Nodes of that time. A BrowseNext
 of a Node that left it is `Bad_NodeNotInView`.
+
+While the server runs, it increments the ViewVersion Property (UInt32) of a View that
+has one when Nodes enter or leave the View and when it reports a ModelChangeEvent on it
+(Part 3 §5.4, §9.32.3); the application sets the first value, and provides every value
+with a value function or with `server.WithModelChangeEvents(false)`. It sees the
+changes of `NodeNameSpace` and `Node`, the node management services and a NodeSet
+import, not those of a `MapNamespace` or another `NameSpace`, nor the changes since an
+earlier run.
+
+A View whose EventNotifier has the SubscribeToEvents bit provides the events of
+`ReportEvent` and of conditions that occur in an Object of its content that is an
+EventNotifier itself (§5.4), and the
+[model change and semantic change events](#model-change-and-semantic-change-events) in
+its context.
 
 ---
 
@@ -1128,10 +1183,11 @@ The importer handles:
 - For DataTypes: the `DataTypeDefinition` Attribute (see below)
 
 `DataType` and `ValueRank` get the defaults of the NodeSet schema
-(`BaseDataType`, scalar) when the attribute is absent, and so do
-`AccessLevel` and `UserAccessLevel`: `CurrentRead` (UANodeSet.xsd default
-`1`, Part 3 §5.6.2). A variable is writable by clients only where the
-NodeSet says so (`AccessLevel="3"`). Server code still updates the value
+(`BaseDataType`, scalar) when the attribute is absent, and so does
+`AccessLevel`: `CurrentRead` (UANodeSet.xsd default `1`, Part 3 §5.6.2). A
+variable is writable by clients only where the NodeSet says so
+(`AccessLevel="3"`), as [Access of imported nodes](security.md#access-of-imported-nodes)
+has it. Server code still updates the value
 of a read-only variable with `Node.SetAttribute`, which does not apply the
 AccessLevel (see below). A `<Value>` that cannot be decoded - or
 whose structure type is not registered - is logged and skipped; it does not
@@ -1294,12 +1350,23 @@ Server Object (`i=2253`, EventNotifier SubscribeToEvents), the notifier of
 the default View (§9.32.3); SourceNode is the Server Object, SourceName
 `Server` and Severity 1.
 
+An update of Nodes of a [View](#views) whose EventNotifier has the
+SubscribeToEvents bit is reported in the context of the View too: SourceNode is
+the View, SourceName the name of its BrowseName, and the Changes are those of its
+Nodes, with `NodeAdded` for a Node that entered the View and `NodeDeleted` for one
+that left it (Part 5 §12.16). The event is reported at the View and at the Server
+Object: a client that wants the changes of the address space only filters for
+SourceNode (Part 3 §9.32.3). A Node that enters or leaves a View because of a
+Reference of another Node triggers none (§5.4: "Servers may also generate" it).
+
 "Only those Nodes of the AddressSpace having a NodeVersion shall trigger a
 ModelChangeEvent", and "every time a ModelChangeEvent is issued for a
 Node, its NodeVersion shall be changed" (Part 3 §9.32.2). A node takes
 part when it has a NodeVersion Property: from its NodeSet, from
 `NodeNameSpace.AddNodeVersion`, or from AddNodes with
-`server.WithNodeVersionOnAddNodes(true)` (off by default). For such a node
+`server.WithNodeVersionOnAddNodes(true)` (off by default), which gives one to the
+nodes of the request, but to no Property (§5.6.2) and to none of the nodes that
+AddNodes adds beneath them: NodeVersion is an optional Property. For such a node
 the server reports, and increments the NodeVersion, when
 
 - it is added (`NodeAdded`) or deleted (`NodeDeleted`), by AddNodes,
@@ -1561,13 +1628,29 @@ below), plus UpdateData and raw/at-time deletes. Continuation points belong to a
 
 | Read | `*Historian` (Part 11) |
 |---|---|
-| Raw (§6.5.3.2) | The time domain needs two of startTime, endTime and numValuesPerNode (`Bad_HistoryOperationInvalid` otherwise). endTime before startTime, or endTime and a count alone, read backwards; equal times read the value of that time. At most numValuesPerNode values, with a continuation point when there are more; `returnBounds` returns the Bounding Values of §4.6 (Table 1), `Bad_BoundNotFound` for one that is not found. The most recent value of a timestamp, with the ExtraData bit when it hides others. `Good_NoData` without values |
-| Modified (§6.5.3.3) | The same time domain and continuation points, ordered by SourceTimestamp; the value of an INSERT is the new one, of the others the one that was changed. `returnBounds` is `Bad_InvalidArgument` |
+| Raw (§6.5.3.2) | The time domain needs two of startTime, endTime and numValuesPerNode (`Bad_HistoryOperationInvalid` otherwise). endTime before startTime, or endTime and a count alone, read backwards; equal times read the value of that time. At most numValuesPerNode values, with a continuation point when there are more; `returnBounds` returns the Bounding Values of §4.6 (Table 1), `Bad_BoundNotFound` for one that is not found. The most recent value of a timestamp, with the ExtraData bit when it hides others, has modifications (§3.1.7) or an Annotation. `Good_NoData` without values |
+| Modified (§6.5.3.3) | The same time domain and continuation points, ordered by SourceTimestamp; the value of an INSERT is the new one, of the others the one that was changed. What UpdateData inserted and replaced and DeleteRaw deleted, the most recent ones, as many as the samples of the node. `returnBounds` is `Bad_InvalidArgument` |
 | At time (§6.5.5) | The raw value at the time, or the value Interpolated with the AggregateConfiguration of the node (Simple Bounding Values with useSimpleBounds), see `aggregate.ValuesAt` |
 | Processed (§6.5.4) | See below |
 
 TimestampsToReturn Neither is `Bad_TimestampsToReturnInvalid` (§4.5), and an indexRange
-`Bad_NotSupported` (§6.4), for every `HistoryProvider`.
+`Bad_NotSupported` (§6.4), for every `HistoryProvider`. The values of a raw, modified,
+at-time or annotation read have the timestamps that TimestampsToReturn names; a stored
+value without the ServerTimestamp asked for makes the operation
+`Bad_TimestampNotSupported` (§4.5), so a `HistoryProvider` should keep both. The
+`Historian` does.
+
+The ModificationInfo of a value that HistoryUpdate inserted, replaced or deleted has the
+name of the user of its session (§6.6.3); the `Historian` keeps it. A `HistoryProvider` of
+your own that is a `UserHistoryProvider` is asked for the `HistoryProvider` of that user
+for each update. `Historian.ForUser` does the same for changes your application makes on
+behalf of a user.
+
+| Update | `*Historian` (Part 11) |
+|---|---|
+| UpdateData (§6.9.2) | Insert `Good` or `Bad_EntryExists`, Replace `Good` or `Bad_NoEntryExists`, Update `Good_EntryInserted` or `Good_EntryReplaced`; `Bad_OutOfRange` for a time older than all of a full history. A missing ServerTimestamp is the time of receipt |
+| Delete raw (§6.9.5.2) | The deleted values are modifications with the update type Delete; `Bad_NoData` when there is none. Deleting modified values is `Bad_HistoryOperationUnsupported` |
+| Delete at time (§6.9.6.2) | Deletes the raw values, the modifications and the Annotations of each time, `Bad_NoEntryExists` when there is none |
 
 ### Processed reads (Part 13 Aggregates)
 
@@ -1755,8 +1838,28 @@ Requests the server cannot honour are rejected per item:
 `ModifyMonitoredItems` validates a new filter the same way; an item whose new
 filter is rejected keeps its current parameters. A modify without a filter
 restores the default. An event item keeps its parameters as well when its new
-filter is not valid: `BadEventFilterInvalid` for none or one without select
-clauses, `BadFilterNotAllowed` for a `DataChangeFilter` or an `AggregateFilter`.
+filter is not valid: `BadEventFilterInvalid` for none or one without a valid select
+clause, `BadFilterNotAllowed` for a `DataChangeFilter` or an `AggregateFilter`.
+
+**Event filters** (Part 4 §7.22.3). The `EventFilterResult` has the StatusCode of
+each select clause and WhereClause element:
+
+| Select clause | StatusCode |
+|---------------|------------|
+| Without a typeDefinitionId, or with one that is no EventType | `BadTypeDefinitionInvalid` |
+| A path with a null name | `BadBrowseNameInvalid` |
+| Another Attribute than Value of a Variable or NodeId of an Object | `BadAttributeIdInvalid` |
+| Malformed `IndexRange` | `BadIndexRangeInvalid` |
+| `IndexRange` of a scalar that is no String or ByteString | `BadTypeMismatch` |
+
+The field of a clause with an error is null. A field that no EventType declares is
+accepted, as applications report events with fields of their own
+(`BaseEvent.Fields`). The typeDefinitionId restricts a clause to events of that type
+and its subtypes; with BaseEventType it selects the field of any event.
+
+The WhereClause has every operator but InView and RelatedTo, and no
+AttributeOperand. An element with an error is NULL, and a filter whose first element
+is NULL passes no event.
 
 To make a variable usable with a percent deadband, give it an `EURange`
 property holding a `ua.Range`:

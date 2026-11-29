@@ -120,6 +120,69 @@ func TestAuditRefusedCalls(t *testing.T) {
 	serviceCall(t, s, obj.ID(), m.ID())
 
 	require.Equal(t, "i=4000000", s.methodName(n0(4000000)))
+	result := &ua.CallMethodResult{StatusCode: ua.StatusBadMethodInvalid}
+	for _, r := range []*ua.CallMethodRequest{{MethodID: m.ID()}, {ObjectID: obj.ID()}} {
+		require.Same(t, result, s.refuseCall(context.Background(), r, result))
+	}
+}
+
+// TestObserveRefusedCalls: a refused call is seen without auditing too, that of
+// a Session only.
+func TestObserveRefusedCalls(t *testing.T) {
+	s := newTestServer()
+	ns, obj := addTestNamespace(s)
+	m := NewNode(ua.NewStringNodeID(ns.ID(), "m"), Attributes{
+		ua.AttributeIDNodeClass:  DataValueFromValue(uint32(ua.NodeClassMethod)),
+		ua.AttributeIDBrowseName: DataValueFromValue(&ua.QualifiedName{NamespaceIndex: ns.ID(), Name: "Change"}),
+	}, nil, nil)
+	ns.AddNode(m)
+	require.NoError(t, m.SetMethodArguments([]*ua.Argument{{Name: "A", DataType: n0(id.String), ValueRank: -1}}, nil))
+	register := func() {
+		s.RegisterSerialMethod(obj.ID(), m.ID(), func(context.Context, *ua.NodeID, *ua.NodeID, []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
+			return nil, ua.StatusBadInvalidState
+		})
+	}
+	register()
+	var seen []ua.StatusCode
+	observe := func(ctx context.Context, object, method *ua.NodeID, args []*ua.Variant, sc ua.StatusCode) {
+		require.True(t, object.Equal(obj.ID()))
+		require.True(t, method.Equal(m.ID()))
+		require.Len(t, args, 2)
+		mc, ok := MethodCallerFromContext(ctx)
+		require.True(t, ok)
+		require.NotNil(t, mc.SessionID)
+		seen = append(seen, sc)
+	}
+	s.ObserveRefusedCalls(obj.ID(), m.ID(), observe)
+	sess := s.sb.NewSession()
+	call := func(token *ua.NodeID, args ...string) {
+		vs := make([]*ua.Variant, len(args))
+		for i, a := range args {
+			vs[i] = ua.MustVariant(a)
+		}
+		_, err := (&MethodService{srv: s}).Call(context.Background(), nil, &ua.CallRequest{
+			RequestHeader: &ua.RequestHeader{AuthenticationToken: token},
+			MethodsToCall: []*ua.CallMethodRequest{{ObjectID: obj.ID(), MethodID: m.ID(), InputArguments: vs}},
+		}, 1)
+		require.NoError(t, err)
+	}
+	call(nil, "a", "b")
+	require.Empty(t, seen, "without a Session")
+	call(sess.AuthTokenID, "a", "b")
+	call(sess.AuthTokenID, "a") // runs
+	ac := s.cfg.accessController
+	s.cfg.accessController = denyAllController{}
+	call(sess.AuthTokenID, "a", "b")
+	s.cfg.accessController = ac
+	require.Equal(t, []ua.StatusCode{ua.StatusBadTooManyArguments, ua.StatusBadUserAccessDenied}, seen)
+
+	// Removed, and replaced by another handler.
+	s.ObserveRefusedCalls(obj.ID(), m.ID(), nil)
+	call(sess.AuthTokenID, "a", "b")
+	s.ObserveRefusedCalls(obj.ID(), m.ID(), observe)
+	register()
+	call(sess.AuthTokenID, "a", "b")
+	require.Len(t, seen, 2)
 }
 
 // TestAuditRefusedCalls_Push: the Methods of certificate management and of
@@ -152,12 +215,19 @@ func TestAuditRefusedCalls_Push(t *testing.T) {
 	requireRefused(t, audits(id.TrustListUpdateRequestedAuditEventType), list, n0(mAdd), unsecured, 2)
 	serviceCall(t, s, list, n0(id.ServerConfigurationCertificateGroupsDefaultApplicationGroupTrustListOpen), byte(1))
 	require.Empty(t, audits(id.TrustListUpdateRequestedAuditEventType))
+	require.Empty(t, audits(id.AuditUpdateMethodEventType), "an Open for reading")
+	serviceCall(t, s, list, n0(mOpen), byte(6))
+	requireFileAudit(t, audits(id.AuditUpdateMethodEventType), list, n0(mOpen), unsecured, byte(6))
+	serviceCall(t, s, list, n0(mWrite), uint32(1), []byte("list"))
+	requireFileAudit(t, audits(id.AuditUpdateMethodEventType), list, n0(mWrite), unsecured, uint32(1), nil)
 
 	// A TrustList the application serves.
 	s, _ = newTrustListServer(t, TrustListConfig{Load: func() *ua.TrustListDataType { return &ua.TrustListDataType{} }})
 	_, audits = auditHistory(t, s)
 	serviceCall(t, s, list, n0(mAdd), []byte("cert"), true)
 	requireRefused(t, audits(id.TrustListUpdateRequestedAuditEventType), list, n0(mAdd), unsecured, 2)
+	serviceCall(t, s, list, n0(mWrite), uint32(1), []byte("list"))
+	requireFileAudit(t, audits(id.AuditUpdateMethodEventType), list, n0(mWrite), unsecured, uint32(1), nil)
 }
 
 // TestAuditRefusedCalls_RoleSet: the Methods of the RoleSet and of the roles.
@@ -258,6 +328,12 @@ func TestAuditMethods(t *testing.T) {
 	one(n0(id.PublishSubscribeDiagnostics), n0(id.PublishSubscribeDiagnosticsReset), ua.StatusOK)
 	one(n0(id.PublishSubscribePubSubConfiguration), n0(id.PublishSubscribePubSubConfigurationReserveIDs), ua.StatusOK,
 		"http://opcfoundation.org/UA-Profile/Transport/pubsub-udp-uadp", uint16(1), uint16(1))
+
+	file := n0(id.PublishSubscribePubSubConfiguration)
+	in = one(file, n0(id.PublishSubscribePubSubConfigurationOpen), ua.StatusOK, byte(6))
+	require.Equal(t, byte(6), in[0].Value())
+	in = one(file, n0(id.PublishSubscribePubSubConfigurationWrite), ua.StatusBadInvalidArgument, uint32(99), []byte("configuration"))
+	require.Nil(t, in[1].Value())
 
 	// The SKS: the keys of SetSecurityKeys are in no event.
 	one(n0(id.PublishSubscribeSecurityGroups), n0(id.PublishSubscribeSecurityGroupsRemoveSecurityGroup), ua.StatusBadUserAccessDenied, n0(1))

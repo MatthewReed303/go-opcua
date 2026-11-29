@@ -117,6 +117,7 @@ func (s *SubscriptionService) finishDelete(id uint32, sub *Subscription) {
 			sub.running = false
 			close(sub.shutdown)
 		}
+		sub.forgetSentLocked()
 		sub.Mu.Unlock()
 	}
 
@@ -211,26 +212,15 @@ func (s *SubscriptionService) ModifySubscription(ctx context.Context, sc *uasc.S
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
+	// "The Subscription id is not known or is not valid in the context of the
+	// Session" (Part 4 §5.14.3.3, Table 178).
 	sub, ok := s.Subs[req.SubscriptionID]
-	if !ok {
+	if !ok || !sub.ownedBy(session) {
 		return &ua.ModifySubscriptionResponse{
 			ResponseHeader: &ua.ResponseHeader{
 				Timestamp:          time.Now(),
 				RequestHandle:      req.RequestHeader.RequestHandle,
 				ServiceResult:      ua.StatusBadSubscriptionIDInvalid,
-				ServiceDiagnostics: &ua.DiagnosticInfo{},
-				StringTable:        []string{},
-				AdditionalHeader:   ua.NewExtensionObject(nil),
-			},
-		}, nil
-	}
-
-	if !sub.ownedBy(session) {
-		return &ua.ModifySubscriptionResponse{
-			ResponseHeader: &ua.ResponseHeader{
-				Timestamp:          time.Now(),
-				RequestHandle:      req.RequestHeader.RequestHandle,
-				ServiceResult:      ua.StatusBadSessionIDInvalid,
 				ServiceDiagnostics: &ua.DiagnosticInfo{},
 				StringTable:        []string{},
 				AdditionalHeader:   ua.NewExtensionObject(nil),
@@ -295,13 +285,10 @@ func (s *SubscriptionService) SetPublishingMode(ctx context.Context, sc *uasc.Se
 
 	results := make([]ua.StatusCode, len(req.SubscriptionIDs))
 	for i, subID := range req.SubscriptionIDs {
+		// Part 4 §5.14.4.4, Table 178.
 		sub, ok := s.Subs[subID]
-		if !ok {
+		if !ok || !sub.ownedBy(session) {
 			results[i] = ua.StatusBadSubscriptionIDInvalid
-			continue
-		}
-		if !sub.ownedBy(session) {
-			results[i] = ua.StatusBadSessionIDInvalid
 			continue
 		}
 		sub.Mu.Lock()
@@ -707,7 +694,7 @@ func (s *SubscriptionService) transfer(req *ua.TransferSubscriptionsRequest, req
 
 		// Reassign the subscription to the requesting session and channel.
 		sub.Mu.Lock()
-		sub.Session = requester
+		sub.moveLocked(requester)
 		sub.Channel = sc
 		sub.Mu.Unlock()
 
@@ -783,13 +770,10 @@ func (s *SubscriptionService) DeleteSubscriptions(ctx context.Context, sc *uasc.
 
 		subid := req.SubscriptionIDs[i]
 		s.srv.cfg.logger.Info("subscription deleted by client", "sub_id", subid)
+		// Part 4 §5.14.8.4, Table 178.
 		sub, ok := s.Subs[subid]
-		if !ok {
+		if !ok || !sub.ownedBy(session) {
 			results[i] = ua.StatusBadSubscriptionIDInvalid
-			continue
-		}
-		if !sub.ownedBy(session) {
-			results[i] = ua.StatusBadSessionIDInvalid
 			continue
 		}
 		removed[subid] = s.removeNeedsLock(subid)
@@ -879,6 +863,10 @@ type Subscription struct {
 	// seq is SequenceID for the goroutines other than run, which alone
 	// changes SequenceID (TransferSubscriptions reads it).
 	seq atomic.Uint32
+	// lifetimeCount is the lifetime counter of run, state its state
+	// (diagnostics.go).
+	lifetimeCount atomic.Uint32
+	state         publishState
 	//SeqNums                   map[uint32]struct{}
 	T *time.Ticker
 
@@ -886,11 +874,10 @@ type Subscription struct {
 	EventNotifyChannel chan *ua.EventFieldList
 	ModifyChannel      chan *ua.ModifySubscriptionRequest
 
-	// sentMessages stores the last N notification messages for retransmission via Republish.
-	sentMessages map[uint32]*ua.NotificationMessage
-	// sentItems has, by sequence number, what of these messages needs access
-	// rights when the message is sent again (monitored_item_access.go).
-	sentItems map[uint32][]sentItem
+	// loose is the retransmission queue of a subscription without a session
+	// (retransmission.go); deleted is set once the subscription is deleted.
+	loose   retransmissionQueue
+	deleted bool
 
 	// the running flag and shutdown channel are used to signal the background task that it should stop.
 	// multiple places can kill the subscription so make sure you check the running flag using the mutex
@@ -959,8 +946,6 @@ func NewSubscription() *Subscription {
 		NotifyChannel:      make(chan *ua.MonitoredItemNotification, 100),
 		EventNotifyChannel: make(chan *ua.EventFieldList, 100),
 		ModifyChannel:      make(chan *ua.ModifySubscriptionRequest, 2),
-		sentMessages:       make(map[uint32]*ua.NotificationMessage),
-		sentItems:          make(map[uint32][]sentItem),
 		shutdown:           make(chan struct{}),
 	}
 }
@@ -1015,61 +1000,13 @@ func (s *SubscriptionService) ackPublishAcknowledgements(sess *session, acks []*
 			results[i] = ua.StatusBadSubscriptionIDInvalid
 			continue
 		}
-		sub.Mu.Lock()
-		if _, exists := sub.sentMessages[ack.SequenceNumber]; exists {
-			sub.dropSentLocked(ack.SequenceNumber)
+		if sub.dropSentMessage(ack.SequenceNumber) {
 			results[i] = ua.StatusOK
 		} else {
 			results[i] = ua.StatusBadSequenceNumberUnknown
 		}
-		sub.Mu.Unlock()
 	}
 	return results
-}
-
-// maxRetransmissionQueueSize is the maximum number of notification messages kept for Republish.
-const maxRetransmissionQueueSize = 10
-
-// storeSentMessage saves a notification message for potential retransmission.
-// It caps the queue at maxRetransmissionQueueSize by evicting the oldest entry.
-// sent is what of the message needs access rights when it is sent again.
-func (s *Subscription) storeSentMessage(msg *ua.NotificationMessage, sent []sentItem) {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	s.sentMessages[msg.SequenceNumber] = msg
-	if len(sent) > 0 {
-		s.sentItems[msg.SequenceNumber] = sent
-	}
-	if len(s.sentMessages) > maxRetransmissionQueueSize {
-		// evict oldest (lowest sequence number)
-		var oldest uint32
-		for seq := range s.sentMessages {
-			if oldest == 0 || seq < oldest {
-				oldest = seq
-			}
-		}
-		s.dropSentLocked(oldest)
-	}
-}
-
-// retransmittable reports whether the message with sequence number seq is
-// still in the retransmission queue.
-func (s *Subscription) retransmittable(seq uint32) bool {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	_, ok := s.sentMessages[seq]
-	return ok
-}
-
-// availableSequenceNumbers returns the sequence numbers available for retransmission.
-func (s *Subscription) availableSequenceNumbers() []uint32 {
-	s.Mu.Lock()
-	defer s.Mu.Unlock()
-	nums := make([]uint32, 0, len(s.sentMessages))
-	for seq := range s.sentMessages {
-		nums = append(nums, seq)
-	}
-	return nums
 }
 
 func (s *Subscription) Start() {
@@ -1176,6 +1113,10 @@ func (s *Subscription) run() {
 
 	keepaliveCounter := 0
 	lifetimeCounter := 0
+	setLifetime := func(n int) {
+		lifetimeCounter = n
+		s.lifetimeCount.Store(uint32(n))
+	}
 	//TODO: if a sub is modified, this ticker time may need to change.
 	interval, _, _ := s.timing()
 	ticker := time.NewTicker(interval)
@@ -1251,14 +1192,14 @@ func (s *Subscription) run() {
 				// lives for keep-alive × lifetime cycles, i.e. practically
 				// forever with common parameters.
 				if len(sess.PublishRequests) == 0 {
-					lifetimeCounter++
+					setLifetime(lifetimeCounter + 1)
 					if lifetimeCounter > maxLifetime {
 						s.srv.srv.cfg.logger.Warn("subscription timed out", "sub_id", s.ID)
 						s.announceExpiry(sess)
 						return
 					}
 				} else {
-					lifetimeCounter = 0
+					setLifetime(0)
 				}
 
 				// The intervals of the AggregateFilters that have completed
@@ -1276,11 +1217,21 @@ func (s *Subscription) run() {
 						// Without a Publish request the keep-alive stays due.
 						if pubreq, ok := s.srv.srv.takePublishRequest(sess); ok {
 							keepaliveCounter = 0
-							lifetimeCounter = 0
+							setLifetime(0)
+							s.enter(publishKeepAlive)
 							s.logKeepAlive(s.keepalive(pubreq))
+						} else {
+							s.enter(publishLate)
 						}
+					} else {
+						s.enter(publishKeepAlive)
 					}
 					continue // nothing to publish this interval
+				}
+				if len(sess.PublishRequests) == 0 {
+					s.enter(publishLate)
+				} else {
+					s.enter(publishNormal)
 				}
 				break L0
 			case update := <-s.ModifyChannel:
@@ -1318,7 +1269,8 @@ func (s *Subscription) run() {
 					sess = cur
 				}
 				s.srv.srv.MonitoredItemService.calculateAggregates(s.ID, time.Now())
-				lifetimeCounter++
+				s.enter(publishLate)
+				setLifetime(lifetimeCounter + 1)
 				if _, _, maxLifetime := s.timing(); lifetimeCounter > maxLifetime {
 					s.srv.srv.cfg.logger.Warn("subscription timed out", "sub_id", s.ID)
 					s.announceExpiry(sess)
@@ -1326,7 +1278,7 @@ func (s *Subscription) run() {
 				}
 			}
 		}
-		lifetimeCounter = 0
+		setLifetime(0)
 		keepaliveCounter = 0
 
 		// select picks at random among ready cases: the Publish request may
@@ -1395,6 +1347,7 @@ func (s *Subscription) run() {
 				// request gets a keep-alive (Part 4 §5.14.1.2, state table
 				// row 11), which carries the next sequence number and does
 				// not use it up (§5.14.1.1).
+				s.enter(publishKeepAlive)
 				s.logKeepAlive(s.keepalive(pubreq))
 				continue
 			}
@@ -1410,6 +1363,7 @@ func (s *Subscription) run() {
 			s.storeSentMessage(&msg, append(sent, sentEvents...))
 		}
 
+		s.enter(publishNormal)
 		response := &ua.PublishResponse{
 			ResponseHeader: &ua.ResponseHeader{
 				Timestamp:          time.Now(),

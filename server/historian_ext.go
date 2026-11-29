@@ -28,6 +28,47 @@ type historyModification struct {
 	value            *ua.DataValue
 	modificationTime time.Time
 	updateType       ua.HistoryUpdateType
+	userName         string
+}
+
+// userHistorian is the Historian for the updates of one user.
+type userHistorian struct {
+	*Historian
+	userName string
+}
+
+// ForUser returns the Historian for the updates of the user userName: they go
+// to the same histories, and ReadModified has userName as the UserName of
+// their ModificationInfos (Part 11 §6.6.3). The server makes the
+// HistoryUpdates of the clients with it; those made with the Historian itself
+// have no UserName. What it returns has the methods of the Historian.
+func (h *Historian) ForUser(userName string) HistoryProvider {
+	return userHistorian{Historian: h, userName: userName}
+}
+
+// historyForUser returns the provider for the HistoryUpdates of userName. It
+// does not ask a HistoryForUser of the Historian, which a provider that embeds
+// one would have too: its updates would go past its own methods.
+func historyForUser(h HistoryProvider, userName string) HistoryProvider {
+	switch p := h.(type) {
+	case *Historian:
+		return p.ForUser(userName)
+	case UserHistoryProvider:
+		if u := p.HistoryForUser(userName); u != nil {
+			return u
+		}
+	}
+	return h
+}
+
+// UpdateData is [Historian.UpdateData] for the user.
+func (h userHistorian) UpdateData(nodeID *ua.NodeID, perform ua.PerformUpdateType, values []*ua.DataValue) *ua.HistoryUpdateResult {
+	return h.updateData(nodeID, perform, values, h.userName)
+}
+
+// DeleteRawModified is [Historian.DeleteRawModified] for the user.
+func (h userHistorian) DeleteRawModified(nodeID *ua.NodeID, isDeleteModified bool, startTime, endTime time.Time) *ua.HistoryUpdateResult {
+	return h.deleteRawModified(nodeID, isDeleteModified, startTime, endTime, h.userName)
 }
 
 // ensureModStore lazily allocates the per-historian modification log.
@@ -39,11 +80,23 @@ func (h *Historian) ensureModStore() {
 
 // UpdateData implements HistoryDataUpdater.
 //
-// Semantics (per HistoryUpdate PerformUpdateType):
-//   - Insert: BadEntryExists when a sample at the SourceTimestamp exists; else insert
-//   - Replace: BadNoEntryExists when missing; else replace value
-//   - Update: insert when missing, replace when present (both succeed)
+// Semantics, per value (OperationResults, Part 11 §6.9.2.2 to §6.9.2.4):
+//   - Insert: Bad_EntryExists when a sample at the SourceTimestamp exists;
+//     else insert, Good
+//   - Replace: Bad_NoEntryExists when none has it; else replace, Good
+//   - Update: replace (Good_EntryReplaced) or insert (Good_EntryInserted)
+//
+// A full history drops its oldest sample for a new one; a value older than
+// all of a full history cannot be stored, Bad_OutOfRange. A value without a
+// SourceTimestamp or a Value is Bad_InvalidArgument, as is a
+// PerformUpdateType that is none of the three (§6.9.2.1). A value without
+// a ServerTimestamp gets the time it was received (Part 4 §7.11.4). What was
+// inserted and what was replaced is kept for ReadModified.
 func (h *Historian) UpdateData(nodeID *ua.NodeID, perform ua.PerformUpdateType, values []*ua.DataValue) *ua.HistoryUpdateResult {
+	return h.updateData(nodeID, perform, values, "")
+}
+
+func (h *Historian) updateData(nodeID *ua.NodeID, perform ua.PerformUpdateType, values []*ua.DataValue, user string) *ua.HistoryUpdateResult {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -75,41 +128,70 @@ func (h *Historian) UpdateData(nodeID *ua.NodeID, perform ua.PerformUpdateType, 
 				ops[i] = ua.StatusBadEntryExists
 				continue
 			}
-			nh.samples = insertSample(nh.samples, cloneDataValue(dv))
-			trimSamples(nh)
-			h.addModificationLocked(nodeKey, dv, ua.HistoryUpdateTypeInsert)
 			ops[i] = ua.StatusOK
+			if !h.insertLocked(nodeKey, nh, dv, user) {
+				ops[i] = ua.StatusBadOutOfRange
+			}
 
 		case ua.PerformUpdateTypeReplace:
 			if !exists {
 				ops[i] = ua.StatusBadNoEntryExists
 				continue
 			}
-			h.addModificationLocked(nodeKey, nh.samples[idx], ua.HistoryUpdateTypeReplace)
-			nh.samples[idx] = cloneDataValue(dv)
+			h.addModificationLocked(nodeKey, nh.samples[idx], ua.HistoryUpdateTypeReplace, user)
+			nh.samples[idx] = receivedValue(dv)
 			ops[i] = ua.StatusOK
 
 		case ua.PerformUpdateTypeUpdate:
-			if exists {
-				h.addModificationLocked(nodeKey, nh.samples[idx], ua.HistoryUpdateTypeReplace)
-				nh.samples[idx] = cloneDataValue(dv)
-			} else {
-				nh.samples = insertSample(nh.samples, cloneDataValue(dv))
-				trimSamples(nh)
-				h.addModificationLocked(nodeKey, dv, ua.HistoryUpdateTypeInsert)
+			switch {
+			case exists:
+				h.addModificationLocked(nodeKey, nh.samples[idx], ua.HistoryUpdateTypeReplace, user)
+				nh.samples[idx] = receivedValue(dv)
+				ops[i] = ua.StatusGoodEntryReplaced
+			case h.insertLocked(nodeKey, nh, dv, user):
+				ops[i] = ua.StatusGoodEntryInserted
+			default:
+				ops[i] = ua.StatusBadOutOfRange
 			}
-			ops[i] = ua.StatusOK
 
 		default:
-			ops[i] = ua.StatusBadHistoryOperationInvalid
+			ops[i] = ua.StatusBadInvalidArgument
 		}
 	}
 
 	return &ua.HistoryUpdateResult{StatusCode: ua.StatusOK, OperationResults: ops}
 }
 
+// insertLocked inserts dv into the history nh of node key, and reports whether
+// the history can store its time: "If the Time does not fall within range that
+// can be stored then the related operationResults entry shall indicate
+// Bad_OutOfRange" (Part 11 §6.9.2.2, §6.9.2.4). Caller holds h.mu.
+func (h *Historian) insertLocked(key string, nh *nodeHistory, dv *ua.DataValue, user string) bool {
+	if len(nh.samples) >= nh.maxSize && !slices.ContainsFunc(nh.samples, func(s *ua.DataValue) bool { return s.SourceTimestamp.Before(dv.SourceTimestamp) }) {
+		return false
+	}
+	dv = receivedValue(dv)
+	nh.samples = insertSample(nh.samples, dv)
+	trimSamples(nh)
+	h.addModificationLocked(key, dv, ua.HistoryUpdateTypeInsert, user)
+	return true
+}
+
+// receivedValue is the value to store for dv, which a client sent: without a
+// ServerTimestamp, with the time the server received it (Part 4 §7.11.4).
+func receivedValue(dv *ua.DataValue) *ua.DataValue {
+	c := cloneDataValue(dv)
+	if c.ServerTimestamp.IsZero() {
+		c.ServerTimestamp = time.Now().UTC()
+		c.EncodingMask |= ua.DataValueServerTimestamp
+	}
+	return c
+}
+
 // DeleteRawModified implements RawHistoryDeleter. Modified-only deletes are
-// unsupported.
+// unsupported. The deleted samples are kept for ReadModified: a value
+// "deleted ... after it was stored in the historian" is a ModifiedValue (Part
+// 11 §3.1.7).
 //
 // The range is that of DeleteRawModifiedDetails (Part 11 §6.9.5.1): "Both
 // startTime and endTime shall be defined. The startTime shall be less than
@@ -122,6 +204,10 @@ func (h *Historian) UpdateData(nodeID *ua.NodeID, perform ua.PerformUpdateType, 
 // read (ReadRaw), so a delete removes the samples a read of the same range
 // returns.
 func (h *Historian) DeleteRawModified(nodeID *ua.NodeID, isDeleteModified bool, startTime, endTime time.Time) *ua.HistoryUpdateResult {
+	return h.deleteRawModified(nodeID, isDeleteModified, startTime, endTime, "")
+}
+
+func (h *Historian) deleteRawModified(nodeID *ua.NodeID, isDeleteModified bool, startTime, endTime time.Time, user string) *ua.HistoryUpdateResult {
 	if st := checkDeleteRawRange(startTime, endTime); st != ua.StatusOK {
 		return &ua.HistoryUpdateResult{StatusCode: st}
 	}
@@ -131,22 +217,22 @@ func (h *Historian) DeleteRawModified(nodeID *ua.NodeID, isDeleteModified bool, 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	nh, ok := h.stores[nodeID.String()]
+	nodeKey := nodeID.String()
+	nh, ok := h.stores[nodeKey]
 	if !ok {
 		return &ua.HistoryUpdateResult{StatusCode: ua.StatusBadHistoryOperationUnsupported}
 	}
 
-	kept := nh.samples[:0]
-	deleted := 0
-	for _, s := range nh.samples {
-		if inRawDeleteRange(startTime, endTime, s.SourceTimestamp) {
-			deleted++
-			continue
+	h.ensureModStore()
+	n := len(nh.samples)
+	nh.samples = slices.DeleteFunc(nh.samples, func(s *ua.DataValue) bool {
+		if !inRawDeleteRange(startTime, endTime, s.SourceTimestamp) {
+			return false
 		}
-		kept = append(kept, s)
-	}
-	nh.samples = kept
-	if deleted == 0 {
+		h.addModificationLocked(nodeKey, s, ua.HistoryUpdateTypeDelete, user)
+		return true
+	})
+	if len(nh.samples) == n {
 		return &ua.HistoryUpdateResult{StatusCode: ua.StatusBadNoData}
 	}
 	return &ua.HistoryUpdateResult{StatusCode: ua.StatusOK}
@@ -187,25 +273,41 @@ func inRawDeleteRange(start, end, ts time.Time) bool {
 	return !ts.Before(start) && ts.Before(end)
 }
 
-// DeleteAtTime implements AtTimeHistoryDeleter.
+// DeleteAtTime implements AtTimeHistoryDeleter: it "deletes all raw values,
+// ModifiedValues, and Annotations in the history database for the specified
+// timestamps" (Part 11 §6.9.6.2), and so leaves nothing of them for
+// ReadModified. A time with none of these is Bad_NoEntryExists.
 func (h *Historian) DeleteAtTime(nodeID *ua.NodeID, reqTimes []time.Time) *ua.HistoryUpdateResult {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	nh, ok := h.stores[nodeID.String()]
+	nodeKey := nodeID.String()
+	nh, ok := h.stores[nodeKey]
 	if !ok {
 		return &ua.HistoryUpdateResult{StatusCode: ua.StatusBadHistoryOperationUnsupported}
 	}
 
 	ops := make([]ua.StatusCode, len(reqTimes))
 	for i, ts := range reqTimes {
-		idx := findSampleIndex(nh.samples, ts)
-		if idx < 0 {
-			ops[i] = ua.StatusBadNoEntryExists
-			continue
+		at := func(s *ua.DataValue) bool { return s.SourceTimestamp.Equal(ts) }
+		mods := h.modifications[nodeKey]
+		left := slices.DeleteFunc(mods, func(m historyModification) bool { return at(m.value) })
+		found := len(left) < len(mods)
+		if found {
+			h.modifications[nodeKey] = left
 		}
-		nh.samples = append(nh.samples[:idx], nh.samples[idx+1:]...)
+		for _, stored := range []*nodeHistory{nh, h.annotations[nodeKey]} {
+			if stored == nil {
+				continue
+			}
+			n := len(stored.samples)
+			stored.samples = slices.DeleteFunc(stored.samples, at)
+			found = found || len(stored.samples) < n
+		}
 		ops[i] = ua.StatusOK
+		if !found {
+			ops[i] = ua.StatusBadNoEntryExists
+		}
 	}
 	return &ua.HistoryUpdateResult{StatusCode: ua.StatusOK, OperationResults: ops}
 }

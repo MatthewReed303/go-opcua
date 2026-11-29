@@ -16,7 +16,10 @@ import (
 // MapNamespace provides a convenient way to have data mapped to the OPC server
 // without having to map your application data to the OPC-UA data abstraction.
 //
-// It (currently) supports ints, floats, strings, and timestamps. No maps inside of maps and no arrays.
+// It (currently) supports ints, floats, strings, and timestamps. No maps inside of maps.
+//
+// The DataType and the ValueRank of a key are those of its value. A client
+// writes values of that type and rank (Part 4 §5.11.4.2).
 //
 // To notify subscribers of changes, be sure to call ChangeNotification(key) after changing the value.
 // To be notified of changes from the opc-ua server to the map, receive on ExternalNotification channel.
@@ -30,6 +33,10 @@ type MapNamespace struct {
 	ExternalNotification chan string
 
 	id uint16
+
+	// nullTypes are the types of the keys a client wrote a null value to,
+	// which has none. Guarded by Mu.
+	nullTypes map[string]mapType
 
 	// later are the Nodes whose change is announced once Mu is free, by
 	// the one goroutine that announces says is running. Guarded by laterMu.
@@ -53,6 +60,7 @@ func (ns *MapNamespace) GetValue(key string) any {
 func (ns *MapNamespace) SetValue(key string, value any) {
 	ns.Mu.Lock()
 	ns.Data[key] = value
+	delete(ns.nullTypes, key)
 	ns.Mu.Unlock()
 	// Without Mu, which the sample of a monitored item takes.
 	ns.ChangeNotification(key)
@@ -117,6 +125,7 @@ func NewMapNamespace(srv *Server, name string) *MapNamespace {
 		srv:                  srv,
 		name:                 name,
 		Data:                 make(map[string]any),
+		nullTypes:            make(map[string]mapType),
 		ExternalNotification: make(chan string),
 	}
 	srv.AddNamespace(&mrw)
@@ -131,20 +140,16 @@ func (ns *MapNamespace) SetID(id uint16) {
 }
 
 func (ns *MapNamespace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
+	ns.srv.cfg.logger.Debug("browse request", "node_id", bd.NodeID, "result_mask", bd.ResultMask)
 	ns.Mu.RLock()
 	_, ok := ns.Data[bd.NodeID.StringID()]
 	keys := slices.Collect(maps.Keys(ns.Data))
 	ns.Mu.RUnlock()
 
-	ns.srv.cfg.logger.Debug("browse request", "node_id", bd.NodeID, "result_mask", bd.ResultMask)
-	if !ok && bd.NodeID.IntID() != id.RootFolder && bd.NodeID.IntID() != id.ObjectsFolder {
-		return &ua.BrowseResult{StatusCode: ua.StatusBadNodeIDUnknown}
-	}
-
 	var all References
-	switch bd.NodeID.IntID() {
-	case id.RootFolder:
-		all = References{{
+	switch {
+	case bd.NodeID.IntID() == id.RootFolder:
+		all = References{ns.typeRef(id.FolderType, "FolderType", ua.NodeClassObjectType), {
 			ReferenceTypeID: ua.NewNumericNodeID(0, id.Organizes),
 			IsForward:       true,
 			NodeID:          ua.NewNumericExpandedNodeID(ns.id, id.ObjectsFolder),
@@ -153,7 +158,8 @@ func (ns *MapNamespace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 			NodeClass:       ua.NodeClassObject,
 			TypeDefinition:  ua.NewNumericExpandedNodeID(0, id.FolderType),
 		}}
-	case id.ObjectsFolder:
+	case bd.NodeID.IntID() == id.ObjectsFolder:
+		all = References{ns.typeRef(id.FolderType, "FolderType", ua.NodeClassObjectType)}
 		for _, key := range keys {
 			all = append(all, &ua.ReferenceDescription{
 				ReferenceTypeID: ua.NewNumericNodeID(0, id.HasComponent),
@@ -165,6 +171,10 @@ func (ns *MapNamespace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 				TypeDefinition:  ua.NewNumericExpandedNodeID(0, id.BaseDataVariableType),
 			})
 		}
+	case ok && bd.NodeID.IntID() == 0:
+		all = References{ns.typeRef(id.BaseDataVariableType, "BaseDataVariableType", ua.NodeClassVariableType)}
+	default:
+		return &ua.BrowseResult{StatusCode: ua.StatusBadNodeIDUnknown}
 	}
 	refs := make([]*ua.ReferenceDescription, 0, len(all))
 	for _, r := range all {
@@ -175,6 +185,21 @@ func (ns *MapNamespace) Browse(bd *ua.BrowseDescription) *ua.BrowseResult {
 	return &ua.BrowseResult{
 		StatusCode: ua.StatusGood,
 		References: refs,
+	}
+}
+
+// typeRef is the HasTypeDefinition Reference to a type of namespace 0: each
+// Object and each Variable "shall have exactly one type definition" (Part 3
+// §5.5.1, §5.6.2).
+func (ns *MapNamespace) typeRef(typ uint32, name string, class ua.NodeClass) *ua.ReferenceDescription {
+	return &ua.ReferenceDescription{
+		ReferenceTypeID: ua.NewNumericNodeID(0, id.HasTypeDefinition),
+		IsForward:       true,
+		NodeID:          ua.NewNumericExpandedNodeID(0, typ),
+		BrowseName:      &ua.QualifiedName{Name: name},
+		DisplayName:     &ua.LocalizedText{EncodingMask: ua.LocalizedTextText, Text: name},
+		NodeClass:       class,
+		TypeDefinition:  ua.NewTwoByteExpandedNodeID(0),
 	}
 }
 
@@ -189,15 +214,26 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 
 	if n.IntID() != 0 {
 		// this is not one of our normal tags.
-		if n.IntID() != id.ObjectsFolder {
+		var object *Node
+		switch n.IntID() {
+		case id.RootFolder:
+			object = ns.Root()
+		case id.ObjectsFolder:
+			object = ns.Objects()
+		default:
+			// A NodeId that is valid and not in the AddressSpace (Part 4
+			// Table 179).
 			return &ua.DataValue{
 				EncodingMask:    ua.DataValueServerTimestamp | ua.DataValueStatusCode,
 				ServerTimestamp: time.Now(),
-				Status:          ua.StatusBadNodeIDInvalid,
+				Status:          ua.StatusBadNodeIDUnknown,
 			}
 		}
 
-		attrval, err := ns.Objects().Attribute(a)
+		if a == ua.AttributeIDNodeID {
+			return DataValueFromValue(n)
+		}
+		attrval, err := object.Attribute(a)
 		if err != nil {
 			return &ua.DataValue{
 				EncodingMask:    ua.DataValueServerTimestamp | ua.DataValueStatusCode,
@@ -219,13 +255,13 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 	key := n.StringID()
 	ns.Mu.RLock()
 	data, ok := ns.Data[key]
+	typ := ns.typeOf(key)
 	ns.Mu.RUnlock()
 	if !ok {
 		dv.Status = ua.StatusBadNodeIDUnknown
 		return dv
 	}
 
-	var err error
 	ns.srv.cfg.logger.Debug("read request", "key", key, "namespace", ns.name)
 
 	// because our data is native go types we don't have any of the ua "attributes" attached to it.
@@ -307,57 +343,18 @@ func (ns *MapNamespace) Attribute(n *ua.NodeID, a ua.AttributeID) *ua.DataValue 
 	case ua.AttributeIDDataType:
 		dv.Status = ua.StatusOK
 		dv.EncodingMask |= ua.DataValueValue
-		switch data.(type) {
-		case string:
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 12))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		case int:
-			// we can't use an int because it is of unspecified length.  I'm going to use int64 so that we don't
-			// have to worry about cutting data off. The DataType must say Int64 too.
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 8))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		case int32:
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 6))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		case float32:
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 10))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		case float64:
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 11))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		case bool:
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 1))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		default:
-			dv.Value, err = ua.NewVariant(ua.NewNumericNodeID(0, 24))
-			if err != nil {
-				ns.srv.cfg.logger.Warn("problem creating variant", "error", err)
-			}
-		}
+		dv.Value = ua.MustVariant(typ.dataType)
 
-		// when we support arrays this will have to change.
 	case ua.AttributeIDValueRank:
 		dv.Status = ua.StatusOK
 		dv.EncodingMask |= ua.DataValueValue
-		dv.Value = ua.MustVariant(int32(-1))
+		dv.Value = ua.MustVariant(typ.rank)
 
-	// when we support arrays this will have to change.
 	case ua.AttributeIDArrayDimensions:
+		// "If the maximum is unknown the value shall be 0" (Part 3 §5.6.2).
 		dv.Status = ua.StatusOK
 		dv.EncodingMask |= ua.DataValueValue
-		dv.Value = ua.MustVariant([]uint32{})
+		dv.Value = ua.MustVariant(make([]uint32, max(0, typ.rank)))
 	default:
 		return dv
 	}
@@ -390,9 +387,9 @@ func (ns *MapNamespace) SetAttribute(node *ua.NodeID, attr ua.AttributeID, val *
 		if val == nil || val.Value == nil {
 			return ua.StatusBadTypeMismatch
 		}
-		ns.Mu.Lock()
-		ns.Data[key] = val.Value.Value()
-		ns.Mu.Unlock()
+		if st := ns.write(node, val.Value); st != ua.StatusOK {
+			return st
+		}
 	}
 
 	// notify the opc ua server the value has changed.
@@ -404,6 +401,66 @@ func (ns *MapNamespace) SetAttribute(node *ua.NodeID, attr ua.AttributeID, val *
 	}
 
 	return ua.StatusOK
+}
+
+// write stores the value v a client writes to node: a value of another type
+// than that of the key is Bad_TypeMismatch (Part 4 §5.11.4.2), a node that is
+// no key has no value to write.
+func (ns *MapNamespace) write(node *ua.NodeID, v *ua.Variant) ua.StatusCode {
+	if node.IntID() == id.ObjectsFolder {
+		return ua.StatusBadAttributeIDInvalid
+	}
+	key := node.StringID()
+	ns.Mu.Lock()
+	defer ns.Mu.Unlock()
+	if _, ok := ns.Data[key]; !ok || node.IntID() != 0 {
+		return ua.StatusBadNodeIDUnknown
+	}
+	typ := ns.typeOf(key)
+	if b, ok := v.Value().([]byte); ok && standardID(typ.dataType) == id.Byte && rankTakes(typ.rank, 1) {
+		v = ua.MustVariant(ua.ByteArray(b)) // as byteArrayOf
+	}
+	if v.Value() == nil {
+		ns.Data[key], ns.nullTypes[key] = nil, typ
+		return ua.StatusOK
+	}
+	if takes, _ := ns.srv.takesType(typ.dataType, v); !takes || !rankTakes(typ.rank, dimensionsOf(v)) {
+		return ua.StatusBadTypeMismatch
+	}
+	ns.Data[key] = v.Value()
+	delete(ns.nullTypes, key)
+	return ua.StatusOK
+}
+
+// mapType is the DataType and the ValueRank of a key.
+type mapType struct {
+	dataType *ua.NodeID
+	rank     int32
+}
+
+// typeOf returns the type of key: that of its value, the built-in type it has
+// in a Variant, and any for one that has none. Mu is locked.
+func (ns *MapNamespace) typeOf(key string) mapType {
+	data := ns.Data[key]
+	if t, ok := ns.nullTypes[key]; ok && data == nil {
+		return t
+	}
+	if i, ok := data.(int); ok {
+		data = int64(i) // as Attribute returns it
+	}
+	v, err := ua.NewVariant(data)
+	if err != nil || v.Value() == nil || v.Type() == ua.TypeIDVariant {
+		t := mapType{dataType: ua.NewNumericNodeID(0, id.BaseDataType), rank: valueRankAny}
+		if err == nil && v.IsArray() {
+			t.rank = int32(dimensionsOf(v))
+		}
+		return t
+	}
+	t := mapType{dataType: ua.NewNumericNodeID(0, uint32(v.Type())), rank: valueRankScalar}
+	if n := dimensionsOf(v); n > 0 {
+		t.rank = int32(n)
+	}
+	return t
 }
 
 func (ns *MapNamespace) Name() string {
@@ -442,9 +499,11 @@ func (ns *MapNamespace) Root() *Node {
 	n := NewNode(
 		ua.NewNumericNodeID(ns.ID(), id.RootFolder),
 		map[ua.AttributeID]*ua.DataValue{
-			ua.AttributeIDNodeClass:   DataValueFromValue(int32(ua.NodeClassObject)),
-			ua.AttributeIDBrowseName:  DataValueFromValue(&ua.QualifiedName{NamespaceIndex: ns.id, Name: "Root"}),
-			ua.AttributeIDDisplayName: DataValueFromValue(attrs.DisplayName("Root", "")),
+			ua.AttributeIDNodeClass:     DataValueFromValue(int32(ua.NodeClassObject)),
+			ua.AttributeIDBrowseName:    DataValueFromValue(&ua.QualifiedName{NamespaceIndex: ns.id, Name: "Root"}),
+			ua.AttributeIDDisplayName:   DataValueFromValue(attrs.DisplayName("Root", "")),
+			ua.AttributeIDDescription:   DataValueFromValue(&ua.LocalizedText{}),
+			ua.AttributeIDEventNotifier: DataValueFromValue(byte(0)),
 		},
 		[]*ua.ReferenceDescription{},
 		nil,

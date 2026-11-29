@@ -10,6 +10,12 @@ behaviour you may notice, and the deviations of peers are in
 - The OpenAPI mapping of the UA JSON services. UA JSON over HTTPS and
   WebSockets (`https-uajson`, `wss-uajson`) and the binary `opc.https` and
   `opc.wss` transports are implemented.
+- The `UserAccessLevel`, `UserWriteMask` and `UserExecutable` of a NodeSet
+  are not ignored, as OPC 10000-6 Annex F has it ("Not used"): present, they
+  restrict the attribute beneath them, and absent they do not open the nodes
+  of type definitions and of the models of the OPC Foundation, SelectionListType
+  Variables, nor nodes with RolePermissions that the `DefaultAccessController` does not enforce. This is
+  deliberate; see [docs/security.md](docs/security.md#access-of-imported-nodes).
 - Push certificate management keeps its changes in memory unless
   `PushManagement.Store` is set; `server/pushstore` stores them in a local
   directory (no network file systems) with the private keys unencrypted, as
@@ -63,9 +69,7 @@ behaviour you may notice, and the deviations of peers are in
   GlobalDiscoveryServers; it configures the SecurityKeyServer of a
   set without RolePermissions, GroupProperties or a SecurityGroupFolder of a
   SecurityGroup and without a PushTargetFolder or PushTargetProperties of a
-  PubSubKeyPushTarget (docs/uafx.md#the-push-model-of-a-set), does not keep
-  endpoints with SecurityKeyServices in place after its restart (they are closed and
-  established again), asks no GDS, resolves no AliasNames, generates no PubSub configuration
+  PubSubKeyPushTarget (docs/uafx.md#the-push-model-of-a-set), asks no GDS, resolves no AliasNames, generates no PubSub configuration
   from the flows, and cannot adapt subscribers to the PublisherId of a
   matched PubSubConnection on AutomationComponents with
   CommandBundleRequired that subscribe to each other in a cycle (the
@@ -89,8 +93,8 @@ behaviour you may notice, and the deviations of peers are in
   same ApplicationUri; adoption compares the PubSub properties of the
   endpoint's own reader, writer, groups and connections, not the rest of
   the server's PubSub configuration, and never adopts a configuration
-  with transport or broker settings, group or connection properties,
-  key services or a PublishingOffset, which it cannot compare
+  with transport or broker settings, group or connection properties
+  or a PublishingOffset, which it cannot compare
   ([docs/uafx.md](docs/uafx.md#persistence-of-the-connectionmanager)).
   Enable and Disable of a persisted
   component with the Methods of its Status Object are not persisted: after
@@ -170,13 +174,16 @@ behaviour you may notice, and the deviations of peers are in
   the service refuses as a whole reports one event, with the Server object as
   SourceNode.
 - Method audit events (Part 4 §6.5.9): CreateSigningRequest reports none: its
-  Nonce is entropy of a private key. The FileType Methods (Open, Write, Close)
-  of a TrustList, of the PubSubConfiguration and of the application's files
-  report none. A refused call of a Method with a secret argument
-  (UpdateCertificate with the wrong arguments, StartNewKeyPairRequest,
-  SetSecurityKeys) reports null for each argument. The LogRecords of a UAFX
-  AutomationComponent and ConnectionManager have no entry for a call that the
-  Call service refuses.
+  Nonce is entropy of a private key. A Call the service refuses as a whole
+  reports one event without arguments, for several Methods with the Server
+  object as SourceNode and a null MethodId; Part 5 §6.4.27 has one per Method.
+  The Open and Close of a file for reading, Read, GetPosition and SetPosition
+  report none, and neither does the end of a session that closes a handle. A
+  refused call of a Method with a secret argument (UpdateCertificate with the
+  wrong arguments, StartNewKeyPairRequest, SetSecurityKeys) reports null for
+  each argument. The LogRecords of a UAFX AutomationComponent and
+  ConnectionManager have no entry for a Call request that the server refuses as a
+  whole.
 - ResetToServerDefaults (Part 12 §7.10.13) publishes SHUTDOWN_4 but does not
   restart the server: the application does (`PushManagement.OnReset`).
 - Part 13 Aggregates: the AggregateFilter of a monitored item (Part 4
@@ -209,9 +216,13 @@ behaviour you may notice, and the deviations of peers are in
   treated differently; OPC 10000-4 §6.7 has the State read to monitor the
   connection and names no reaction to its value); see
   [docs/client-guide.md](docs/client-guide.md#session-keep-alive).
+- Issued tokens that expire (`AuthIssuedTokenSource`): the renewal, as the
+  session keep-alive, runs only for a client that `Connect` connected. After a
+  server refused a token that an ECC policy protects, the session is renewed
+  only after a reconnect: the ephemeral key is spent and the refusal brings no
+  new one (OPC 10000-6 §6.8.2).
 - Model change events (`server`): only nodes with a NodeVersion Property are
-  reported (Part 3 §9.32.2), and the events go to the Server Object only, not
-  to the Views of an imported NodeSet. `ImportNodeSetXML` reports
+  reported (Part 3 §9.32.2). `ImportNodeSetXML` reports
   nothing. A change of a Property with the SemanticChange bit by a
   `SetValueFunc` or another data source is seen when the application
   announces it with `Server.ChangeNotification`; the server does not poll.
@@ -219,17 +230,22 @@ behaviour you may notice, and the deviations of peers are in
   References lead to from it; an application cannot narrow it. The server has the
   current version only: a Browse or Query of a View at a timestamp is
   Bad_ViewTimestampInvalid, one of another viewVersion than its ViewVersion
-  Property Bad_ViewVersionInvalid. The application provides and changes that
-  Property. A View provides the events that the application and the References
-  to it report there, not those of its content (Part 3 §5.4).
+  Property Bad_ViewVersionInvalid. The server updates that Property for the changes
+  it sees while it runs, not those of a `MapNamespace`, nor what changed since an
+  earlier run. A Node that enters or leaves a View because of a Reference of another
+  Node triggers no ModelChangeEvent (Part 3 §5.4 leaves it to the server).
+  `EmitBaseEvent` and `EmitEvent` report at one Node, not at the Views it is in.
+- Event filters (`server`): a select clause or operand with a path that no EventType
+  declares is accepted and null, not Bad_NodeIdUnknown (Part 4 Table 145), because
+  applications report events with fields of their own. An error in the WhereClause
+  does not refuse the item: the element is NULL. Strings are ordered by GreaterThan,
+  LessThan and Between, and a null typeDefinitionId in an operand is taken as
+  BaseEventType.
 - AddNodes (`server`): RolePermissions and AccessRestrictions are no
   NodeAttributes it takes: they are written with Write. Of the children of a type
   it adds those with the ModellingRule Mandatory only, at most 1000, and only in a
   `NodeNameSpace` other than namespace 0; their values are those of the
-  InstanceDeclarations, but for one with a value function. A VariableType from a
-  NodeSet has no DataType, ValueRank, Value and IsAbstract: its Variables get
-  the defaults of the server for what the client does not specify, and one that
-  is abstract is not refused.
+  InstanceDeclarations, but for one with a value function.
 - References to Nodes of other servers (`server`, AddReferences): the server does
   not connect to the other server. It neither checks the Node nor adds the other
   end there, and the BrowseName and the TypeDefinition of the Reference are empty.
@@ -277,8 +293,9 @@ behaviour you may notice, and the deviations of peers are in
   outlive the session for the revised lifetime and another session takes
   them over with TransferSubscriptions, but a restart of the server loses
   them (OPC 10000-4 §6.8 lets a Server store them; this one does not). The
-  retransmission queue for Republish keeps the last 10 NotificationMessages,
-  as for every subscription. Limits: `server.DurableSubscriptions` (24 hours
+  retransmission queue for Republish is that of the session, as for every
+  subscription: the last 200 NotificationMessages of its subscriptions, or
+  twice its Publish requests (OPC 10000-4 §5.14.1.1). Limits: `server.DurableSubscriptions` (24 hours
   and 10000 values by default).
 - RequestServerStateChange (`server`, OPC 10000-5 §9.4) changes the
   ServerStatus only: the application's `server.ServerStateChangeFunc` decides
@@ -476,11 +493,22 @@ behaviour you may notice, and the deviations of peers are in
 - PubSub over AMQP has no ExactlyOnce: a WriterGroup, DataSetWriter or
   DataSetReader that asks for it is refused (docs/pubsub.md, OPC 10000-14
   Annex B.3.5).
-- PubSub NamespaceIndexes (Part 14 §6.2.3.2.2): those in JSON messages are mapped
-  by URI (`pubsub.WithNamespaceArray`). Those in UADP messages are not: they are
-  delivered, and written to TargetVariables, as the Publisher sent them, indexes of
-  the Namespaces of its DataSetMetaData. The runtime does not fill in the Namespaces
-  of a DataSetMetaData that has none.
+- UAFX structures in JSON and XML (`ua.EncodeJSON`, `ua.EncodeXML`): only those
+  without optional fields, unions and fields of an abstract DataType. The EncodingMask
+  and SwitchField (OPC 10000-6 §5.3.6, §5.3.7, §5.4.7, §5.4.8) are not written, and a pointer to a
+  built-in value is not decoded. A UAFX structure has no TypeId of its own there, as
+  that depends on the namespaces of the server.
+- PubSub NamespaceIndexes (Part 14 §6.2.3.2.2) are mapped by URI with
+  `pubsub.WithNamespaceArray`, in UADP messages where the DataSetMetaData has
+  Namespaces. Those in the body of a Structure without a registered Go type are
+  not, as it is not decoded; those below a Go type with a Decode method of its own
+  are mapped, and the ExtensionObjects there are decoded by the index they came
+  with. PromotedFields, which are not delivered, are sent as they are. The Namespaces
+  the runtime fills in do not follow the NamespaceArray: a value with a namespace
+  the server registered after its start, also that of the diagnostics of sessions,
+  is sent as Bad_EncodingError. They are stored with the next write of the
+  configuration; until then a start fills them in from the array of that start,
+  with the ConfigurationVersion the DataSetMetaData has.
 - PubSub datagram QoS (UDP, Ethernet) is not delivered: best effort only. A
   WriterGroup, DataSetReader or PubSubConnection with a QosCategory is
   refused, as the runtime has no PriorityMappingTable (OPC 10000-22) to

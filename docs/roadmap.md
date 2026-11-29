@@ -503,10 +503,7 @@ of the server to be unavailable, as it is when the configuration of
 
 Not done after that: priority on the wire (a
 PriorityMappingTable of OPC 10000-22 mapping PriorityLabels to DSCP or
-PCP), the Qos and ReceiveQos Variables of a flow in the address space of the ConnectionManager and their reflection
-onto the PubSub configuration (Part 84 ConformanceUnits UAFX
-ConnectionManager PubSubCommunicationFlowConfiguration Qos and
-SubscriberConfiguration ReceiveQos).
+PCP).
 
 ## Release housekeeping
 
@@ -514,6 +511,17 @@ SubscriberConfiguration ReceiveQos).
   (v0.6.1) accepts without a time limit and the Release workflow (otfabric/.github
   v3.9.0) refuses to publish. The PR that finalizes the notes removes the line;
   the version is then to be tagged within a day of its merge.
+
+## Access control follow-up
+
+- Audit of the `DefaultAccessController`, which allows every operation, and of
+  the `RBACAccessController`, which allows a node without RolePermissions in a
+  namespace without default ones.
+- Enforcement of the RolePermissions and AccessRestrictions of the normative
+  NodeSets (Part 6 §F.2, §F.3): the RolePermissions are enforced under the
+  `RBACAccessController` only. The information model, the authorization policy,
+  the constraints of the runtime and the effective permissions of a session are
+  to be told apart.
 
 ## Later, on demand
 

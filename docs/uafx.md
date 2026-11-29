@@ -946,6 +946,12 @@ in `uafx/internal/model`, with their binary encoding (Part 6 §5.2.6 to
 - The names and docs of the types of v1.37.0 are kept
   (`cmd/uafx/config.go`).
 
+The JSON and XML encodings of package `ua` have the names of the NodeSets
+(Part 6 §5.3.5, §5.4.6): those of the fields from the `opcua` tags of the Go
+structs, those of the structures, the elements of an XML array, from
+`structs_gen.go`. Optional fields and unions are not encoded as Part 6 §5.3.6,
+§5.3.7, §5.4.7 and §5.4.8 say (LIMITATIONS.md).
+
 Package `ua` cannot register these structures: their encoding NodeIds
 depend on the namespace indexes of each server. `EncodeStructure` and
 `DecodeStructure` take them as `NamespaceIndexes`:
@@ -1061,7 +1067,9 @@ What `NewConfig` checks:
 Library interpretations, each named in its Finding: the set, its Folders
 and its elements need a non-empty BrowseName, unique among the elements of
 one kind; a SelectionList whose Modify field is absent or FALSE
-(RestrictToList TRUE) has its current value among its Selection (F.1.2.3);
+(RestrictToList TRUE) has its current value among its Selection (F.1.2.3),
+a ReceiveQos among the rows of its ReceiveQosSelection (F.1.19; one that is
+not a matrix has none);
 a flow has one publisher; a flow is unicast or multicast by the kind of its
 IP address, and one with a host name is not checked; index 0 of the
 Namespaces of a ServerAddress is the OPC UA namespace, as in a
@@ -1762,15 +1770,15 @@ the PubSub configuration of the run (OPC 10000-14 §9.1.4–§9.1.8) as the
 address space shows it: of the DataSetWriter (DataSetWriterId,
 DataSetFieldContentMask, KeyFrameCount), its WriterGroup (WriterGroupId,
 PublishingInterval, KeepAliveTime, Priority, HeaderLayoutUri,
-SecurityMode, SecurityGroupId) and PubSubConnection (PublisherId,
+SecurityMode, SecurityGroupId, SecurityKeyServices) and PubSubConnection (PublisherId,
 TransportProfileUri, Address), the Variables of its PublishedDataSet, and
 of the DataSetReader (PublisherId, WriterGroupId, DataSetWriterId,
 DataSetFieldContentMask, MessageReceiveTimeout, KeyFrameCount,
-HeaderLayoutUri, SecurityMode, SecurityGroupId), the PubSubConnection of
+HeaderLayoutUri, SecurityMode, SecurityGroupId, SecurityKeyServices), the PubSubConnection of
 its ReaderGroup, and its TargetVariables. Also compared: the
 MaxNetworkMessageSize and the UADP MessageSettings (GroupVersion when the
 configuration sets it, DataSetOrdering, NetworkMessageContentMask,
-SamplingOffset) of the WriterGroup, the SecurityMode, SecurityGroupId and
+SamplingOffset) of the WriterGroup, the SecurityMode, SecurityGroupId, SecurityKeyServices and
 MaxNetworkMessageSize of the ReaderGroup, the fields of the reader's
 DataSetMetaData (Name, BuiltInType, DataType, ValueRank), and the
 NetworkInterface of each PubSubConnection. A configuration with a setting
@@ -1778,9 +1786,15 @@ adoption cannot prove equal is never adopted, and its endpoints are
 closed and created again: TransportSettings or ConnectionProperties of a
 PubSubConnection, an Address that is not a NetworkAddressUrl, WriterGroup
 MessageSettings that are not UADP or have a PublishingOffset,
-TransportSettings, GroupProperties, LocaleIds or SecurityKeyServices of a
-group, and TransportSettings, MessageSettings or SecurityKeyServices of a
-reader or writer. An id the Manager allocates is
+TransportSettings, GroupProperties or LocaleIds of a group, and
+TransportSettings or MessageSettings of a reader or writer. TransportSettings
+are not comparable: the TransportSettings Object of a component shows
+Optional members, not the structure it is configured with (OPC 10000-14
+§9.3.1). SecurityKeyServices are compared as EndpointDescriptions, every
+field, in their order; an AutomationComponent that has others, or some where
+the configuration has none, is refused, and so is an endpoint of a
+SecurityGroup the run had to add to the SKS, as its keys are of an earlier
+one. An id the Manager allocates is
 compared with the one the AC has where the configuration leaves it to
 the AC, and a reader is adopted only with the ids of the writer it
 subscribes to as adopted. A writer or reader changed, or replaced, under
@@ -1881,7 +1895,20 @@ NodeIds of its own.
   10000-5 §7.18, §6.8.1): the value, its Selections and RestrictToList,
   TRUE unless the set's `<Var>Modify` is TRUE (F.1.2.3). A field without
   a Selection has its value as its only Selection. CleanupTimeout and
-  IsPersistent are shown, not writable.
+  IsPersistent are shown, not writable. The SecurityMode and
+  SecurityPolicyUri of a ServerAddress and the SecurityPolicyUri of the
+  SecurityKeyServer have RestrictToList TRUE whatever the `<Var>Modify` of
+  the set says (§9.2.2, §9.3.2).
+- The value of a ServerAddress and of the SecurityKeyServer is the structure
+  with the values selected in its components (§9.2.2, §9.3.2).
+- SecurityKeyServer, SecurityGroups and PubSubKeyPushTargets are Optional
+  (Table 89): a set with a null SecurityKeyServer has none of them, and the
+  arrays are there when the set has them. The components of SecurityKeyServer
+  except UsePushModel are SelectionLists; UsePushModel and the arrays are
+  read-only, changed with the configuration of the set. No clause restricts
+  who reads them, so (library interpretation) the properties of a
+  SecurityGroup and of a push target are shown with their keys and null
+  values: what they hold is vendor-specific and may be a secret.
 - A MessageSecurityMode is shown as an Int32 (Part 6 §5.2.4).
 - A NodeIdentifier is shown as the PortableNodeIdentifier the NodeSet
   gives the Variable (CM DataType 3012): its namespace indexes are mapped
@@ -1999,7 +2026,9 @@ Uncertain (Tables 81 and 85). With auditing on (`server.WithAuditing`),
 every call reports an AuditUpdateMethodResultEventType event, also one
 refused before it reaches a set (bad arguments, an unknown Action, a
 ConnectionManager that is closing, a call the Call service refuses), and every write of a set an AuditUpdateConnectionConfigurationSetEventType event
-(§8.5).
+(§8.5). The Methods that write the ConnectionManagerConfiguration file or apply
+it (Open for writing, Write, Close, CloseAndUpdate) report an
+AuditUpdateMethodEventType event (OPC 10000-4 §6.5.9), without the content.
 
 ### Audit events of the calls
 
@@ -2259,13 +2288,25 @@ events have the ConditionClassId LogEntryConditionClassType (§8.2 to §8.4).
 |---|---|---|---|---|
 | A call of EditConnectionConfigurationSets, one record per set (§6.7.4) | the set | the ApplicationUri of the client | `ConnectionManager/EditConnection <FxEdit> of <set>: <result>` | StatusCodeId; ErrorCode |
 | A call of ProcessConnectionConfigurationSets, one record per set (§6.7.5) | the set | the ApplicationUri of the client | `ConnectionManager/ProcessConnection <FxProcess> of <set>: <result>` | StatusCodeId; ErrorCode |
-| A call of either without sets or with wrong arguments (§6.7.2: "all calls") | the ConnectionManager | the ApplicationUri of the client | the tag, the action and the result | StatusCodeId; ErrorCode |
+| A call of either without sets or with wrong arguments, or that the Call service refuses and that names no set of the server (§6.7.2: "all calls") | the ConnectionManager | the ApplicationUri of the client | the tag, the action and the result | StatusCodeId; ErrorCode |
 | An EstablishConnections or CloseConnections call of the Manager, one record per Connection it carried (§6.7.3.2) | the set | the BrowseName of the Connection, `ConnectionManager` for a call without endpoints | the Method, the CommandMask, the ServerAddress and the outcome | ServerAddress, CommandMask (establish), StatusCodeId; ErrorCode |
 | An error a CloseConnections call returned, one record per endpoint (§8.11) | the set | the BrowseName of the Connection | the call, the endpoint, the FxErrorEnum value and the StatusCode | ErrorCode, ErrorCodeNode, FxError, GroupingId |
 | Another failure of a run, one record per endpoint that failed (§8.10, §8.11) | the set | the BrowseName of the Connection, `ConnectionManager` for a failure without one | the action, the endpoint, the FxErrorEnum value and the StatusCode | ErrorCode, ErrorCodeNode, FxError |
 | A transition with a HasEffect (§6.9.2) | the set | the BrowseName of the Transition | the transition with its FromState and ToState and the Action | ConnectionConfigurationSetNode, Name, Action (§8.6) |
 | A change of the ConnectionState of a Connection, with `fxcm.Options.Monitor` (§6.8.2: "the change of state of all Connections should be logged") | the set | the BrowseName of the Connection | `state of <Connection> from <ConnectionState> to <ConnectionState>` | |
 | A write of a SelectionList Variable (§6.8.2) | the Variable | its BrowseName | the BrowseName of the set and the old and new values | OldValue, NewValue, StatusCodeId; ErrorCode |
+
+A call that the Call service refuses before the Method runs (the
+`AccessController`, the AccessRestrictions, a `Guard`, the number or type of the
+arguments) has its records in either log, with auditing off too: §6.2.2 and
+§6.7.2 ask for "LogRecords for all calls", and §8.4 maps the audit event of the
+call to a record. They have what the records of the other calls have and none of
+the arguments but the sets and the Action. Library interpretations: a refused call
+of the ConnectionManager has one record for each set the server has, so a client
+that may not call the Methods adds no more records with a call than there are
+sets; a request without a Session, or that the server refuses as a whole, is no
+call of the Methods and has none. A log keeps `MaxRecords` records, whoever
+causes them.
 
 The ConnectionManagerLog needs `fxcm.Options.TraceCalls` on the Manager,
 otherwise `EnableConnectionManager` returns `ErrLog`. With it the Manager
@@ -2406,11 +2447,8 @@ The test address space is `internal/testutil/fxtest`.
   PushTargetFolder or PushTargetProperties of a PubSubKeyPushTarget
   ([The SecurityKeyServer of a set](#the-securitykeyserver-of-a-set)); a
   KeyService that is not persisted loses the groups at a restart of its
-  process, which the Manager adds again only at the next establish. A
-  secured endpoint whose SecurityKeyServices the Manager filled is not
-  kept in place after a restart of the Manager (the adoption does not
-  prove SecurityKeyServices): the next establish closes and creates it
-  again. A group of a set whose
+  process, which the Manager adds again only at the next establish, which then
+  closes and creates the secured endpoints again. A group of a set whose
   change Reconcile completed is removed only at the next
   RemoveConnections run of a set. It does not ask a GDS (no
   GlobalDiscoveryServers), resolve AliasNames (AliasNameProcessingError),

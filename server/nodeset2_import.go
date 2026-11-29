@@ -161,11 +161,14 @@ func (s *Server) importNodeSet(nodes *nodeset.Set) error {
 	if err != nil {
 		return fmt.Errorf("opcua: problem creating references: %w", err)
 	}
+	s.compareViews()
 	// The DataTypeDefinitions need the HasSubtype and HasEncoding
 	// References of the DataTypes.
 	s.importDataTypeDefinitions(nodes)
 	// The defaults of the Models and their NamespaceMetadata Objects.
 	s.importModels(nodes.Models)
+	// The access needs the hierarchy and the defaults.
+	s.importAccess(nodes)
 	return nil
 }
 
@@ -206,7 +209,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
 		attrs[ua.AttributeIDIsAbstract] = DataValueFromValue(rt.IsAbstract)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(rt.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(rt))
 		attrs[ua.AttributeIDSymmetric] = DataValueFromValue(rt.Symmetric)
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(rt.WriteMask)
 		if len(rt.DisplayName) > 0 {
@@ -250,7 +253,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
 		attrs[ua.AttributeIDIsAbstract] = DataValueFromValue(dt.IsAbstract)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(dt.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(dt))
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(dt.WriteMask)
 		if len(dt.DisplayName) > 0 {
 			attrs[ua.AttributeIDDisplayName] = DataValueFromValue(ua.NewLocalizedText(dt.DisplayName[0].Text))
@@ -289,7 +292,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
 		attrs[ua.AttributeIDIsAbstract] = DataValueFromValue(ot.IsAbstract)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(ot.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(ot))
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(ot.WriteMask)
 		if len(ot.DisplayName) > 0 {
 			attrs[ua.AttributeIDDisplayName] = DataValueFromValue(ua.NewLocalizedText(ot.DisplayName[0].Text))
@@ -314,6 +317,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 	}
 
 	// set up the variable Types
+	aliases := nodeSetAliases(nodes)
 	for _, ot := range nodes.OfClass(nodeset.VariableType) {
 		nid, err := ua.ParseNodeID(ot.NodeID)
 		if err != nil {
@@ -326,7 +330,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 			return err
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(ot.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(ot))
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(ot.WriteMask)
 		if len(ot.DisplayName) > 0 {
 			attrs[ua.AttributeIDDisplayName] = DataValueFromValue(ua.NewLocalizedText(ot.DisplayName[0].Text))
@@ -335,10 +339,12 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 			attrs[ua.AttributeIDDescription] = DataValueFromValue(ua.NewLocalizedText(ot.Description[0].Text))
 		}
 		attrs[ua.AttributeIDNodeClass] = DataValueFromValue(uint32(ua.NodeClassVariableType))
+		attrs[ua.AttributeIDIsAbstract] = DataValueFromValue(ot.IsAbstract)
+		s.importVariableAttributes(attrs, ot, aliases)
 
 		var refs References = make([]*ua.ReferenceDescription, 0)
 
-		n := NewNode(nid, attrs, refs, nil)
+		n := NewNode(nid, attrs, refs, s.importVariableValue(ot)).serverValue()
 		n.rolePermissions = resolveRolePermissions(ot.RolePermissions, nid)
 		importPermissionFlags(n, ot)
 		ns, err := s.Namespace(int(nid.Namespace()))
@@ -351,7 +357,6 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 	}
 
 	// set up the variables
-	aliases := nodeSetAliases(nodes)
 	for _, ot := range nodes.OfClass(nodeset.Variable) {
 		nid, err := ua.ParseNodeID(ot.NodeID)
 		if err != nil {
@@ -364,7 +369,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 			return err
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(ot.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(ot))
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(ot.WriteMask)
 		if len(ot.DisplayName) > 0 {
 			attrs[ua.AttributeIDDisplayName] = DataValueFromValue(ua.NewLocalizedText(ot.DisplayName[0].Text))
@@ -402,7 +407,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 			return err
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(ot.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(ot))
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(ot.WriteMask)
 		if len(ot.DisplayName) > 0 {
 			attrs[ua.AttributeIDDisplayName] = DataValueFromValue(ua.NewLocalizedText(ot.DisplayName[0].Text))
@@ -411,6 +416,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 			attrs[ua.AttributeIDDescription] = DataValueFromValue(ua.NewLocalizedText(ot.Description[0].Text))
 		}
 		attrs[ua.AttributeIDNodeClass] = DataValueFromValue(uint32(ua.NodeClassMethod))
+		importExecutable(attrs, ot)
 
 		var refs References = make([]*ua.ReferenceDescription, 0)
 
@@ -446,7 +452,7 @@ func (s *Server) nodesImportNodeSet(nodes *nodeset.Set) error {
 			return err
 		}
 		attrs[ua.AttributeIDBrowseName] = DataValueFromValue(bn)
-		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(ot.UserWriteMask)
+		attrs[ua.AttributeIDUserWriteMask] = DataValueFromValue(importedUserWriteMask(ot))
 		attrs[ua.AttributeIDWriteMask] = DataValueFromValue(ot.WriteMask)
 		if len(ot.DisplayName) > 0 {
 			attrs[ua.AttributeIDDisplayName] = DataValueFromValue(ua.NewLocalizedText(ot.DisplayName[0].Text))
@@ -500,11 +506,13 @@ func nodeSetAliases(nodes *nodeset.Set) map[string]string {
 }
 
 // importVariableAttributes applies the DataType, ValueRank, ArrayDimensions,
-// AccessLevel and UserAccessLevel attributes of a UAVariable.
+// AccessLevel and UserAccessLevel attributes of a UAVariable, and those of
+// them that a UAVariableType has (Part 6 Annex F).
 //
 // DataType and ValueRank get the defaults of the NodeSet schema (BaseDataType
-// and Scalar) when the attribute is absent, and so do AccessLevel and
-// UserAccessLevel: CurrentRead (UANodeSet.xsd UAVariable, default="1"). Both
+// and Scalar) when the attribute is absent, and so does AccessLevel:
+// CurrentRead (UANodeSet.xsd UAVariable, default="1"); for UserAccessLevel see
+// nodeset2_access.go. Both
 // are mandatory Attributes of a Variable (Part 3 §5.6.2); a variable whose
 // NodeSet does not make it writable is read-only.
 func (s *Server) importVariableAttributes(attrs Attributes, v *nodeset.Node, aliases map[string]string) {
@@ -523,6 +531,10 @@ func (s *Server) importVariableAttributes(attrs Attributes, v *nodeset.Node, ali
 		}
 	}
 	attrs[ua.AttributeIDDataType] = DataValueFromValue(ua.NewExpandedNodeID(dataType, "", 0))
+	if v.Class == nodeset.VariableType {
+		// A NodeId (Part 3 §5.6.5), as of a VariableType that AddNodes adds.
+		attrs[ua.AttributeIDDataType] = DataValueFromValue(dataType)
+	}
 
 	valueRank := int32(-1) // Scalar
 	// ValueRank is an Int32 of at least -3, ScalarOrOneDimension (Part 3
@@ -549,39 +561,37 @@ func (s *Server) importVariableAttributes(attrs Attributes, v *nodeset.Node, ali
 			attrs[ua.AttributeIDArrayDimensions] = DataValueFromValue(dims)
 		}
 	}
+	if v.Class == nodeset.VariableType {
+		// It has no AccessLevel (Part 3 §5.6.5).
+		return
+	}
 	// The AccessLevel of a UAVariable "is a UInt32 that includes all of the
 	// bits exposed by the AccessLevelEx" (Part 6 §F.8): those above the
-	// AccessLevel, a Byte, go into the AccessLevelEx. A UserAccessLevel is
-	// a Byte (Part 3 §5.6.2), and the bits above bit 13 are reserved
-	// (§8.58): a larger value is ignored rather than cut, which could grant
-	// access the file does not describe.
+	// AccessLevel, a Byte, go into the AccessLevelEx. The bits above bit 13
+	// are reserved (§8.58): a larger value is ignored rather than cut, which
+	// could grant access the file does not describe.
 	accessLevel := v.AccessLevel
 	if accessLevel > math.MaxUint8 && accessLevel&^(servedAccessLevelExBits|math.MaxUint8) == 0 {
 		attrs[ua.AttributeIDAccessLevelEx] = DataValueFromValue(accessLevel)
 		accessLevel &= math.MaxUint8
 	}
-	for _, a := range []struct {
-		id    ua.AttributeID
-		value uint32
-		name  string
-	}{
-		{ua.AttributeIDAccessLevel, accessLevel, "access_level"},
-		{ua.AttributeIDUserAccessLevel, v.UserAccessLevel, "user_access_level"},
-	} {
-		level := byte(ua.AccessLevelTypeCurrentRead)
-		if a.value > math.MaxUint8 {
-			s.cfg.logger.Warn("nodeset import: invalid access level", "node_id", v.NodeID, a.name, a.value)
-		} else {
-			level = byte(a.value)
-		}
-		attrs[a.id] = DataValueFromValue(level)
+	level := byte(ua.AccessLevelTypeCurrentRead)
+	if accessLevel > math.MaxUint8 {
+		s.cfg.logger.Warn("nodeset import: invalid access level", "node_id", v.NodeID, "access_level", accessLevel)
+	} else {
+		level = byte(accessLevel)
 	}
+	attrs[ua.AttributeIDAccessLevel] = DataValueFromValue(level)
+	if v.HasUserAccessLevel && v.UserAccessLevel > math.MaxUint8 {
+		s.cfg.logger.Warn("nodeset import: invalid access level", "node_id", v.NodeID, "user_access_level", v.UserAccessLevel)
+	}
+	attrs[ua.AttributeIDUserAccessLevel] = DataValueFromValue(importedUserAccessLevel(v, level))
 }
 
-// importVariableValue decodes the <Value> element of a UAVariable, which
-// holds the value in the OPC UA XML DataEncoding, and returns the function
-// the node serves its Value attribute from. It returns nil if the variable
-// has no (decodable) value.
+// importVariableValue decodes the <Value> element of a UAVariable or
+// UAVariableType, which holds the value in the OPC UA XML DataEncoding, and
+// returns the function the node serves its Value attribute from. It returns
+// nil if the node has no (decodable) value.
 func (s *Server) importVariableValue(v *nodeset.Node) ValueFunc {
 	if v.Value == nil || strings.TrimSpace(v.Value.XML) == "" {
 		return nil

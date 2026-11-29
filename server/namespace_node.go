@@ -82,6 +82,10 @@ func newNodeNameSpace(srv *Server, name string) *NodeNameSpace {
 	)
 
 	ns.AddNode(objectsNode)
+	// "Each Object shall have exactly one type definition" (Part 3 §5.5.1).
+	if t := srv.Node(ua.NewNumericNodeID(0, id.FolderType)); t != nil {
+		objectsNode.AddRef(t, RefType(id.HasTypeDefinition), true)
+	}
 
 	return ns
 
@@ -139,6 +143,7 @@ func (as *NodeNameSpace) addNode(n *Node) *Node {
 
 	as.m[k] = n
 	n.ns = as
+	as.srv.noteView(n)
 	return n
 }
 
@@ -460,6 +465,10 @@ func (as *NodeNameSpace) SetAttribute(id *ua.NodeID, attr ua.AttributeID, val *u
 	}
 
 	err := n.SetAttribute(attr, val)
+	if attr == ua.AttributeIDValue && err == error(ua.StatusBadTypeMismatch) && n.takesOtherValue(val.Value) {
+		n.setOtherValue(val)
+		err = nil
+	}
 	if err != nil {
 		// Propagate StatusCode errors (e.g. BadTypeMismatch) so clients see
 		// the Part 4 status rather than a collapsed BadAttributeIDInvalid.

@@ -203,19 +203,20 @@ func TestSubscription_RetransmissionQueue(t *testing.T) {
 
 	t.Run("queue evicts oldest when full", func(t *testing.T) {
 		sub2 := NewSubscription()
-		for i := uint32(1); i <= maxRetransmissionQueueSize+5; i++ {
+		size := uint32(sub2.loose.size())
+		for i := uint32(1); i <= size+5; i++ {
 			sub2.storeSentMessage(&ua.NotificationMessage{SequenceNumber: i}, nil)
 		}
 
 		nums := sub2.availableSequenceNumbers()
-		assert.Len(t, nums, maxRetransmissionQueueSize)
+		assert.Len(t, nums, int(size))
 
 		// Oldest messages should have been evicted.
 		for i := uint32(1); i <= 5; i++ {
 			assert.Nil(t, sub2.resendable(i), "message %d should have been evicted", i)
 		}
 		// Newest should still be available.
-		assert.NotNil(t, sub2.resendable(maxRetransmissionQueueSize+5))
+		assert.NotNil(t, sub2.resendable(size+5))
 	})
 }
 
@@ -239,8 +240,9 @@ func TestDeleteSubscriptions_NilSession(t *testing.T) {
 		resp, err := svc.DeleteSubscriptions(context.Background(), nil, req, 1)
 		require.NoError(t, err)
 		r := resp.(*ua.DeleteSubscriptionsResponse)
-		// Session was nil so the subscription ownership check must reject it.
-		require.Equal(t, ua.StatusBadSessionIDInvalid, r.Results[0])
+		// Session was nil so the subscription ownership check must reject it
+		// (Part 4 §5.14.8.4).
+		require.Equal(t, ua.StatusBadSubscriptionIDInvalid, r.Results[0])
 	})
 }
 

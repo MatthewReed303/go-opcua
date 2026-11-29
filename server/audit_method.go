@@ -39,6 +39,24 @@ func (s *Server) AuditRefusedCalls(objectID, methodID *ua.NodeID, report Refused
 	s.refusedCalls[methodKey(objectID, methodID)] = report
 }
 
+// ObserveRefusedCalls makes report learn of the calls [Server.AuditRefusedCalls]
+// is for, whether auditing is on or not, for an application that keeps a log of
+// its own of the calls of a Method (the LogRecords of OPC 10000-26). It gets
+// those of a Session only: a request without one, or that the server refuses as
+// a whole, is not seen. report must bound what it keeps, as any Session may
+// cause it, also one that may not call the Method. It holds until another
+// handler of the Method is registered or report is nil; call it after
+// registering the handler.
+func (s *Server) ObserveRefusedCalls(objectID, methodID *ua.NodeID, report RefusedCallReport) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if report == nil {
+		delete(s.refusedObservers, methodKey(objectID, methodID))
+		return
+	}
+	s.refusedObservers[methodKey(objectID, methodID)] = report
+}
+
 // RegisterAuditedMethod is RegisterSerialMethod for a Method that modifies
 // the AddressSpace, writes a value or modifies the state of the system: with
 // auditing on ([WithAuditing]) each call reports an
@@ -78,16 +96,43 @@ func (s *Server) methodName(nid *ua.NodeID) string {
 // refuseCall is the result of the call m that is refused with res before its
 // handler runs.
 func (s *Server) refuseCall(ctx context.Context, m *ua.CallMethodRequest, res *ua.CallMethodResult) *ua.CallMethodResult {
-	if m.ObjectID == nil || m.MethodID == nil || !s.auditing.Load() {
+	if m.ObjectID == nil || m.MethodID == nil {
 		return res
 	}
+	key := methodKey(m.ObjectID, m.MethodID)
 	s.mu.Lock()
-	report := s.refusedCalls[methodKey(m.ObjectID, m.MethodID)]
+	audit, observe := s.refusedCalls[key], s.refusedObservers[key]
 	s.mu.Unlock()
-	if report != nil {
-		report(ctx, m.ObjectID, m.MethodID, m.InputArguments, res.StatusCode)
+	if audit != nil && s.auditing.Load() {
+		audit(ctx, m.ObjectID, m.MethodID, m.InputArguments, res.StatusCode)
+	}
+	if mc, ok := MethodCallerFromContext(ctx); observe != nil && ok && mc.SessionID != nil {
+		observe(ctx, m.ObjectID, m.MethodID, m.InputArguments, res.StatusCode)
 	}
 	return res
+}
+
+// auditCallFault reports the audit event of a Call request that the server
+// refused as a whole with st, which is a failed invocation of each of its
+// Methods (Part 4 §6.5.9). There is one event for the request, as for a Write
+// (library interpretation: a client without a Session gets no more of them
+// than it sends requests), without the arguments. Its SourceNode is "the
+// Object that the Method resides on" (Part 5 §6.4.27) for a request with one
+// Method, else the Server object, with a null MethodId.
+func (s *Server) auditCallFault(sess *session, r *ua.CallRequest, st ua.StatusCode) {
+	if len(r.MethodsToCall) == 0 || !s.auditing.Load() {
+		return // no Method was invoked
+	}
+	var object, method *ua.NodeID
+	if m := r.MethodsToCall[0]; len(r.MethodsToCall) == 1 && m != nil {
+		object, method = m.ObjectID, m.MethodID
+	}
+	ev := s.changeAuditEvent(id.AuditUpdateMethodEventType, sourceCall, object, "Call"+failure(st), false, sess, r.RequestHeader)
+	ev.Fields["MethodId"] = ua.MustVariant(method)
+	ev.Fields["StatusCodeId"] = ua.MustVariant(st)
+	ev.Fields["InputArguments"] = ua.MustVariant([]*ua.Variant{})
+	ev.Fields["OutputArguments"] = ua.MustVariant([]*ua.Variant{})
+	s.emitAudit(ev)
 }
 
 // withoutArguments returns a null value for each of args.
