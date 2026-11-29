@@ -585,7 +585,12 @@ configuration of the server to disk (Part 14 §9.1.2):
   (Part 14 §6.2.2: properties "may contain information that should not be
   visible outside the configuration tools"), and so are the
   ConfigurationProperties. SecurityGroups, their keys and the
-  PubSubKeyPushTargets are not in the records.
+  PubSubKeyPushTargets are not in the records, nor are the KeyCredentials of
+  `server.WithKeyCredentials`, which keep a password out of the configuration.
+  With `server.WithManagedKeyCredentials` a SecurityAdmin sets them over an
+  encrypted channel (OPC 10000-12 §8.6); the `save` function of the application
+  gets the secrets and protects them where it keeps them
+  ([pubsub.md](pubsub.md#credentials-of-a-broker)).
 - **Files.** `pubsubstore.OpenDir` creates its directory 0700 and its files
   0600 (`fxstore.FileStore`), refuses a directory the group or others may
   write, and holds an exclusive lock on it. For encryption at rest, pass
@@ -612,7 +617,10 @@ and push targets of a Security Key Service to disk:
 - **Secrets.** The records have no keys and no identities: the configuration
   of the SecurityGroups, their last SecurityTokenId, and the ApplicationUri,
   EndpointUrl, SecurityPolicyUri, UserTokenType, periods and SecurityGroups
-  of the push targets. The keys are made again at every start.
+  of the push targets. The keys are made again at every start. The
+  GroupProperties and PushTargetProperties are stored as they were given.
+- **Roles.** The RolePermissions of a SecurityGroup are restored with the URIs
+  of their namespaces (`sksstore.Options.Namespaces`) or not at all.
 - **Files.** `sksstore.OpenDir` creates its directory 0700 and its files 0600
   (`fxstore.FileStore`), refuses a directory the group or others may write,
   and holds an exclusive lock on it. Who can write it decides which servers
@@ -794,7 +802,7 @@ The validator checks the signature, the audience and the other claims. The serve
 
 **Expiration.** When the token of a session expires, the session goes on as an anonymous one, with the roles of an anonymous user and its MonitoredItems re-evaluated, or is closed if its endpoint does not offer the Anonymous token (Part 4 §7.40.6; §7.40.5 for the certificate of an X.509 user token). It happens within a second, or the time of `server.WithIdentityExpiryDelay` later. The expiration is the `exp` claim of a JWT announced with `IssuedTokenTypeJWT`, or what `server.WithIssuedTokenExpiry` returns; without either an issued token does not expire.
 
-**Renewal.** "Clients should renew the token with ActivateSession before the expiration time" (Part 4 §7.40.6; Part 6 §6.5.2.3). A client with `opcua.AuthIssuedTokenSource` does so: it asks the source of the application for the token of each ActivateSession (Connect, every reconnect, `Client.ActivateSession`) and, while connected, for a new one when three quarters of the time to the expiration the source named are over. When the source fails, has the same token still or the server refuses the new one, the session keeps its identity and the client tries again, after a quarter of the time left (at least a second, at most 30), also after the expiration. A renewal and a reconnect wait for the source for the `RequestTimeout`; Connect and ActivateSession until their context ends; Close does not wait. The client logs neither the token nor the error of the source: Connect returns an error that has it in its chain, not in its text. Where the server refused a token that an ECC policy protects, the ephemeral key of the session is spent and the session is renewed again only after a reconnect. A client with `opcua.AuthIssuedToken` has one token for its lifetime.
+**Renewal.** "Clients should renew the token with ActivateSession before the expiration time" (Part 4 §7.40.6; Part 6 §6.5.2.3). A client with `opcua.AuthIssuedTokenSource` does so: it asks the source of the application for the token of each ActivateSession (Connect, every reconnect, `Client.ActivateSession`) and, while connected, for a new one when three quarters of the time to the expiration the source named are over. When the source fails, has the same token still or the server refuses the new one, the session keeps its identity and the client tries again, after a quarter of the time left (at least a second, at most 30), also after the expiration. A renewal and a reconnect wait for the source for the `RequestTimeout`; Connect and ActivateSession until their context ends; Close does not wait. The client logs neither the token nor the error of the source: Connect returns an error that has it in its chain, not in its text. Where the server refused a token that an ECC policy protects, the ephemeral key of the session is spent; the client uses the one the refusal brings (Part 6 §6.8.2: which key the response brings does not depend on its result; a go-opcua server returns one), or renews the session again only after a reconnect. A client with `opcua.AuthIssuedToken` has one token for its lifetime.
 
 ```go
 c, err := opcua.NewClient(url,

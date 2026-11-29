@@ -290,6 +290,11 @@ type serverConfig struct {
 	pubsubAuth PubSubAuthorizer
 	// pubsubStore persists the PubSub configuration (WithPubSubStore).
 	pubsubStore PubSubConfigurationStore
+	// pubsubTop are the top-level fields of the PubSub configuration
+	// (WithPubSubDefaultSecurityKeyServices, WithPubSubConfigurationProperties).
+	pubsubTop pubsubTop
+	// keyCredentials are those of WithKeyCredentials.
+	keyCredentials *keyCredentials
 
 	// diagnosticsOff starts the server with EnabledFlag false
 	// (WithServerDiagnostics).
@@ -392,6 +397,19 @@ func New(opts ...Option) (*Server, error) {
 	}
 	if cfg.pubsubStore != nil && cfg.pubsub == nil {
 		return nil, stderrors.New("server: WithPubSubStore needs WithPubSub")
+	}
+	if len(cfg.pubsubTop.services)+len(cfg.pubsubTop.props) > 0 && cfg.pubsub == nil {
+		return nil, stderrors.New("server: WithPubSubDefaultSecurityKeyServices and WithPubSubConfigurationProperties need WithPubSub")
+	}
+	if cfg.keyCredentials != nil && cfg.pubsub == nil {
+		return nil, stderrors.New("server: WithKeyCredentials or WithManagedKeyCredentials needs WithPubSub")
+	}
+	if k := cfg.keyCredentials; k != nil && k.save != nil {
+		if _, ok := cfg.accessController.(EventAccessController); !ok {
+			// "Servers shall only report these Events to Clients which are
+			// authorized to view such information" (Part 12 §8.6.9).
+			return nil, stderrors.New("server: WithManagedKeyCredentials needs an AccessController that is an EventAccessController")
+		}
 	}
 	if cfg.roleSetStore != nil && cfg.roleMgmt == nil {
 		return nil, stderrors.New("server: WithRoleSetStore needs WithRoleManagement")

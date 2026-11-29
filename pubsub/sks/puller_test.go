@@ -5,6 +5,7 @@ package sks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"github.com/otfabric/go-opcua/internal/testutil/testpki"
 	"github.com/otfabric/go-opcua/pubsub"
 	"github.com/otfabric/go-opcua/pubsub/security"
+	"github.com/otfabric/go-opcua/server"
 	"github.com/otfabric/go-opcua/ua"
 )
 
@@ -111,6 +113,133 @@ func TestEndpointDialer(t *testing.T) {
 	bad := &EndpointDialer{Options: []opcua.Option{opcua.AutoReconnect(false), opcua.AuthUsername("pub", "wrong")}, AuthType: ua.UserTokenTypeUserName}
 	_, err = bad.Dial(ctx, pullEndpoint(s.url))
 	assert.Error(t, err, "a session the SKS refuses")
+}
+
+// TestEndpointDialer_KeyCredential: the user name and password of an SKS with
+// the UserTokenType USERNAME are those of the KeyCredential whose ResourceUri is
+// its ApplicationUri (OPC 10000-14 §6.2.5.4 Table 40), over SignAndEncrypt only.
+func TestEndpointDialer_KeyCredential(t *testing.T) {
+	s := startSKS(t, newKeyService(t, time.Hour, 1))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	userAt := func(url string, types ...ua.UserTokenType) *ua.EndpointDescription {
+		ep := pullEndpoint(url)
+		ep.UserIdentityTokens = []*ua.UserTokenPolicy{nil}
+		for _, typ := range types {
+			ep.UserIdentityTokens = append(ep.UserIdentityTokens, &ua.UserTokenPolicy{TokenType: typ})
+		}
+		return ep
+	}
+	user := func(types ...ua.UserTokenType) *ua.EndpointDescription { return userAt(s.url, types...) }
+	cred := pubsub.KeyCredential{ResourceURI: testpki.ServerAppURI, ProfileURI: pubsub.ProfileUserNamePassword, EndpointURLs: []string{s.url}, CredentialID: "pub", Secret: "pw"}
+	var asked string
+	dialer := func(creds ...pubsub.KeyCredential) *EndpointDialer {
+		d := testDialer(t)
+		// Another identity, and less security: the credential and the endpoint win.
+		applied := 0
+		d.Options = append(d.Options, opcua.AuthUsername("pub", "wrong"), func(cfg *opcua.Config) error {
+			if applied++; applied == 1 {
+				return nil // the discovery
+			}
+			return opcua.SecurityMode(ua.MessageSecurityModeSign)(cfg)
+		})
+		d.KeyCredentials = func(uri string) []pubsub.KeyCredential { asked = uri; return creds }
+		return d
+	}
+	with := func(f func(c *pubsub.KeyCredential)) pubsub.KeyCredential {
+		c := cred
+		f(&c)
+		return c
+	}
+	wrong := []pubsub.KeyCredential{
+		with(func(c *pubsub.KeyCredential) { c.ResourceURI = "urn:other" }),
+		with(func(c *pubsub.KeyCredential) { c.ProfileURI = pubsub.ProfileMQTTUserName }),
+		with(func(c *pubsub.KeyCredential) { c.CredentialID = "" }),
+		with(func(c *pubsub.KeyCredential) {
+			c.EndpointURLs = []string{"opc.tcp://other:4840", "opc.https://" + s.url[len("opc.tcp://"):]}
+		}),
+	}
+	c, err := dialer(append(wrong, cred)...).Dial(ctx, user(ua.UserTokenTypeUserName))
+	require.NoError(t, err)
+	assert.Equal(t, testpki.ServerAppURI, asked)
+	_, err = GetSecurityKeys(ctx, c, "sg", 0, 0)
+	require.NoError(t, err, "SignAndEncrypt")
+	require.NoError(t, c.Close(ctx))
+	// OnAttempt has the result of each attempt, unless the caller ended it.
+	var attempts []error
+	asking := with(func(c *pubsub.KeyCredential) {
+		c.EndpointURLs = append(c.EndpointURLs, "opc.tcp://127.0.0.1:1")
+		c.OnAttempt = func(err error) { attempts = append(attempts, err) }
+	})
+	c, err = dialer(asking).Dial(ctx, user(ua.UserTokenTypeUserName))
+	require.NoError(t, err)
+	require.NoError(t, c.Close(ctx))
+	require.Equal(t, []error{nil}, attempts)
+	asking.Secret = "wrong"
+	_, err = dialer(asking).Dial(ctx, user(ua.UserTokenTypeUserName))
+	require.Error(t, err)
+	require.Len(t, attempts, 2)
+	require.Error(t, attempts[1])
+	unreachable := user(ua.UserTokenTypeUserName)
+	unreachable.Server.DiscoveryURLs = []string{"opc.tcp://127.0.0.1:1"}
+	_, err = dialer(asking).Dial(ctx, unreachable)
+	require.Error(t, err)
+	require.Len(t, attempts, 3)
+	require.Error(t, attempts[2])
+	// An SKS that takes no user name.
+	p, err := testpki.Get()
+	require.NoError(t, err)
+	srv, err := server.New(server.EndPoint("localhost", 0), server.Certificate(p.ServerCert), server.PrivateKey(p.ServerKey), server.EnableSecurity(policy256, encrypt))
+	require.NoError(t, err)
+	require.NoError(t, srv.Start(ctx))
+	cleanup.Register(t, func() { _ = srv.Close() })
+	url := fmt.Sprintf("opc.tcp://localhost:%d", srv.Port())
+	_, err = dialer(with(func(c *pubsub.KeyCredential) { c.EndpointURLs, c.OnAttempt = []string{url}, asking.OnAttempt })).Dial(ctx, userAt(url, ua.UserTokenTypeUserName))
+	require.ErrorIs(t, err, ua.StatusBadIdentityTokenInvalid)
+	require.Len(t, attempts, 4)
+	require.ErrorIs(t, attempts[3], ua.StatusBadIdentityTokenInvalid)
+	ended, end := context.WithCancel(ctx)
+	end()
+	_, err = dialer(asking).Dial(ended, unreachable)
+	require.Error(t, err)
+	require.Len(t, attempts, 4)
+
+	d := dialer(wrong...)
+	d.AuthType = ua.UserTokenTypeAnonymous
+	_, err = d.Dial(ctx, user(ua.UserTokenTypeUserName))
+	require.ErrorIs(t, err, ErrKeyCredential)
+	assert.NotContains(t, err.Error(), "pw")
+	_, err = dialer(with(func(c *pubsub.KeyCredential) { c.Secret = "s3cret" })).Dial(ctx, user(ua.UserTokenTypeUserName))
+	require.Error(t, err, "a secret the SKS refuses")
+	assert.NotContains(t, err.Error(), "s3cret")
+
+	// The identity of the application: no KeyCredential, and it is one of the
+	// UserIdentityTokens; no USERNAME; no lookup.
+	for _, ep := range []*ua.EndpointDescription{user(ua.UserTokenTypeUserName), user(ua.UserTokenTypeCertificate), user()} {
+		d := testDialer(t)
+		d.KeyCredentials = func(string) []pubsub.KeyCredential { return wrong }
+		c, err := d.Dial(ctx, ep)
+		require.NoError(t, err)
+		require.NoError(t, c.Close(ctx))
+	}
+	c, err = testDialer(t).Dial(ctx, user(ua.UserTokenTypeUserName))
+	require.NoError(t, err)
+	require.NoError(t, c.Close(ctx))
+
+	for _, tc := range []struct {
+		ep   *ua.EndpointDescription
+		want error
+	}{
+		{&ua.EndpointDescription{SecurityMode: ua.MessageSecurityModeSign, SecurityPolicyURI: policy256}, ua.StatusBadSecurityModeInsufficient},
+		{&ua.EndpointDescription{SecurityMode: encrypt, SecurityPolicyURI: ua.SecurityPolicyURINone}, ua.StatusBadSecurityModeInsufficient},
+		{&ua.EndpointDescription{SecurityMode: encrypt, SecurityPolicyURI: policy256}, ua.StatusBadIdentityTokenInvalid},
+	} {
+		assert.ErrorIs(t, takesUserName(tc.ep), tc.want)
+	}
+	a, b := user(ua.UserTokenTypeUserName), user(ua.UserTokenTypeAnonymous)
+	assert.True(t, sameEndpoint(a, a))
+	assert.False(t, sameEndpoint(a, b), "another identity")
+	assert.False(t, sameEndpoint(user(), &ua.EndpointDescription{Server: a.Server, SecurityPolicyURI: a.SecurityPolicyURI, UserIdentityTokens: []*ua.UserTokenPolicy{{}}}))
 }
 
 // securedConfig is a runtime configuration with a WriterGroup and a

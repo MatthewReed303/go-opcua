@@ -327,7 +327,7 @@ IsObsoleteSecurityPolicy reports whether the security policy with the given URI 
 func MergeVariantWrite(current *Variant, rangeStr string, newVal *Variant) (*Variant, StatusCode)
 ```
 
-MergeVariantWrite merges newVal into current at the given IndexRange and returns the updated full array as a Variant.
+MergeVariantWrite merges newVal into current at the given IndexRange and returns the updated full array, ByteString or String as a Variant. The parts of the Strings and ByteStrings of an array are Bad\_WriteNotSupported.
 
 ### func ReferenceTypeDisplayName
 
@@ -346,6 +346,8 @@ func RegisterDataTypeInfo(v interface{}, info DataTypeInfo)
 RegisterDataTypeInfo attaches JSON/XML metadata to a structure type that is (or will be) registered with [RegisterExtensionObject](#func-registerextensionobject). v is a pointer to the structure, exactly as passed to RegisterExtensionObject.
 
 Without it a custom structure still round-trips through [EncodeJSON](#func-encodejson) and [EncodeXML](#func-encodexml): fields are named after the Go fields (or their \`opcua:"Name"\` struct tag) and the body is identified by the NodeId passed to RegisterExtensionObject. Registering the DataType NodeId is what makes the documents portable to other stacks.
+
+A field with the tag \`opcua:"Name,optional"\` or \`opcua:",optional"\` is an optional field (OPC 10000-6 §5.3.6, §5.4.7). It is absent when it is nil, or zero if its type has no nil; use a pointer, such as \*int32, to tell a present zero from an absent field. The tag and Union say nothing about the binary encoding, which the type has to implement itself ([BinaryEncoder](#type-binaryencoder)).
 
 The two registrations may come in either order and at any time, also while other goroutines encode and decode. A document can name the type by the NodeIds given here once the type is registered as an extension object as well; until then the decoders treat it as unknown.
 
@@ -389,7 +391,7 @@ ServiceTypeID returns the id of the service object type as registered with Regis
 func SliceVariantRead(v *Variant, rangeStr string) (*Variant, StatusCode)
 ```
 
-SliceVariantRead returns a new Variant containing the IndexRange subset of v. Supports one-dimensional arrays, ByteString (byte substring), and rectangular multi-dimensional arrays (nested Go slices or ArrayDimensions).
+SliceVariantRead returns a new Variant containing the IndexRange subset of v: the elements of an array or of a rectangular matrix (nested Go slices), the bytes of a ByteString or the characters of a String. "Arrays of ByteString and String values are treated as two dimensional arrays where the final index specifies the substring range" (Part 4 §7.27); the whole values are selected without it. "Bad\_IndexRangeInvalid is only used for invalid syntax" there, anything else that selects nothing is Bad\_IndexRangeNoData.
 
 ### func TransportProfileForURL
 
@@ -813,6 +815,11 @@ type DataTypeInfo struct {
 	// JSONEncodingID is the NodeId of the "Default JSON" encoding node. It
 	// is only accepted when decoding.
 	JSONEncodingID *NodeID
+
+	// Union is true for a union, of which at most one field is present
+	// (OPC 10000-6 §5.3.7, §5.4.8): the one that is not nil, or not zero if
+	// its type has no nil. A union without one is NULL.
+	Union bool
 }
 ```
 
@@ -1226,7 +1233,7 @@ TypeDefinition sets the type definition node ID used for Select clauses. Default
 func (b *EventFilterBuilder) Where(cond *ContentFilterElement) *EventFilterBuilder
 ```
 
-Where adds a filter condition to the WhereClause.
+Where adds a filter condition to the WhereClause. The conditions are combined with And, as the evaluation starts with the first element and "if an element cannot be traced back to the starting element it is ignored" (Part 4 §7.7.1). With a condition that has an ElementOperand the conditions are the elements of the WhereClause as they are, which the caller links.
 
 ### type ExpandedNodeID
 
@@ -1950,7 +1957,7 @@ ParseNumericRange parses a one-dimensional NumericRange string. Returns StatusBa
 func ParseNumericRanges(s string) ([]NumericRange, error)
 ```
 
-ParseNumericRanges parses a NumericRange that may contain multiple comma-separated dimensions ("i:j,k:l").
+ParseNumericRanges parses a NumericRange that may contain multiple comma-separated dimensions ("i:j,k:l"). The first integer of a range "shall always have a lower value than the second", and "no other characters, including white-space characters, are permitted" (Part 4 §7.27).
 
 #### func (NumericRange) Len
 

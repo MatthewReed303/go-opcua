@@ -2063,9 +2063,9 @@ DeleteEvents implements EventHistoryDeleter: it deletes every event with one of 
 func (h *Historian) DeleteRawModified(nodeID *ua.NodeID, isDeleteModified bool, startTime, endTime time.Time) *ua.HistoryUpdateResult
 ```
 
-DeleteRawModified implements RawHistoryDeleter. Modified-only deletes are unsupported. The deleted samples are kept for ReadModified: a value "deleted ... after it was stored in the historian" is a ModifiedValue (Part 11 §3.1.7).
+DeleteRawModified implements RawHistoryDeleter. Deleted samples are kept for ReadModified: a value "deleted ... after it was stored in the historian" is a ModifiedValue (Part 11 §3.1.7). With isDeleteModified it "deletes all Modified entries from the history database for the specified time domain" (§6.9.5.3), by the SourceTimestamp of their values as ReadModified, and no sample.
 
-The range is that of DeleteRawModifiedDetails (Part 11 §6.9.5.1): "Both startTime and endTime shall be defined. The startTime shall be less than the endTime, and values up to but not including the endTime are deleted. It is permissible for startTime = endTime, in which case the value at the startTime is deleted." A range without a defined start or end time, or that ends before it starts, deletes nothing and is Bad\_HistoryOperationInvalid (see \[checkDeleteRawRange]). A range without a sample is Bad\_NoData (§6.9.5.2). The end time is excluded as by a raw read (ReadRaw), so a delete removes the samples a read of the same range returns.
+The range is that of DeleteRawModifiedDetails (Part 11 §6.9.5.1): "Both startTime and endTime shall be defined. The startTime shall be less than the endTime, and values up to but not including the endTime are deleted. It is permissible for startTime = endTime, in which case the value at the startTime is deleted." A range without a defined start or end time, or that ends before it starts, deletes nothing and is Bad\_HistoryOperationInvalid (see \[checkDeleteRawRange]). A range without an entry is Bad\_NoData (§6.9.5.2, §6.9.5.3). The end time is excluded as by a raw read (ReadRaw), so a delete removes the samples a read of the same range returns.
 
 #### func (Historian) EnableEvents
 
@@ -2357,6 +2357,18 @@ type IssuedTokenValidator func(tok *ua.IssuedIdentityToken) error
 IssuedTokenValidator validates an IssuedIdentityToken (a JWT, a Kerberos ticket or another token from an authorization service) presented by a client during ActivateSession. TokenData holds the token as the issuer created it: the server has already decrypted it where the security policy encrypts it.
 
 Return nil to accept the token, or an error to reject it (ua.StatusBadIdentityTokenRejected or ua.StatusBadUserAccessDenied).
+
+### type KeyCredential
+
+```go
+type KeyCredential struct {
+	// Name is the BrowseName of the Object.
+	Name string
+	pubsub.KeyCredential
+}
+```
+
+KeyCredential is a KeyCredential of a server with the Name of its KeyCredentialConfigurationType Object (OPC 10000-12 §8.6.5).
 
 ### type LDSOption
 
@@ -3126,6 +3138,9 @@ type Node struct {
 	// set. Appends to refs call noteRefAppended, every other change calls
 	// invalidateTypeDef. Guarded by mu.
 
+	// defaultType says that the type definition is the one NewFolderNode
+	// gave the node. Guarded by mu.
+
 	// nodeVersion caches the NodeVersion Property of the node (nil when
 	// it has none); valid only while nodeVersionKnown is set, kept like
 	// typeDef. Guarded by mu.
@@ -3178,7 +3193,7 @@ func NamespacesNode(s *Server) *Node
 func NewFolderNode(nodeID *ua.NodeID, name string) *Node
 ```
 
-NewFolderNode returns an Object node with the given name, without references. Its BrowseName is in the namespace of nodeID.
+NewFolderNode returns an Object node with the given name, whose one reference is the HasTypeDefinition to FolderType: "Each Object shall have exactly one type definition" (Part 3 §5.5.1). Another HasTypeDefinition that is added to it replaces this one, another NodeClass ([Node.SetNodeClass](#func-node-setnodeclass)) drops it. Its BrowseName is in the namespace of nodeID.
 
 #### func NewNode
 
@@ -4142,6 +4157,16 @@ WithIssuedTokenValidator registers the validator called during ActivateSession w
 
 If no validator is registered the server rejects all issued tokens, as it does X.509 user tokens without an X509UserValidator.
 
+#### func WithKeyCredentials
+
+```go
+func WithKeyCredentials(creds ...KeyCredential) Option
+```
+
+WithKeyCredentials sets the KeyCredentials of the server for the brokers of its PubSubConnections: the ResourceUri and AuthenticationProfileUri of broker TransportSettings select one of them (OPC 10000-14 §6.4.2.2, [pubsub.WithKeyCredentials](https://pkg.go.dev/github.com/otfabric/go-opcua/pubsub#WithKeyCredentials)), and for the SKS it pulls keys from (§6.2.5.4 Table 40, [Server.KeyCredentials](#func-server-keycredentials)). Each has an Object of KeyCredentialConfigurationType in the KeyCredentialConfiguration folder of ServerConfiguration with its ResourceUri, ProfileUri, EndpointUrls and ServiceStatus (OPC 10000-12 §8.6.4, §8.6.5), for the roles SecurityAdmin and ConfigureAdmin. The ServiceStatus is that of the last time the server opened a connection with the credential: Bad\_IdentityTokenRejected, Bad\_NoCommunication, or a more specific StatusCode of an SKS. The CredentialId, an optional Property, and the secret are in no node; the server keeps both in memory, and [Server.SetKeyCredential](#func-server-setkeycredential) replaces them. The Methods of the push model (§8.6.3, §8.6.6 to §8.6.8) are those of [WithManagedKeyCredentials](#func-withmanagedkeycredentials).
+
+A KeyCredential needs a Name, a pair of ResourceUri and ProfileUri that no other one has, EndpointUrls, which limit the brokers it is sent to, and a CredentialId. It needs [WithPubSub](#func-withpubsub).
+
 #### func WithLocalDiscoveryServer
 
 ```go
@@ -4163,6 +4188,22 @@ func WithLocaleIDs(locales ...string) Option
 ```
 
 WithLocaleIDs sets the LocaleIdArray of the ServerCapabilities (OPC 10000-5 §6.3.2), the LocaleIds "that are known to be supported by the Server", for an application that serves texts in more locales. Without the option, or with no LocaleIds, the array is \["en"], the locale of the texts the server writes.
+
+#### func WithManagedKeyCredentials
+
+```go
+func WithManagedKeyCredentials(save func(ctx context.Context, creds []KeyCredential) error, creds ...KeyCredential) Option
+```
+
+WithManagedKeyCredentials is [WithKeyCredentials](#func-withkeycredentials) with the Methods of the push model (OPC 10000-12 §8.6): CreateCredential of the KeyCredentialConfiguration folder (§8.6.3), and UpdateCredential (§8.6.7) and DeleteCredential (§8.6.8) of each KeyCredential.
+
+They are for the SecurityAdmin role over a SignAndEncrypt channel, else Bad\_UserAccessDenied and Bad\_SecurityModeInsufficient, whatever the AccessController. save is called with all KeyCredentials, their secrets included, before a change takes effect, one call at a time; it keeps them, as the server has them in memory only, and the application gives them to the option again when it restarts. For an error of save there is no change and the result is its StatusCode, Bad\_InternalError without one; the server does not log it. save does not call [Server.SetKeyCredential](#func-server-setkeycredential).
+
+A KeyCredential that CreateCredential added has no CredentialId and is not used before UpdateCredential; one given to the option may have none either. The secret is plain inside the encrypted channel: GetEncryptingKey (§8.6.6), which is optional, is not served, and UpdateCredential with a SecurityPolicyUri is Bad\_SecurityPolicyRejected. The CredentialId and the secret are UTF-8 without NUL, as the protocols need them.
+
+A connection that is open stays so after UpdateCredential and DeleteCredential, also when its transport reconnects; it needs the new KeyCredential when the PubSubConnection is opened the next time.
+
+With auditing on ([WithAuditing](#func-withauditing)) the calls, those that are refused included, report an AuditUpdateMethodEventType, KeyCredentialUpdatedAuditEventType (§8.6.9) or KeyCredentialDeletedAuditEventType (§8.6.10) event without the secret. They are for "Clients which are authorized to view such information": the option needs an AccessController that is an [EventAccessController](#type-eventaccesscontroller), which the [RBACAccessController](#type-rbacaccesscontroller) is.
 
 #### func WithMaxBrowseContinuationPoints
 
@@ -4354,6 +4395,24 @@ func WithPubSubAuthorizer(a PubSubAuthorizer) Option
 WithPubSubAuthorizer restricts the PubSub configuration methods. Without it every session the AccessController allows to call them (CheckCall) may call them, as with open62541; the RBACAccessController allows them to ConfigureAdmin only (the RolePermissions of AddConnection in the standard NodeSet, given to every configuration method).
 
 Whatever the authorizer, a session that configures a reader must be allowed to write its TargetVariables (CheckWrite and AccessLevel for the Value, CheckWrite and WriteMask for other Attributes), and one that adds published variables must be allowed to read them (CheckRead): Bad\_UserAccessDenied, Bad\_NotWritable otherwise. The runtime writes a target Attribute other than the Value only where its WriteMask allows it.
+
+#### func WithPubSubConfigurationProperties
+
+```go
+func WithPubSubConfigurationProperties(props ...*ua.KeyValuePair) Option
+```
+
+WithPubSubConfigurationProperties sets the ConfigurationProperties of the PubSub configuration: "additional properties for the PubSub configuration", whose meaning is that of transport protocol mappings or vendor-specific (Part 14 §6.2.12.4). They are in the PubSubConfiguration file, whose CloseAndUpdate merges others into them by key (§9.1.3.7.6). Those of a configuration [WithPubSubStore](#func-withpubsubstore) restores, none included, replace them. It needs [WithPubSub](#func-withpubsub).
+
+#### func WithPubSubDefaultSecurityKeyServices
+
+```go
+func WithPubSubDefaultSecurityKeyServices(services ...*ua.EndpointDescription) Option
+```
+
+WithPubSubDefaultSecurityKeyServices sets the DefaultSecurityKeyServices of the PubSub configuration: "The value is as default if not overwritten in the groups or DataSetReaders" (Part 14 §6.2.12.4). They are in the PubSubConfiguration file, whose CloseAndUpdate replaces them, and the caller of SetSecurityKeys for a group without SecurityKeyServices must be one of them ([Server.EnableSecurityKeyPush](#func-server-enablesecuritykeypush)). An sks.Puller pulls from them with [Server.PubSubDefaultSecurityKeyServices](#func-server-pubsubdefaultsecuritykeyservices). Those of a configuration [WithPubSubStore](#func-withpubsubstore) restores, none included, replace them.
+
+Each needs an ApplicationUri, the ApplicationType Server (pull) or Client (push), and the SecurityMode SignAndEncrypt (§6.2.5.4 Table 40). It needs [WithPubSub](#func-withpubsub).
 
 #### func WithPubSubStore
 
@@ -5938,7 +5997,7 @@ func (s *Server) EmitBaseEvent(nodeID *ua.NodeID, event *BaseEvent) error
 
 EmitBaseEvent emits a BaseEventType event to all event-monitored items watching nodeID. It applies each item's OfType check and full WhereClause before selecting fields.
 
-The event gets the fields of [BaseEvent](#type-baseevent) the application leaves unset. It goes to the items of nodeID only: an application whose events are to be "accessible subscribing to the Events of the Server Object" (Part 5 §8.3.2) uses [Server.ReportEvent](#func-server-reportevent), or emits the event at the Server Object too, then with an EventID of its own, the same at every node.
+The event gets the fields of [BaseEvent](#type-baseevent) the application leaves unset. It goes to the items of nodeID, and of the Views that have it and support Events if it is an Object used as EventNotifier (Part 3 §5.4): an application whose events are to be "accessible subscribing to the Events of the Server Object" (Part 5 §8.3.2) uses [Server.ReportEvent](#func-server-reportevent), or emits the event at the Server Object too, then with an EventID of its own, the same at every node.
 
 #### func (Server) EmitEvent
 
@@ -5946,7 +6005,7 @@ The event gets the fields of [BaseEvent](#type-baseevent) the application leaves
 func (s *Server) EmitEvent(nodeID *ua.NodeID, fields *ua.EventFieldList) error
 ```
 
-EmitEvent sends an event notification to all event items watching the given node; the items of its other Attributes get data changes only (Part 4 §7.25). The fields should contain the event fields matching the select clauses requested by clients.
+EmitEvent sends an event notification to all event items watching the given node or, if it is an Object used as EventNotifier, a View that has it and supports Events (Part 3 §5.4); the items of its other Attributes get data changes only (Part 4 §7.25). The fields should contain the event fields matching the select clauses requested by clients.
 
 #### func (Server) EnableAnnotations
 
@@ -6065,6 +6124,14 @@ A BrowseName without a namespace prefix is a name in the OPC UA namespace, 0, wh
 
 This is the primary public API for loading custom NodeSet data. Users do not need to import the schema package directly.
 
+#### func (Server) KeyCredentials
+
+```go
+func (s *Server) KeyCredentials(resourceURI string) []pubsub.KeyCredential
+```
+
+KeyCredentials returns the KeyCredentials of [WithKeyCredentials](#func-withkeycredentials) or [WithManagedKeyCredentials](#func-withmanagedkeycredentials) with a ResourceUri, with their secrets: the KeyCredentials of an sks.EndpointDialer.
+
 #### func (Server) Namespace
 
 ```go
@@ -6147,7 +6214,7 @@ PubSubComponentID returns the PubSub component of an object of the information m
 func (s *Server) PubSubDefaultSecurityKeyServices() []*ua.EndpointDescription
 ```
 
-PubSubDefaultSecurityKeyServices returns the DefaultSecurityKeyServices of the PubSub configuration: those of the groups and DataSetReaders that have no SecurityKeyServices (Part 14 §6.2.12.4). CloseAndUpdate sets them, and [WithPubSubStore](#func-withpubsubstore) keeps them. It is the DefaultSecurityKeyServices of an sks.Puller on the runtime of the server. The caller does not change the elements.
+PubSubDefaultSecurityKeyServices returns the DefaultSecurityKeyServices of the PubSub configuration: those of the groups and DataSetReaders that have no SecurityKeyServices (Part 14 §6.2.12.4). [WithPubSubDefaultSecurityKeyServices](#func-withpubsubdefaultsecuritykeyservices) and CloseAndUpdate set them, and [WithPubSubStore](#func-withpubsubstore) keeps them. It is the DefaultSecurityKeyServices of an sks.Puller on the runtime of the server. The caller does not change the elements.
 
 #### func (Server) PubSubNodeID
 
@@ -6377,6 +6444,14 @@ func (s *Server) SetHistorian(h HistoryProvider)
 
 SetHistorian attaches a HistoryProvider for HistoryRead support. Pass nil to disable historical access (HistoryRead returns BadHistoryOperationUnsupported). A provider that also implements [EventHistoryProvider](#type-eventhistoryprovider) keeps the event history of the HistoricalEventNodes ([Server.EnableEventHistory](#func-server-enableeventhistory)). The HistoryServerCapabilities report what the provider supports; their AggregateFunctions folder organizes the Aggregates of its processed reads (see [AggregateFunctionLister](#type-aggregatefunctionlister)).
 
+#### func (Server) SetKeyCredential
+
+```go
+func (s *Server) SetKeyCredential(name, credentialID, secret string) error
+```
+
+SetKeyCredential replaces the CredentialId and the secret of the KeyCredential of [WithKeyCredentials](#func-withkeycredentials) or [WithManagedKeyCredentials](#func-withmanagedkeycredentials) called name, as UpdateCredential does (OPC 10000-12 §8.6.7), but without the save function. A connection uses them when it is opened the next time. It returns Bad\_NotFound if there is no such KeyCredential and Bad\_InvalidArgument for an empty CredentialId.
+
 #### func (Server) SetNamespaceDefaults
 
 ```go
@@ -6463,7 +6538,7 @@ The opc.tcp endpoints come first, then the opc.wss and the opc.https ones.
 func (s *Server) UpdatePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfiguration2DataType, requireCompleteUpdate bool, refs []*ua.PubSubConfigurationRefDataType) (*PubSubConfigurationUpdate, ua.StatusCode)
 ```
 
-UpdatePubSubConfiguration applies cfg to the PubSub configuration of the server for the session of the Method call in ctx, as the CloseAndUpdate Method of PublishSubscribe.PubSubConfiguration (Part 14 §9.1.3.7.6) does with a file holding cfg: requireCompleteUpdate and refs have the meaning of its arguments of the same name.
+UpdatePubSubConfiguration applies cfg to the PubSub configuration of the server for the session of the Method call in ctx, as the CloseAndUpdate Method of PublishSubscribe.PubSubConfiguration (Part 14 §9.1.3.7.6) does with a file holding cfg: requireCompleteUpdate and refs have the meaning of its arguments of the same name. The SecurityKeyServices of cfg are not checked as those of a file are.
 
 It returns Bad\_NotSupported when the server has no PubSub information model ([WithPubSub](#func-withpubsub)), Bad\_NothingToDo without refs, and Bad\_TypeMismatch without cfg.
 
@@ -6734,10 +6809,12 @@ SessionService implements the Session Service Set.
 #### func (SessionService) ActivateSession
 
 ```go
-func (s *SessionService) ActivateSession(ctx context.Context, sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error)
+func (s *SessionService) ActivateSession(ctx context.Context, sc *uasc.SecureChannel, r ua.Request, reqID uint32) (resp ua.Response, err error)
 ```
 
 ActivateSession implements the OPC UA ActivateSession service. [https://reference.opcfoundation.org/Core/Part4/v105/docs/5.7.3](https://reference.opcfoundation.org/Core/Part4/v105/docs/5.7.3)
+
+With an error it may return a ServiceFault, which is the response then.
 
 #### func (SessionService) Cancel
 

@@ -33,6 +33,9 @@ type pubsubModel struct {
 	comps  map[pubsub.ComponentID]*psComp
 	byNode map[string]pubsub.ComponentID
 	file   *configFile // PublishSubscribe.PubSubConfiguration
+	// credentials is the KeyCredentialConfiguration folder, nil without
+	// KeyCredentials.
+	credentials *Node
 }
 
 // psComp is the representation of one component.
@@ -144,6 +147,9 @@ func (s *Server) buildPubSubModel() error {
 	}
 	m := &pubsubModel{s: s, rt: rt, ns: s.pubsubNamespace(), root: root, pdsDir: pdsDir,
 		comps: map[pubsub.ComponentID]*psComp{}, byNode: map[string]pubsub.ComponentID{}}
+	if err := m.buildKeyCredentials(); err != nil {
+		return err
+	}
 
 	state.mu.Lock()
 	state.val = m.stateValue(pubsub.Root)

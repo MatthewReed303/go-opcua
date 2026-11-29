@@ -411,6 +411,8 @@ This creates a server with:
 | `WithPushManagement(pm)` | ServerConfiguration push model ([Certificate Management](#certificate-management-push-model)) |
 | `WithPubSub(cfg, opts...)` | PubSub runtime with the PublishSubscribe information model ([PubSub](pubsub.md)) |
 | `Server.EnableSecurityKeyService(ks, opts...)`, `Server.EnableSecurityKeyPush(rings, opts...)` | Security Key Service of SecurityGroups and their folders, with `SKSKeyPusher(p)` its push targets too; target of the keys an SKS of the SecurityKeyServices pushes, those of the PubSub runtime of the server or of `SKSConfiguration(f)` ([PubSub security](pubsub.md#security)) |
+| `WithPubSubDefaultSecurityKeyServices(services...)`, `WithPubSubConfigurationProperties(props...)` | Top-level fields of the PubSub configuration ([PubSub](pubsub.md#the-pubsubconfiguration-file)) |
+| `WithKeyCredentials(creds...)`, `WithManagedKeyCredentials(save, creds...)`, `Server.KeyCredentials`, `Server.SetKeyCredential` | Credentials of the brokers of the PubSubConnections and of the SKS, by ResourceUri, with their KeyCredentialConfigurationType Objects; managed: with the Methods of the push model (OPC 10000-12 §8.6) ([Credentials of a broker](pubsub.md#credentials-of-a-broker)) |
 | `WithPubSubStore(st)` | Persist the PubSub configuration ([PubSub configuration persistence](#pubsub-configuration-persistence)) |
 
 The full list is in [API.md](../API.md#server-configuration-options).
@@ -923,8 +925,8 @@ changes of `NodeNameSpace` and `Node`, the node management services and a NodeSe
 import, not those of a `MapNamespace` or another `NameSpace`, nor the changes since an
 earlier run.
 
-A View whose EventNotifier has the SubscribeToEvents bit provides the events of
-`ReportEvent` and of conditions that occur in an Object of its content that is an
+A View whose EventNotifier has the SubscribeToEvents bit provides the events
+(`ReportEvent`, `EmitBaseEvent`, `EmitEvent`, conditions) that occur in an Object of its content that is an
 EventNotifier itself (§5.4), and the
 [model change and semantic change events](#model-change-and-semantic-change-events) in
 its context.
@@ -1286,7 +1288,7 @@ fields := &ua.EventFieldList{
         ua.MustVariant("Temperature exceeded 100°C"),
     },
 }
-s.EmitEvent(nodeID, fields) // to the event items of nodeID
+s.EmitEvent(nodeID, fields) // to the event items of nodeID and of its Views
 
 // BaseEventType-shaped event — applies each item's EventFilter SelectClauses / OfType
 err := s.EmitBaseEvent(nodeID, &server.BaseEvent{
@@ -1314,7 +1316,8 @@ SourceName are the application's. A `BaseEvent` without an EventID gets another 
 call of `EmitBaseEvent`: for one event at several nodes use `ReportEvent`, or set
 the EventID. "All Events of the Server shall be accessible subscribing to the
 Events of the Server Object" (Part 5 §8.3.2), which `EmitBaseEvent` on another
-node does not do.
+node does not do. Every one of them reports at the [Views](#views) of the node too;
+emitted at two nodes of a View, an event is reported there twice.
 
 **Notifiers.** A client subscribes to the events of an Object or View whose
 EventNotifier attribute has the SubscribeToEvents bit (Part 3 §5.5.1, §8.59).
@@ -1649,7 +1652,8 @@ behalf of a user.
 | Update | `*Historian` (Part 11) |
 |---|---|
 | UpdateData (§6.9.2) | Insert `Good` or `Bad_EntryExists`, Replace `Good` or `Bad_NoEntryExists`, Update `Good_EntryInserted` or `Good_EntryReplaced`; `Bad_OutOfRange` for a time older than all of a full history. A missing ServerTimestamp is the time of receipt |
-| Delete raw (§6.9.5.2) | The deleted values are modifications with the update type Delete; `Bad_NoData` when there is none. Deleting modified values is `Bad_HistoryOperationUnsupported` |
+| Delete raw (§6.9.5.2) | The deleted values are modifications with the update type Delete; `Bad_NoData` when there is none. |
+| Delete modified (§6.9.5.3) | Deletes the modifications of the values in the range and no raw value; `Bad_NoData` when there is none |
 | Delete at time (§6.9.6.2) | Deletes the raw values, the modifications and the Annotations of each time, `Bad_NoEntryExists` when there is none |
 
 ### Processed reads (Part 13 Aggregates)
@@ -1943,11 +1947,11 @@ the range the item reports `BadIndexRangeNoData` until it does.
 The server manages subscriptions with these services:
 - **CreateSubscription** / **ModifySubscription** — revise publishing interval; enforce `LifetimeCount >= 3 × MaxKeepAliveCount`
 - **CreateMonitoredItems** — client adds nodes (or event notifiers) to watch
-- **Publish** — notifications, keepalives, `MoreNotifications`, ACK / AvailableSequenceNumbers
+- **Publish** — notifications, keepalives, `MoreNotifications`, ACK / AvailableSequenceNumbers; the first message, a keep-alive if there is nothing to report, at the end of the first publishing interval; a keep-alive that is due without a Publish request answers the next one at once
 - **SetPublishingMode** — pause holds queues; resume delivers queued windows
 - **SetMonitoringMode** — Disabled / Sampling / Reporting per item
 - **Republish** / **TransferSubscriptions** — retransmission and ownership transfer, to a session of the same user ([Sessions and SecureChannels](security.md#sessions-and-securechannels-server)); `sendInitialValues` repeats the last value of every reporting data item without a queued one
-- **DeleteSubscriptions** — remove subscriptions; lifetime expiry also removes idle subs
+- **DeleteSubscriptions** — remove subscriptions; lifetime expiry also removes idle subs: after LifetimeCount publishing intervals without a Publish request and without a Service call of the session that names the subscription (Part 4 §5.14.1.1)
 
 ### Methods of the Server Object
 

@@ -93,8 +93,8 @@ behaviour you may notice, and the deviations of peers are in
   same ApplicationUri; adoption compares the PubSub properties of the
   endpoint's own reader, writer, groups and connections, not the rest of
   the server's PubSub configuration, and never adopts a configuration
-  with transport or broker settings, group or connection properties
-  or a PublishingOffset, which it cannot compare
+  with transport or broker settings, group or connection properties,
+  LocaleIds or a PublishingOffset, which it cannot compare
   ([docs/uafx.md](docs/uafx.md#persistence-of-the-connectionmanager)).
   Enable and Disable of a persisted
   component with the Methods of its Status Object are not persisted: after
@@ -113,11 +113,16 @@ behaviour you may notice, and the deviations of peers are in
   implements UAFX, so it is tested against go-opcua only (see [docs/uafx.md](docs/uafx.md#limits)).
 - Time-scheduled Ethernet (TSN) and AMQP over WebSockets.
 - The PubSubConfiguration file (Part 14 §9.1.3.7): CloseAndUpdate refuses
-  SubscribedDataSets, the RolePermissions and GroupProperties of a
-  SecurityGroup and the PushTargetProperties of a PubSubKeyPushTarget
-  (Bad_NotSupported). The ConfigurationVersion (§9.1.3.2, §9.1.3.7.6) does
+  SubscribedDataSets (Bad_NotSupported). The ConfigurationVersion (§9.1.3.2, §9.1.3.7.6) does
   not follow changes made on the runtime directly (`Server.PubSub()`) and the
   Methods of the Security Key Service.
+- The KeyCredentials of brokers and of the SKS (`server.WithKeyCredentials`, Part 14
+  §6.4.2.2, §6.2.5.4, Part 12 §8.6.5, v1.43.0) are those of the application, or with
+  `server.WithManagedKeyCredentials` those of the push model of Part 12 §8.6, without
+  GetEncryptingKey (§8.6.6): the secret of UpdateCredential is plain inside the
+  encrypted channel. There is no CredentialId Property, and a connection that is
+  open keeps its credentials after UpdateCredential and DeleteCredential. The queues
+  of Actions use those of their connection.
 - The push model of the Security Key Service (Part 14 §8.6, §8.7,
   `security.KeyPusher`, `server.SKSKeyPusher`, v1.43.0): the previous key is not pushed: SetSecurityKeys (§9.1.3.3) has no argument for
   it. A target (`EnableSecurityKeyPush`) has one KeyRing per SecurityGroupId:
@@ -139,8 +144,7 @@ behaviour you may notice, and the deviations of peers are in
   ones discarded too. A Subscriber that receives that bit fetches keys if its
   KeySource can (`sks.KeySource`), for DataSetMessages and Action messages;
   announcements, which have no MessageNonce check, do not make it. A SecurityGroup of a
-  restored configuration is gated after it until the next key change. The
-  SKS has no RolePermissions of a SecurityGroup (its Authorizer decides).
+  restored configuration is gated after it until the next key change.
 - The PubSub configuration of a server (`server.WithPubSub`, the configuration
   Methods and the PubSubConfiguration file) lives in memory unless
   `server.WithPubSubStore` persists it (Part 14 §9.1.2, `server/pubsubstore`,
@@ -218,9 +222,9 @@ behaviour you may notice, and the deviations of peers are in
   [docs/client-guide.md](docs/client-guide.md#session-keep-alive).
 - Issued tokens that expire (`AuthIssuedTokenSource`): the renewal, as the
   session keep-alive, runs only for a client that `Connect` connected. After a
-  server refused a token that an ECC policy protects, the session is renewed
-  only after a reconnect: the ephemeral key is spent and the refusal brings no
-  new one (OPC 10000-6 §6.8.2).
+  server refused a token that an ECC policy protects and returned no ephemeral
+  key with the refusal, the session is renewed only after a reconnect: its key
+  is spent (OPC 10000-6 §6.8.2; a go-opcua server returns one).
 - Model change events (`server`): only nodes with a NodeVersion Property are
   reported (Part 3 §9.32.2). `ImportNodeSetXML` reports
   nothing. A change of a Property with the SemanticChange bit by a
@@ -234,13 +238,11 @@ behaviour you may notice, and the deviations of peers are in
   it sees while it runs, not those of a `MapNamespace`, nor what changed since an
   earlier run. A Node that enters or leaves a View because of a Reference of another
   Node triggers no ModelChangeEvent (Part 3 §5.4 leaves it to the server).
-  `EmitBaseEvent` and `EmitEvent` report at one Node, not at the Views it is in.
 - Event filters (`server`): a select clause or operand with a path that no EventType
   declares is accepted and null, not Bad_NodeIdUnknown (Part 4 Table 145), because
   applications report events with fields of their own. An error in the WhereClause
-  does not refuse the item: the element is NULL. Strings are ordered by GreaterThan,
-  LessThan and Between, and a null typeDefinitionId in an operand is taken as
-  BaseEventType.
+  does not refuse the item: the element is NULL. A null typeDefinitionId in an
+  operand is taken as BaseEventType.
 - AddNodes (`server`): RolePermissions and AccessRestrictions are no
   NodeAttributes it takes: they are written with Write. Of the children of a type
   it adds those with the ModellingRule Mandatory only, at most 1000, and only in a
@@ -493,11 +495,14 @@ behaviour you may notice, and the deviations of peers are in
 - PubSub over AMQP has no ExactlyOnce: a WriterGroup, DataSetWriter or
   DataSetReader that asks for it is refused (docs/pubsub.md, OPC 10000-14
   Annex B.3.5).
-- UAFX structures in JSON and XML (`ua.EncodeJSON`, `ua.EncodeXML`): only those
-  without optional fields, unions and fields of an abstract DataType. The EncodingMask
-  and SwitchField (OPC 10000-6 §5.3.6, §5.3.7, §5.4.7, §5.4.8) are not written, and a pointer to a
-  built-in value is not decoded. A UAFX structure has no TypeId of its own there, as
-  that depends on the namespaces of the server.
+- The ConnectionManager does not map the NodeIds and QualifiedNames in the body of a
+  Structure without a registered Go type in the PubSub configuration of a set
+  (OPC 10000-81 §6.16.3.2), as it is not decoded.
+- UAFX structures in JSON and XML (`ua.EncodeJSON`, `ua.EncodeXML`): a field whose
+  DataType is abstract or that allows subtypes is written as the structure, without
+  the TypeId of an ExtensionObject (OPC 10000-6 §5.1.7), which depends on the
+  namespaces of the server; one of an abstract DataType is not decoded
+  (`ConnectionConfigurationSetConf`, `AutomationComponentConfigurationConf`).
 - PubSub NamespaceIndexes (Part 14 §6.2.3.2.2) are mapped by URI with
   `pubsub.WithNamespaceArray`, in UADP messages where the DataSetMetaData has
   Namespaces. Those in the body of a Structure without a registered Go type are
@@ -515,10 +520,7 @@ behaviour you may notice, and the deviations of peers are in
   translate a PriorityLabel (OPC 10000-14 §5.4.6.4).
 - PubSub TransportSettings: the standard types of docs/pubsub.md#transportsettings
   are supported, any other is refused, also a vendor type that decodes; an
-  application cannot add one. The ResourceUri and AuthenticationProfileUri (key
-  credentials) of the broker types are not looked up: the credentials are those
-  of `WithTransportConfig`, one set for a connection
-  (docs/pubsub.md#credentials-of-a-broker).
+  application cannot add one.
 - PubSub Actions over UDP: a host name in the ResponseAddress of a request
   (OPC 10000-14 §7.3.2.3) is refused, so that a request does not have the
   Responder look up names (docs/pubsub.md#actions).
