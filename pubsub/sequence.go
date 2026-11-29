@@ -3,6 +3,7 @@
 package pubsub
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/otfabric/go-opcua/pubsub/message"
@@ -18,18 +19,34 @@ const maxSequenceRecords = 4096
 type groupSequences struct {
 	nm     atomic.Uint32
 	nonces nonceCounter
+
+	// pubMu serialises the publish cycles, the last one of a group that was
+	// removed with those of the group that goes on with its numbers. The
+	// nonces are shared with the discovery announcements, which are sent
+	// from the receive loop, and the action responses; actMu serialises the
+	// encoding and sending of the action responses. The messages go out in
+	// the order of their numbers.
+	pubMu, actMu chanMutex
+}
+
+func newGroupSequences() *groupSequences {
+	s := &groupSequences{}
+	s.pubMu.init()
+	s.actMu.init()
+	return s
 }
 
 // next is the SequenceNumber of the next NetworkMessage.
 func (s *groupSequences) next() uint16 { return uint16(s.nm.Load()) }
 
-// nextAnnouncement is the SequenceNumber of the next discovery announcement of
-// a connection, "incremented by exactly one, for each discovery announcement"
-// (Part 14 §7.2.4.6.3 Table 168).
+// nextAnnouncement is the SequenceNumber of the next discovery announcement,
+// "incremented by exactly one, for each discovery announcement sent in the scope
+// of a PublisherId" (Part 14 §7.2.4.6.3 Table 168): the connections of a
+// PublisherId share it.
 func (c *connection) nextAnnouncement() uint16 { return uint16(c.annSeq.Add(1) - 1) }
 
-// sequenceKey identifies a DataSetWriter or a WriterGroup of a publisher to its
-// subscribers, whatever the configuration calls it. The MessageNonces of a
+// sequenceKey identifies a DataSetWriter or a WriterGroup of a publisher, or
+// without an url the publisher, to its subscribers, whatever the configuration calls it. The MessageNonces of a
 // group are numbered per key (Part 14 §7.2.4.4.3.2 Table 156), so that a group
 // of another SecurityGroup is another one.
 type sequenceKey struct {
@@ -56,10 +73,11 @@ type sequenceRecord struct {
 	n     uint64 // when it was kept
 	seq   uint32 // the next of a writer
 	group *groupSequences
+	ann   *atomic.Uint32 // the announcements of a PublisherId
 }
 
-// sequenceRecords are the sequence numbers of the writers and groups that were
-// removed, for those that are added again: a change of a configuration removes
+// sequenceRecords are the sequence numbers of the writers, groups and publishers
+// that were removed, for those that are added again: a change of a configuration removes
 // and adds components, and "every time a new message is sent the sequence
 // number is incremented by exactly one" (Part 14 §7.2.3). The rule for a
 // Publisher "not able to continue from the last used SequenceNumber" is for one
@@ -109,10 +127,40 @@ func (s *sequenceRecords) keepGroup(g *writerGroup) {
 	s.keep(g.sequenceKey(), sequenceRecord{group: g.seqs})
 }
 
+// announcementKey is the key of the announcements of the PublisherId of c.
+func (c *connection) announcementKey() sequenceKey {
+	var k sequenceKey
+	k.pub, k.pubType = publisherKey(c.pubID)
+	return k
+}
+
+// keepAnnouncements keeps the sequence number of the announcements of a
+// PublisherId whose last connection is removed. The connection is not in conns.
+func (s *sequenceRecords) keepAnnouncements(c *connection, conns []*connection) {
+	if !slices.ContainsFunc(conns, func(x *connection) bool { return x.annSeq == c.annSeq }) && c.annSeq.Load() != 0 {
+		s.keep(c.announcementKey(), sequenceRecord{ann: c.annSeq})
+	}
+}
+
+// takeAnnouncements returns the sequence number of the announcements of a new
+// connection.
+func (s *sequenceRecords) takeAnnouncements(c *connection, conns []*connection) *atomic.Uint32 {
+	k := c.announcementKey()
+	for _, x := range conns {
+		if x.announcementKey() == k {
+			return x.annSeq
+		}
+	}
+	if r := s.take(k); r.ann != nil {
+		return r.ann
+	}
+	return new(atomic.Uint32)
+}
+
 // takeGroup returns the sequence numbers a new group starts with.
 func (s *sequenceRecords) takeGroup(g *writerGroup) *groupSequences {
 	if r := s.take(g.sequenceKey()); r.group != nil {
 		return r.group
 	}
-	return &groupSequences{}
+	return newGroupSequences()
 }

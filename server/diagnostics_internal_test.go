@@ -112,8 +112,8 @@ func TestDiagnostics_SubCounters(t *testing.T) {
 	}}})
 	require.Equal(t, uint32(3), c.publishRequests.Load())
 	require.Equal(t, uint32(5), c.nextSeq.Load())
-	require.Equal(t, uint32(1), c.dataChanges.Load())
-	require.Equal(t, uint32(1), c.events.Load())
+	require.Equal(t, uint32(2), c.dataChanges.Load(), "one per element of monitoredItems (Part 5 §12.15)")
+	require.Equal(t, uint32(3), c.events.Load(), "one per event")
 	require.Equal(t, uint32(5), c.notifications.Load())
 
 	var nilDiag *serverDiagnostics
@@ -198,7 +198,7 @@ func TestDiagnostics_Access(t *testing.T) {
 	// Browsing SessionsDiagnosticsSummary hides the objects of other sessions.
 	visible := func(sess *session) []*ua.ReferenceDescription {
 		svc := &ViewService{srv: s}
-		_, refs := svc.page(nil, nil, sess, browseContinuation{refs: []*ua.ReferenceDescription{
+		_, refs := svc.page(nil, nil, sess, nil, browseContinuation{refs: []*ua.ReferenceDescription{
 			{NodeID: ua.NewExpandedNodeID(obj, "", 0)},
 			{NodeID: ua.NewExpandedNodeID(other.ID, "", 0)},
 			{NodeID: ua.NewExpandedNodeID(ua.NewNumericNodeID(0, 1), "", 0)},

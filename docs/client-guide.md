@@ -796,11 +796,13 @@ The browse helpers return a Bad StatusCode of the BrowseResult as the error (a `
 A reference whose NodeID or TypeDefinition has the NamespaceURI of a namespace
 of `Client.Namespaces` is returned with the index of that namespace and without
 the URI ("the NamespaceIndex inside the NodeId shall be ignored", Part 6
-§5.2.2.10), and so are the targets of TranslateBrowsePathsToNodeIDs. This takes
+§5.2.2.10), and so are the targets of TranslateBrowsePathsToNodeIDs and the Nodes
+of QueryFirst and QueryNext. This takes
 no request: after a change of the server's NamespaceArray call
 `Client.UpdateNamespaces`. An id with another URI or of another server
 (ServerIndex) is returned as the server sent it, and `Walk` and
-`BrowseWithDepth` do not descend into it.
+`BrowseWithDepth` do not descend into it. `Node.ReferencedNodes` leaves it out, for
+a `Node` is one of the connected server, and `Node.TypeDefinition` is nil for it.
 
 ### Low-Level Browse
 
@@ -1742,7 +1744,7 @@ if required {
 }
 
 // Or one trusted certificate at a time, without a transaction in progress
-// (Part 12 §7.8.2.6, §7.8.2.7). Issuer certificates go with WriteTrustList.
+// (Part 12 §7.8.2.6, §7.8.2.7). CA certificates go with WriteTrustList.
 _ = g.AddCertificate(ctx, peerCert, true)
 _ = g.ApplyChanges(ctx)
 _ = g.RemoveCertificate(ctx, gds.Thumbprint(oldCert), true)
@@ -1803,7 +1805,7 @@ for _, cg := range groups {
 _ = g.ResetToServerDefaults(ctx)
 
 // The trust lists of the DefaultUserTokenGroup and the DefaultHttpsGroup.
-_ = g.WithTrustList(gds.UserTokenTrustList).AddCertificate(ctx, userCA, true)
+_ = g.WithTrustList(gds.UserTokenTrustList).AddCertificate(ctx, userCert, true)
 _ = g.ApplyChanges(ctx)
 
 // A new key with its certificate as PKCS #12; the server knows the password.

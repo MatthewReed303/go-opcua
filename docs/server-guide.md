@@ -14,7 +14,7 @@
 | **Secure Channel** | OpenSecureChannel, CloseSecureChannel | Implemented (handled in `uasc` layer) |
 | **Session** | CreateSession, ActivateSession, CloseSession, Cancel | Fully implemented |
 | **Node Management** | AddNodes, DeleteNodes, AddReferences, DeleteReferences | Fully implemented |
-| **View** | Browse, BrowseNext, TranslateBrowsePathsToNodeIDs, RegisterNodes, UnregisterNodes | Fully implemented. A browse path has all its targets, at most 1000 |
+| **View** | Browse, BrowseNext, TranslateBrowsePathsToNodeIDs, RegisterNodes, UnregisterNodes | Fully implemented, also in a [View](#views). A browse path has all its targets, at most 1000 |
 | **Attribute** | Read, Write | Fully implemented (IndexRange / NumericRange, `TimestampsToReturn`, value-only Write; the server stamps the SourceTimestamp of a written value with the time it received it, Part 4 §7.11.3; Read, sampling and the PubSub publisher stamp the ServerTimestamp, §7.11.4) |
 | | HistoryRead | Via pluggable `HistoryProvider` (`SetHistorian`); default `*Historian` supports raw, modified, at-time, processed aggregates and events (`ReadEventDetails`) |
 | | HistoryUpdate | Via optional historian interfaces (`HistoryDataUpdater`, `EventHistoryUpdater`, deleters); default `*Historian` supports UpdateData, raw/at-time deletes, UpdateEventDetails and DeleteEventDetails |
@@ -231,7 +231,10 @@ registration, for the end of one and for a request that failed, with the
 Server URI, the Server names, the Discovery URLs and isOnline.
 
 The server does not know what the methods of an application change (Part 4
-§6.5.9): their handlers report with `Server.ReportAuditEvent`.
+§6.5.9): register them with `Server.RegisterAuditedMethod`, which reports an
+AuditUpdateMethodEventType event for each call, or report an event of your own
+with `Server.ReportAuditEvent` in the handler and with
+`Server.AuditRefusedCalls` for the calls that do not reach it.
 
 ### Method audit events
 
@@ -241,7 +244,18 @@ AuditUpdateMethodEventType when auditing is on:
 | Methods | SourceName | SourceNode |
 |---------|------------|------------|
 | conditions (AuditCondition…EventType, Part 9 §5.10) | `Method/` and the name of the method (Part 9 §5.10.2) | the ConditionId |
-| RoleSet and roles (RoleMappingRuleChangedAuditEventType, AuditUpdateMethodEventType), Reset of alarm metrics, the GDS Directory | `Attribute/Call` (Part 5 §6.4.27) | the object of the method |
+| RoleSet and roles (RoleMappingRuleChangedAuditEventType, AuditUpdateMethodEventType), certificate management and TrustLists (Part 12 §7.8.2.12, §7.10.26), Reset of alarm metrics, the GDS Directory | `Attribute/Call` (Part 5 §6.4.27) | the object of the method |
+| RequestServerStateChange, the PubSub configuration Methods with ReserveIds and CloseAndUpdate of its file, the SecurityGroups and push targets of an SKS, SetSecurityKeys, the directories of a FileDirectory (AuditUpdateMethodEventType) | `Attribute/Call` | the object of the method |
+
+A call that the Call service refuses before the method runs (the
+`AccessController`, the AccessRestrictions, a `Guard`, the number or type of
+the arguments) is reported too: "for both successful and failed service
+invocations" (Part 4 §6.5.9). No event has a secret: the PrivateKey of
+UpdateCertificate, the password of StartNewKeyPairRequest, the keys of
+SetSecurityKeys and a PubSub argument with a property whose name contains
+"password" or "secret" are null, and so are all the arguments of a refused
+call in which one of the first three may be anywhere. CreateSigningRequest and
+the FileType Methods (Open, Read, Write, Close) report none.
 
 MethodId and the Message name the method. A change the application or the
 server makes without a call (`Condition.Enable`, an acknowledgement by
@@ -654,6 +668,11 @@ go func() {
 
 **Best for:** IoT, sensor data, edge devices, minimal overhead.
 
+The Objects node of either namespace has the NamespaceUri as its BrowseName, in
+the namespace itself: `2:http://example.com/sensors` for namespace 2. The keys of
+a `MapNamespace` are in its namespace as well (`2:temperature`), and a browse path
+leads to them and through them.
+
 ### Choosing Between Them
 
 | Feature | NodeNameSpace | MapNamespace |
@@ -797,9 +816,44 @@ answers them with `Bad_ServiceUnsupported`. Turn them on with
   references cannot be changed (adding a node below the Objects folder is
   allowed).
 
+A Node of any NodeClass is added with the NodeAttributes it specifies (Part 4
+§7.24) and the defaults for the others, below its parent by a ReferenceType of any
+namespace and with its TypeDefinition. Attributes that do not belong to the
+NodeClass are `Bad_NodeAttributesInvalid`, a ReferenceType that is abstract or not
+hierarchical `Bad_ReferenceNotAllowed`, and a TypeDefinition of another NodeClass
+`Bad_TypeDefinitionInvalid` (§5.8.2.4).
+
+AddReferences takes a target on another server, by the TargetServerUri or a
+ServerIndex (§5.8.3). The server adds the URI to its ServerArray, at most 1000 of
+them, and answers Browse with what the request said of the target. Its NodeId has
+to have the NamespaceUri. DeleteReferences deletes such a Reference here, not its
+other end.
+
 A refused operation answers `Bad_UserAccessDenied`. With the
 `DefaultAccessController`, enabling node management lets every session
 change the application's namespaces.
+
+---
+
+### Views
+
+A View (Part 3 §5.4) is a Node of the NodeClass View, below the Views Folder: from a
+NodeSet, from AddNodes or of the application. Its Nodes are those that forward
+hierarchical References lead to from it, the Server Object excepted. A Browse or
+a Query with its NodeId as the view returns only the References between its Nodes
+and the Nodes of it (Part 4 §5.9.2.2, B.2.2), and the filter operator InView tests for
+them (§7.7.3):
+
+| Request | Result |
+|---|---|
+| a NodeId that is no View | `Bad_ViewIdUnknown` |
+| a Node that is not in the View | `Bad_NodeNotInView` |
+| a viewVersion other than the ViewVersion Property of the View | `Bad_ViewVersionInvalid` |
+| a timestamp with a View (with a null view it is ignored) | `Bad_ViewTimestampInvalid` |
+| both | `Bad_ViewParameterMismatch` |
+
+The View is computed for each request, from its Nodes of that time. A BrowseNext
+of a Node that left it is `Bad_NodeNotInView`.
 
 ---
 
@@ -1150,7 +1204,7 @@ fields := &ua.EventFieldList{
         ua.MustVariant("Temperature exceeded 100°C"),
     },
 }
-s.EmitEvent(nodeID, fields)
+s.EmitEvent(nodeID, fields) // to the event items of nodeID
 
 // BaseEventType-shaped event — applies each item's EventFilter SelectClauses / OfType
 err := s.EmitBaseEvent(nodeID, &server.BaseEvent{
@@ -1405,7 +1459,7 @@ also sets Server/Auditing) every call of a condition method reports an
 AuditConditionEventType subtype (Enable, Comment, Acknowledge, Confirm,
 Respond, Shelving, Suppression, OutOfService, Silence, Reset; the target of
 the AlwaysGeneratesEvent reference of the Method), also for a call the Method
-refuses, with ActionTimeStamp, Status, ServerId, ClientAuditEntryId (the
+or the Call service refuses, with ActionTimeStamp, Status, ServerId, ClientAuditEntryId (the
 request header's AuditEntryId), ClientUserId, MethodId, StatusCodeId,
 InputArguments and OutputArguments. An access controller that implements
 `EventAccessController` decides who receives them: the
@@ -1476,9 +1530,18 @@ h.RecordValue(nodeID, dv)
 
 Clients then call HistoryRead / HistoryUpdate against the provider. Default `*Historian`
 supports raw, modified, at-time, and processed reads with the Part 13 Aggregates (see
-below), plus UpdateData and raw/at-time deletes. Continuations are session-bound (30s TTL, max 100).
-`returnBounds` is accepted but bounding/interpolation is not implemented. Without
-`SetHistorian`, HistoryRead reports unsupported / non-historized.
+below), plus UpdateData and raw/at-time deletes. Continuation points belong to a session
+(at most 100). Without `SetHistorian`, HistoryRead reports unsupported / non-historized.
+
+| Read | `*Historian` (Part 11) |
+|---|---|
+| Raw (§6.5.3.2) | The time domain needs two of startTime, endTime and numValuesPerNode (`Bad_HistoryOperationInvalid` otherwise). endTime before startTime, or endTime and a count alone, read backwards; equal times read the value of that time. At most numValuesPerNode values, with a continuation point when there are more; `returnBounds` returns the Bounding Values of §4.6 (Table 1), `Bad_BoundNotFound` for one that is not found. The most recent value of a timestamp, with the ExtraData bit when it hides others. `Good_NoData` without values |
+| Modified (§6.5.3.3) | The same time domain and continuation points, ordered by SourceTimestamp; the value of an INSERT is the new one, of the others the one that was changed. `returnBounds` is `Bad_InvalidArgument` |
+| At time (§6.5.5) | The raw value at the time, or the value Interpolated with the AggregateConfiguration of the node (Simple Bounding Values with useSimpleBounds), see `aggregate.ValuesAt` |
+| Processed (§6.5.4) | See below |
+
+TimestampsToReturn Neither is `Bad_TimestampsToReturnInvalid` (§4.5), and an indexRange
+`Bad_NotSupported` (§6.4), for every `HistoryProvider`.
 
 ### Processed reads (Part 13 Aggregates)
 
@@ -1508,13 +1571,17 @@ result is `Bad_AggregateListMismatch` otherwise) and source timestamps:
 TimestampsToReturn Server or Neither is `Bad_TimestampsToReturnInvalid`
 (Part 13 §5.4.3.1); Both is accepted.
 
+A response has at most 10000 intervals of a node; a longer read (up to
+`aggregate.MaxIntervals`) goes on with a continuation point (Part 11 §6.5.4.2, §6.3).
+
 A custom `HistoryProvider` gets the Aggregates for free: when it does not implement
 `ProcessedHistoryReader`, the server reads its raw values with `ReadRaw` from one
 ProcessingInterval before the first interval to one after the last (Part 13 §3.1.8:
 the search for bounding values covers at least a ProcessingInterval), follows its
 continuation points, and calculates. Implement `AggregateConfigProvider` to give the
 configuration of each Variable. A provider that implements `ProcessedHistoryReader`
-calculates the Aggregates itself; with `AggregateFunctionLister` it lists them in
+calculates the Aggregates itself, and what it returns goes into one response unless it
+is a `ProcessedIntervalReader`; with `AggregateFunctionLister` it lists them in
 the AggregateFunctions folder of the HistoryServerCapabilities, which otherwise
 lists `aggregate.Functions()` for a provider without `ProcessedHistoryReader` and
 nothing for one with it. The package can also be used directly:
@@ -1604,15 +1671,16 @@ _ = s.EmitBaseEvent(pumpID, &server.BaseEvent{ /* ... */ })
   reported on the Server object.
 - `EventHistoryOptions.Filter` is the HistoricalEventFilter Property (Part 11
   §5.4.2): its WhereClause selects the events stored, its SelectClauses the fields
-  (EventId, EventType, Time and ReceiveTime always). Clients reading a field that is
+  (EventId, EventType, SourceNode, Time and ReceiveTime always). Clients reading a field that is
   not stored get `Bad_NoData` for it. Without a filter whole events are stored.
 - Reads follow Part 11 §6.5.2: the time range and its direction, `NumValuesPerNode`
   counting the events the WhereClause passes, session-bound continuation points that
   resume after the last event returned (events added meanwhile appear in later pages,
   none repeats), `Good_NoData`, and service results `Bad_HistoryOperationInvalid`
   (fewer than two of NumValuesPerNode / StartTime / EndTime) and
-  `Bad_EventFilterInvalid`. Audit events go only to the sessions an
-  `EventAccessController` allows.
+  `Bad_EventFilterInvalid`. A session reads the events it may receive live: those
+  an `EventSourceAccessController` (the `RBACAccessController` is one) allows by
+  EventType and SourceNode, and audit events only with the `EventAccessController`.
 - Updates match events by EventId (Part 11 §6.9.4, §6.9.7). Insert and Update need
   EventType and Time selected, Replace EventId; the WhereClause must be empty.
 - `RecordEvent(notifier, server.NewHistoricalEvent(ev))` seeds a history directly.
@@ -2038,8 +2106,8 @@ srv, _ := server.New(
 |-----------|--------|
 | Validation | New channels and sessions, and every renewal of a SecurityToken (Part 4 §6.1.7), validate the client application certificate against the trust list (Part 4 §6.1.3): a complete chain with a trusted certificate, issuer certificates as intermediates, and the current CRL of every CA of the chain unless `WithTrustListValidation` suppresses an unknown status; a revoked certificate is never accepted. The client is told `Bad_SecurityChecksFailed`, the audit events have the detail ([security guide](security.md#validating-client-certificates-server)). The other groups validate the same way, with `HTTPSTrustListValidation`, `UserTokenTrustListValidation` and `CertificateGroup.TrustListValidation`. It replaces `WithClientTrustList` and `WithClientCertificateTrustList` (`New` refuses both) |
 | Trust list input | CloseAndUpdate decodes the TrustListDataType exactly; every certificate and CRL must parse, a CRL must be signed by a CA of the lists; at most 1024 entries and `MaxTrustListSize` bytes (default 1 MiB; `Bad_RequestTooLarge` beyond, a Write beyond it is `Bad_EncodingLimitsExceeded`). In a group of application instance certificates every certificate has to pass the validation of Part 4 §6.1.3 with the new list, ignoring the errors that may be suppressed; the issuer certificates need not be trusted. A list without the CRLs of its CAs is accepted ("All suppressible errors shall be ignored", Part 12 §7.8.2.5) and refuses their clients once applied, the manager too. `Server.SetGroupTrustList` replaces a list from the application, for one pulled from a GDS |
-| AddCertificate, RemoveCertificate | AddCertificate adds one trusted certificate, validated as CloseAndUpdate does; `Bad_CertificateInvalid` with IsTrustedCertificate FALSE ("issuer Certificates cannot be added with this Method", Part 12 §7.8.2.6). RemoveCertificate is `Bad_CertificateChainIncomplete` for a CA certificate that another certificate of the list needs (§7.8.2.7). Both are `Bad_TransactionPending` while a transaction is in progress, also one of the session itself, and `Bad_InvalidState` while the TrustList is open |
-| Transactions | AddCertificate, RemoveCertificate, CloseAndUpdate and UpdateCertificate collect their changes in a transaction of the calling session (Part 12 §7.10.2); they take effect at ApplyChanges, CancelChanges drops them, another session gets `Bad_TransactionPending` for a change and `Bad_SessionIdInvalid` for ApplyChanges and CancelChanges (§7.10.9, §7.10.11). Without an active transaction ApplyChanges and CancelChanges are `Bad_NothingToDo`, and ApplyChanges is `Bad_InvalidState` while a TrustList is open for writing: nothing is applied, and it can be called again once the TrustList is closed (§7.10.9). The end of the session cancels its transaction at once and discards the pending changes (§7.10.2, §7.10.9), with the handles of its TrustList files and what they hold without CloseAndUpdate. ApplyChanges validates an application instance certificate again when the trust list of its group changed after UpdateCertificate (the status is that of UpdateCertificate, with the certificate in the TransactionDiagnostics). An ApplyChanges that fails (such a certificate, one to delete that is in use, a `Store` that cannot write) applies nothing and discards the transaction: "If any errors are found then all changes are discarded" (§7.10.2). `ApplyImmediately` applies every change when its method returns |
+| AddCertificate, RemoveCertificate | AddCertificate adds one trusted certificate, validated as CloseAndUpdate does; `Bad_CertificateInvalid` with IsTrustedCertificate FALSE ("issuer Certificates cannot be added with this Method", Part 12 §7.8.2.6) and for a CA certificate, which is written with its CRLs; a self-signed certificate with the cA flag and an ApplicationUri is an application instance certificate (Part 6 §6.2.2). RemoveCertificate is `Bad_CertificateChainIncomplete` for a CA certificate that another certificate of the list needs (§7.8.2.7). Both are `Bad_TransactionPending` while a transaction is in progress, also one of the session itself, and `Bad_InvalidState` while the TrustList is open |
+| Transactions | Open of a TrustList for writing starts the transaction of the session, also without a CloseAndUpdate, and is `Bad_TransactionPending` during that of another session (Part 12 §7.8.2.2). AddCertificate, RemoveCertificate, CloseAndUpdate and UpdateCertificate collect their changes in a transaction of the calling session (Part 12 §7.10.2); they take effect at ApplyChanges, CancelChanges drops them, another session gets `Bad_TransactionPending` for a change and `Bad_SessionIdInvalid` for ApplyChanges and CancelChanges (§7.10.9, §7.10.11). Without an active transaction ApplyChanges and CancelChanges are `Bad_NothingToDo`, and ApplyChanges is `Bad_InvalidState` while a TrustList is open for writing: nothing is applied, and it can be called again once the TrustList is closed (§7.10.9). The end of the session cancels its transaction at once and discards the pending changes (§7.10.2, §7.10.9), with the handles of its TrustList files and what they hold without CloseAndUpdate. ApplyChanges validates an application instance certificate again when the trust list of its group changed after UpdateCertificate (the status is that of UpdateCertificate, with the certificate in the TransactionDiagnostics). An ApplyChanges that fails (such a certificate, one to delete that is in use, a `Store` that cannot write) applies nothing and discards the transaction: "If any errors are found then all changes are discarded" (§7.10.2). `ApplyImmediately` applies every change when its method returns |
 | UpdateCertificate | Replaces the certificate of its group and type: an application instance certificate (RSA, ECDSA on NIST and Brainpool curves, Ed25519, Ed448) or the HTTPS certificate of the DefaultHttpsGroup. The key is the one of the last CreateSigningRequest or CreateSelfSignedCertificate, the current key, or a `PEM` or `PFX` (PKCS #12, password from `PFXPassword`; a wrong one is `Bad_NotSupported`) private key. An application instance certificate, of a group of the application too, must carry the server's ApplicationUri and is validated with the trust list of its group, that of the transaction if it has one (Part 12 §7.10.5, Part 4 §6.1.3): its issuers must be in the list (`Bad_CertificateChainIncomplete`), the certificate or one of them, a self-signed certificate itself, must be trusted (`Bad_CertificateUntrusted`) and none revoked (`Bad_CertificateRevoked`, `Bad_CertificateIssuerRevoked`); the errors that may be suppressed, the validity period among them, are ignored and the IssuerCertificates argument is not looked at. Add the CA to the trust list first. A certificate of another type must be valid now and issued by one of the issuer certificates when they are given |
 | After ApplyChanges | New channels and the endpoints use the new certificate, new TLS handshakes the new HTTPS certificate; channels and connections already open keep theirs and keep working. A channel whose client certificate the new application trust list does not accept is closed once its requests, ApplyChanges among them, are answered (Part 12 §7.10.9; ResetToServerDefaults does the same); its session can be activated again on a channel that is accepted. A session whose X.509 user certificate a changed user trust list does not accept is closed with its subscriptions, and so is one of opc.https or opcua+uajson whose application certificate is not accepted |
 | CreateSigningRequest | PKCS #10 for the current key or, with `regeneratePrivateKey`, a new key of the certificate type: RSA (2048, 3072 or 4096 bits), ECDSA P-256 / P-384, brainpoolP256r1 / brainpoolP384r1, Ed25519 or Ed448 (nonce of at least 32 bytes) |
@@ -2285,7 +2353,18 @@ StaticStringNodeIdPattern (empty: the server promises no static node),
 and ModelVersion, DefaultRolePermissions, DefaultUserRolePermissions and
 DefaultAccessRestrictions where they have a value. A `MapNamespace` has no
 NamespaceMetadata Object ("Clients should not assume that all namespaces
-provided by a Server are present in this list", Part 5 §6.3.14).
+provided by a Server are present in this list", Part 5 §6.3.14), and
+`SetNamespaceDefaults` refuses defaults for it.
+
+A namespace with a Variable whose AccessLevelEx has the Constant bit (Part 3
+§8.58, set by the application with `SetAttribute` of AccessLevelEx or by the
+AccessLevel of a NodeSet, Part 6 §F.8) has a ConfigurationVersion: the
+VersionTime of `Start`, changed by each change of the Value of such a
+Variable (a Write, `Node.SetAttribute`, or a data source that announces it
+with `Server.ChangeNotification`). The server also serves the NonVolatile bit
+as the application or the NodeSet states it, without persisting the Value
+itself, and refuses a Write of a subtype of the DataType of a Variable with
+the NoSubDataTypes bit (`Bad_TypeMismatch`).
 
 The defaults apply to the nodes of the namespace that have no
 RolePermissions or AccessRestrictions of their own (Part 3 §4.9.3,
@@ -2317,10 +2396,15 @@ shall only be readable by administrators" (Part 3 §5.2.9): under the
 `RBACAccessController` only ConfigureAdmin and SecurityAdmin read it;
 DefaultUserRolePermissions is reduced to the roles of the session. The
 NamespaceMetadata Objects the server creates are not subject to the
-defaults of their namespace. Reading the RolePermissions,
-UserRolePermissions or AccessRestrictions Attribute of a node without its
-own answers as before; the defaults are read from the NamespaceMetadata
-Object.
+defaults of their namespace. A node without its own RolePermissions or
+AccessRestrictions does not have these optional Attributes, nor
+UserRolePermissions (`Bad_AttributeIdInvalid`); the defaults are read from
+the NamespaceMetadata Object. A node whose WriteMask has the RolePermissions
+bit has them all the same: RolePermissions is an empty array then, and
+UserRolePermissions the DefaultUserRolePermissions of the namespace (Part 3
+§5.2.9). `Node.SetAttribute` of RolePermissions, and a client's Write of it,
+set the RolePermissions of the node that the `RBACAccessController` applies;
+an empty array removes them.
 
 ### Role management (RoleSet, OPC 10000-18)
 

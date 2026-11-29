@@ -232,9 +232,16 @@ func (s *Server) EnableSecurityKeyPush(rings *pubsubsec.KeyRings, opts ...SKSOpt
 	if o.config == nil && s.cfg.pubsub != nil {
 		o.config, o.defaults = s.pubsubConfiguration, s.PubSubDefaultSecurityKeyServices
 	}
-	s.RegisterSerialMethod(ua.NewNumericNodeID(0, id.PublishSubscribe), ua.NewNumericNodeID(0, id.PublishSubscribeSetSecurityKeys),
+	method := ua.NewNumericNodeID(0, id.PublishSubscribeSetSecurityKeys)
+	s.RegisterAuditedMethod(ua.NewNumericNodeID(0, id.PublishSubscribe), method,
 		func(ctx context.Context, _, _ *ua.NodeID, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
 			return setSecurityKeys(ctx, rings, &o, args)
+		}, func(args []*ua.Variant) []*ua.Variant {
+			if validateMethodInputs(s, method, args) != nil {
+				return withoutArguments(args) // any of them may be a key
+			}
+			args[3], args[4] = ua.MustVariant(nil), ua.MustVariant(nil) // CurrentKey and FutureKeys
+			return args
 		})
 	return nil
 }
@@ -785,7 +792,7 @@ func (h *SecurityKeyService) removeObject(n *Node) {
 		if ref == nil || ref.NodeID == nil || ref.ReferenceTypeID == nil {
 			continue
 		}
-		switch t := ref.ReferenceTypeID.IntID(); {
+		switch t := standardID(ref.ReferenceTypeID); {
 		case ref.IsForward && t == id.HasProperty:
 			_ = h.ns.DeleteNode(ref.NodeID.NodeID)
 		case !ref.IsForward && (t == id.HasComponent || t == id.Organizes):
@@ -812,7 +819,7 @@ func (h *SecurityKeyService) modifyGroupNode(securityGroupID string) {
 	parent := h.folderLocked(cfg.SecurityGroupFolder)
 	var props []*ua.NodeID
 	for _, ref := range g.refsSnapshot() {
-		switch t := ref.ReferenceTypeID.IntID(); {
+		switch t := standardID(ref.ReferenceTypeID); {
 		case ref.IsForward && t == id.HasProperty:
 			props = append(props, ref.NodeID.NodeID)
 		case !ref.IsForward && t == id.HasComponent && !ref.NodeID.NodeID.Equal(parent.ID()):

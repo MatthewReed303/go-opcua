@@ -176,12 +176,17 @@ func TestHistoryReadProcessed(t *testing.T) {
 		svc := &AttributeService{srv: newTestServer()}
 		svc.srv.SetHistorian(&rawProvider{values: ramp(4)})
 		for ttr, want := range map[ua.TimestampsToReturn]ua.StatusCode{
-			ua.TimestampsToReturnSource:  ua.StatusOK,
-			ua.TimestampsToReturnBoth:    ua.StatusOK,
-			ua.TimestampsToReturnServer:  ua.StatusBadTimestampsToReturnInvalid,
-			ua.TimestampsToReturnNeither: ua.StatusBadTimestampsToReturnInvalid,
+			ua.TimestampsToReturnSource: ua.StatusOK,
+			ua.TimestampsToReturnBoth:   ua.StatusOK,
+			ua.TimestampsToReturnServer: ua.StatusBadTimestampsToReturnInvalid,
 		} {
 			resp := historyReadProcessed(t, svc, ttr, details(id.AggregateFunctionAverage), a)
+			if ttr == ua.TimestampsToReturnNeither {
+				// Of no HistoryRead (Part 4 §5.11.3.2).
+				require.Equal(t, want, resp.ResponseHeader.ServiceResult)
+				require.Empty(t, resp.Results)
+				continue
+			}
 			require.Equal(t, want, resp.Results[0].StatusCode, ttr)
 		}
 	})
@@ -189,10 +194,10 @@ func TestHistoryReadProcessed(t *testing.T) {
 	t.Run("nil details", func(t *testing.T) {
 		svc := &AttributeService{srv: newTestServer()}
 		svc.srv.SetHistorian(NewHistorian())
-		res, err := svc.dispatchHistoryRead(NewHistorian(), &ua.HistoryReadRequest{}, 0, (*ua.ReadProcessedDetails)(nil), a, nil)
+		res, err := svc.dispatchHistoryRead(NewHistorian(), (*ua.ReadProcessedDetails)(nil), a, nil)
 		require.NoError(t, err)
 		require.Equal(t, ua.StatusBadHistoryOperationInvalid, res.StatusCode)
-		res, err = svc.dispatchHistoryRead(NewHistorian(), &ua.HistoryReadRequest{TimestampsToReturn: ua.TimestampsToReturnSource}, 0, *details(id.AggregateFunctionCount), a, nil)
+		res, _, err = readProcessed(NewHistorian(), details(id.AggregateFunctionCount), a, ua.NewNumericNodeID(0, id.AggregateFunctionCount), ua.TimestampsToReturnSource, 0, maxProcessedIntervals)
 		require.NoError(t, err)
 		require.Equal(t, ua.StatusBadHistoryOperationUnsupported, res.StatusCode)
 	})

@@ -95,6 +95,9 @@ type Server struct {
 
 	// methods stores registered server-side method handlers keyed by "objectID\x00methodID".
 	methods map[string]MethodHandler
+	// refusedCalls are the reports of the audit events of refused calls,
+	// by the key of methods (AuditRefusedCalls).
+	refusedCalls map[string]RefusedCallReport
 	// files are the FileObjects, whose handles end with their session.
 	files fileRegistry
 	// guards are the Guards of AddGuard: a slice AddGuard replaces, never
@@ -152,6 +155,11 @@ type Server struct {
 	reverseConnects []*ReverseConnect
 	rcCtx           context.Context
 	rcClosed        bool
+	// remoteServers are the URIs of the server table after that of this
+	// server (serverIndex).
+	remoteServersMu sync.Mutex
+	remoteServers   []string
+
 	// disc holds the discovery state: registered servers, the mDNS node and
 	// the registration loops towards other discovery servers.
 	disc *discoveryManager
@@ -407,15 +415,16 @@ func New(opts ...Option) (*Server, error) {
 	}
 
 	s := &Server{
-		url:        listenURL,
-		cfg:        cfg,
-		cb:         newServerChannelBroker(cfg, listenURL),
-		sb:         newSessionBroker(cfg.logger),
-		handlers:   make(map[uint16]Handler),
-		methods:    make(map[string]MethodHandler),
-		eventItems: newEventItemRegistry(),
-		alarms:     newAlarmManager(),
-		historyCPs: newHistoryCPRegistry(nil),
+		url:          listenURL,
+		cfg:          cfg,
+		cb:           newServerChannelBroker(cfg, listenURL),
+		sb:           newSessionBroker(cfg.logger),
+		handlers:     make(map[uint16]Handler),
+		methods:      make(map[string]MethodHandler),
+		refusedCalls: make(map[string]RefusedCallReport),
+		eventItems:   newEventItemRegistry(),
+		alarms:       newAlarmManager(),
+		historyCPs:   newHistoryCPRegistry(nil),
 		namespaces: []NameSpace{
 			NewNameSpace("http://opcfoundation.org/UA/"), // ns:0
 		},
@@ -551,16 +560,17 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 	}
 
 	s := &Server{
-		url:        listenURL,
-		cfg:        cfg,
-		cb:         newServerChannelBroker(cfg, listenURL),
-		sb:         newSessionBroker(cfg.logger),
-		handlers:   make(map[uint16]Handler),
-		methods:    make(map[string]MethodHandler),
-		eventItems: newEventItemRegistry(),
-		alarms:     newAlarmManager(),
-		historyCPs: newHistoryCPRegistry(nil),
-		namespaces: nil, // caller fills this in
+		url:          listenURL,
+		cfg:          cfg,
+		cb:           newServerChannelBroker(cfg, listenURL),
+		sb:           newSessionBroker(cfg.logger),
+		handlers:     make(map[uint16]Handler),
+		methods:      make(map[string]MethodHandler),
+		refusedCalls: make(map[string]RefusedCallReport),
+		eventItems:   newEventItemRegistry(),
+		alarms:       newAlarmManager(),
+		historyCPs:   newHistoryCPRegistry(nil),
+		namespaces:   nil, // caller fills this in
 		status: &ua.ServerStatusDataType{
 			StartTime:      time.Now(),
 			CurrentTime:    time.Now(),
@@ -616,14 +626,16 @@ func (s *Server) Namespaces() []NameSpace {
 // there is none to compare with, reports a semantic change: a
 // SemanticChangeEvent and the SemanticsChanged bit on the next data change
 // Notification of each MonitoredItem of the Value of the parent node (Part 3
-// §5.6.2, §9.33; Part 4 §7.38.1). See [WithModelChangeEvents].
+// §5.6.2, §9.33; Part 4 §7.38.1). See [WithModelChangeEvents]. In the same
+// way it changes the ConfigurationVersion of the namespace for a Variable
+// with the Constant bit of its AccessLevelEx (Part 3 §8.58).
 func (s *Server) ChangeNotification(n *ua.NodeID) {
 	m := s.monitoredItems()
 	if m == nil {
 		// Service not yet initialized (called before Start()).
 		return
 	}
-	s.sourceSemanticChange(n)
+	s.sourceChange(n)
 	m.ChangeNotification(n)
 }
 
@@ -661,6 +673,7 @@ func (s *Server) RegisterSerialMethod(objectID, methodID *ua.NodeID, handler Met
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.methods[methodKey(objectID, methodID)] = handler
+	delete(s.refusedCalls, methodKey(objectID, methodID))
 }
 
 func methodKey(objectID, methodID *ua.NodeID) string {

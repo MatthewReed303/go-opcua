@@ -549,15 +549,23 @@ func (s *Server) importVariableAttributes(attrs Attributes, v *nodeset.Node, ali
 			attrs[ua.AttributeIDArrayDimensions] = DataValueFromValue(dims)
 		}
 	}
-	// AccessLevel and UserAccessLevel are a Byte (Part 3 §5.6.2): a
-	// larger value is ignored rather than cut to its low byte, which could
-	// grant access the file does not describe.
+	// The AccessLevel of a UAVariable "is a UInt32 that includes all of the
+	// bits exposed by the AccessLevelEx" (Part 6 §F.8): those above the
+	// AccessLevel, a Byte, go into the AccessLevelEx. A UserAccessLevel is
+	// a Byte (Part 3 §5.6.2), and the bits above bit 13 are reserved
+	// (§8.58): a larger value is ignored rather than cut, which could grant
+	// access the file does not describe.
+	accessLevel := v.AccessLevel
+	if accessLevel > math.MaxUint8 && accessLevel&^(servedAccessLevelExBits|math.MaxUint8) == 0 {
+		attrs[ua.AttributeIDAccessLevelEx] = DataValueFromValue(accessLevel)
+		accessLevel &= math.MaxUint8
+	}
 	for _, a := range []struct {
 		id    ua.AttributeID
 		value uint32
 		name  string
 	}{
-		{ua.AttributeIDAccessLevel, v.AccessLevel, "access_level"},
+		{ua.AttributeIDAccessLevel, accessLevel, "access_level"},
 		{ua.AttributeIDUserAccessLevel, v.UserAccessLevel, "user_access_level"},
 	} {
 		level := byte(ua.AccessLevelTypeCurrentRead)
@@ -667,6 +675,19 @@ func (s *Server) refsImportNodeSet(nodes *nodeset.Set) error {
 			continue
 		}
 
+	}
+
+	// The ReferenceType is a NodeId, which "can be replaced by an Alias"
+	// (Part 6 §F.4): one without an Alias may be of another node set.
+	for _, n := range nodes.Nodes {
+		for _, ref := range n.References {
+			if _, ok := reftypes[ref.Type]; ok || !strings.Contains(ref.Type, "=") {
+				continue
+			}
+			if typ, err := ua.ParseNodeID(ref.Type); err == nil && s.isReferenceType(typ) {
+				reftypes[ref.Type] = &nodeset.Node{Class: nodeset.ReferenceType, NodeID: ref.Type, Symmetric: s.isSymmetric(typ)}
+			}
+		}
 	}
 
 	// the first thing we have to do is go thorugh and define all the nodes.
