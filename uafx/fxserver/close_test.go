@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -232,6 +233,27 @@ func TestCleanupTimeoutClosedMeanwhile(t *testing.T) {
 	assert.True(t, ok, "CloseConnections disabled the cleanup")
 	assert.NotNil(t, f.srv.Node(ep))
 	assert.True(t, pubsubIDs(f)["DataSetReader/"+readerName], "nothing removed")
+}
+
+// TestCleanupTimeoutPreconfigured: the CleanupTimeout of a preconfigured
+// endpoint; one longer than a time.Duration is the longest, on every
+// processor.
+func TestCleanupTimeoutPreconfigured(t *testing.T) {
+	t.Parallel()
+	for ms, want := range map[float64]time.Duration{-1: -1, 0: 0, 1500: 1500 * time.Millisecond, 1e300: math.MaxInt64} {
+		t.Run(fmt.Sprint(ms), func(t *testing.T) {
+			t.Parallel()
+			prepare := func(srv *server.Server) (fxserver.Namespaces, uint16, error) {
+				ns, idx, err := fxtest.PrepareConnections(srv)
+				if err == nil {
+					setValue(t, srv, ua.NewNumericNodeID(idx, presetID+3), ms)
+				}
+				return ns, idx, err
+			}
+			f := newFXWith(t, prepare, fxserver.ConnectionOptions{})
+			require.Equal(t, want, fxserver.Cleanup(f.conns, f.id(presetID)))
+		})
+	}
 }
 
 // TestCleanupTimeoutOperationalAgain: an endpoint that is Operational

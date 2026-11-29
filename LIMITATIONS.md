@@ -108,10 +108,14 @@ behaviour you may notice, and the deviations of peers are in
   EstablishConnections), and Parts 82 to 84 are not implemented. None of the pinned references of opcua-interop
   implements UAFX, so it is tested against go-opcua only (see [docs/uafx.md](docs/uafx.md#limits)).
 - Time-scheduled Ethernet (TSN) and AMQP over WebSockets.
+- The PubSubConfiguration file (Part 14 §9.1.3.7): CloseAndUpdate refuses
+  SubscribedDataSets, the RolePermissions and GroupProperties of a
+  SecurityGroup and the PushTargetProperties of a PubSubKeyPushTarget
+  (Bad_NotSupported). The ConfigurationVersion (§9.1.3.2, §9.1.3.7.6) does
+  not follow changes made on the runtime directly (`Server.PubSub()`) and the
+  Methods of the Security Key Service.
 - The push model of the Security Key Service (Part 14 §8.6, §8.7,
-  `security.KeyPusher`, `server.SKSKeyPusher`, v1.43.0): no
-  PubSubKeyPushTargets in the PubSubConfiguration file (§8.6.2). The
-  previous key is not pushed: SetSecurityKeys (§9.1.3.3) has no argument for
+  `security.KeyPusher`, `server.SKSKeyPusher`, v1.43.0): the previous key is not pushed: SetSecurityKeys (§9.1.3.3) has no argument for
   it. A target (`EnableSecurityKeyPush`) has one KeyRing per SecurityGroupId:
   objects that name different SKS for the same SecurityGroupId share it, and
   each of those SKS may set its keys. The
@@ -126,17 +130,21 @@ behaviour you may notice, and the deviations of peers are in
 - Unplanned key rotation of PubSub (Part 14 §8.4.2, §8.4.3, v1.43.0): a
   Publisher that gets keys of an unknown token, after an InvalidateKeys, uses
   them at once. It does not send "Force key reset" for five KeepAliveTimes
-  before it (§7.2.4.4.2), and a Subscriber that receives that bit does not
-  fetch keys because of it, only for an unknown token. A SecurityGroup of a
+  before it (§7.2.4.4.2): that needs the keys which "shall be discarded and
+  replaced" then (§8.3.2), and which the Subscribers that fetched the new
+  ones discarded too. A Subscriber that receives that bit fetches keys if its
+  KeySource can (`sks.KeySource`), for DataSetMessages and Action messages;
+  announcements, which have no MessageNonce check, do not make it. A SecurityGroup of a
   restored configuration is gated after it until the next key change. The
   SKS has no RolePermissions of a SecurityGroup (its Authorizer decides).
 - The PubSub configuration of a server (`server.WithPubSub`, the configuration
   Methods and the PubSubConfiguration file) lives in memory unless
   `server.WithPubSubStore` persists it (Part 14 §9.1.2, `server/pubsubstore`,
   v1.43.0). The store keeps the configuration of PublishSubscribe, its
+  DefaultSecurityKeyServices and ConfigurationProperties, its
   PublishedDataSets and PubSubConnections with their groups, writers and
-  readers; not the SecurityGroups, their keys and the PubSubKeyPushTargets
-  (§8), and not the ID reservations of ReserveIds, which end with their
+  readers; not the SecurityGroups and PubSubKeyPushTargets
+  (`pubsub/sksstore` keeps those), their keys, and not the ID reservations of ReserveIds, which end with their
   session (§9.1.3.7.5). A change made on the runtime directly
   (`Server.PubSub()`) is written with the next change made through the
   server, or by `Server.PersistPubSubConfiguration`. A component another
@@ -161,6 +169,9 @@ behaviour you may notice, and the deviations of peers are in
   EventIds of the inserted events in the Message. A Write or HistoryUpdate
   the service refuses as a whole reports one event, with the Server object as
   SourceNode.
+- Certificate management audit events (Part 12 §7.8.2.12, §7.10.26): a call
+  that the Call service refuses before the Method runs (a wrong number of
+  arguments, AccessRestrictions, the AccessController) reports none.
 - Part 13 Aggregates: the AggregateFilter of a monitored item (Part 4
   §7.22.4) reads no history, and refuses AnnotationCount, which "applies to
   Historical Aggregates only" (Part 13 Table 5). A startTime in the past

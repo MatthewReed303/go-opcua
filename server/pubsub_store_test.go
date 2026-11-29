@@ -84,7 +84,20 @@ func (p *psStoreServer) stored(t *testing.T) *ua.PubSubConfigurationDataType {
 	t.Helper()
 	cfg, err := p.st.LoadPubSubConfiguration(context.Background(), p.uris())
 	require.NoError(t, err)
-	return cfg
+	return configuration1(cfg)
+}
+
+// configuration1 is the part of cfg the runtime has, with the same elements.
+func configuration1(cfg *ua.PubSubConfiguration2DataType) *ua.PubSubConfigurationDataType {
+	if cfg == nil {
+		return nil
+	}
+	return &ua.PubSubConfigurationDataType{PublishedDataSets: cfg.PublishedDataSets, Connections: cfg.Connections, Enabled: cfg.Enabled}
+}
+
+// configuration2 is cfg as the file and the store have it.
+func configuration2(cfg *ua.PubSubConfigurationDataType) *ua.PubSubConfiguration2DataType {
+	return &ua.PubSubConfiguration2DataType{PublishedDataSets: cfg.PublishedDataSets, Connections: cfg.Connections, Enabled: cfg.Enabled}
 }
 
 func encodedConfig(t *testing.T, cfg *ua.PubSubConfigurationDataType) []byte {
@@ -428,7 +441,7 @@ func TestPubSubStoreFailedCommit(t *testing.T) {
 	_, err := r.UpdateConfiguration(ctx, file, refs, true)
 	require.NoError(t, err)
 	keys := k.set("", 0)
-	require.Len(t, keys, 6, "the meta record, root, the PublishedDataSet, B, C and A deleted: %v", keys)
+	require.Len(t, keys, 7, "the meta record, root, the ConfigurationVersion, the PublishedDataSet, B, C and A deleted: %v", keys)
 	require.NoError(t, p.srv.Close())
 
 	for _, fault := range []storetest.Fault{storetest.FailNotCommitted, storetest.FailLost, storetest.FailApplied} {
@@ -665,16 +678,16 @@ func TestPubSubStoreSecured(t *testing.T) {
 // cfg.
 type failingLoad struct {
 	err   error
-	cfg   *ua.PubSubConfigurationDataType
+	cfg   *ua.PubSubConfiguration2DataType
 	loads int
 }
 
-func (f *failingLoad) LoadPubSubConfiguration(context.Context, []string) (*ua.PubSubConfigurationDataType, error) {
+func (f *failingLoad) LoadPubSubConfiguration(context.Context, []string) (*ua.PubSubConfiguration2DataType, error) {
 	f.loads++
 	return f.cfg, f.err
 }
 
-func (f *failingLoad) StorePubSubConfiguration(context.Context, *ua.PubSubConfigurationDataType, []string) error {
+func (f *failingLoad) StorePubSubConfiguration(context.Context, *ua.PubSubConfiguration2DataType, []string) error {
 	return nil
 }
 
@@ -700,10 +713,10 @@ func TestPubSubStoreRestoreErrors(t *testing.T) {
 	require.ErrorIs(t, srv.PersistPubSubConfiguration(context.Background()), fl.err)
 
 	// Not valid.
-	fl.err, fl.cfg = nil, &ua.PubSubConfigurationDataType{Connections: []*ua.PubSubConnectionDataType{{Name: "x"}}}
+	fl.err, fl.cfg = nil, &ua.PubSubConfiguration2DataType{Connections: []*ua.PubSubConnectionDataType{{Name: "x"}}}
 	require.Error(t, srv.BuildPubSubModel())
 	// Valid: the restore succeeds once, then is not repeated.
-	fl.cfg = pubsub.NewConfiguration(nil, psConn("R", 1))
+	fl.cfg = configuration2(pubsub.NewConfiguration(nil, psConn("R", 1)))
 	require.NoError(t, srv.BuildPubSubModel())
 	n := fl.loads
 	require.NoError(t, srv.BuildPubSubModel())
@@ -715,10 +728,22 @@ func TestPubSubStoreRestoreErrors(t *testing.T) {
 	// A namespace the server does not have.
 	backend := &fxstore.MemoryStore{}
 	p := startPSStore(t, backend, []string{"urn:app"})
-	require.NoError(t, p.srv.ChangePubSubConfiguration(func(rt *pubsub.PubSub) error {
-		_, err := rt.AddPublishedDataSet(pubsub.PublishedDataItems("D", pubsub.Var("x", ua.NewStringNodeID(2, "x"), ua.TypeIDDouble)))
-		return err
-	}))
+	change := func(uri string) {
+		t.Helper()
+		ns := slices.Index(p.uris(), uri)
+		require.Positive(t, ns)
+		require.NoError(t, p.srv.ChangePubSubConfiguration(func(rt *pubsub.PubSub) error {
+			_, err := rt.AddPublishedDataSet(pubsub.PublishedDataItems(uri, pubsub.Var("x", ua.NewStringNodeID(uint16(ns), "x"), ua.TypeIDDouble)))
+			return err
+		}))
+	}
+	// The namespace of the information model is there when the server
+	// restores, whatever the others.
+	change(server.PubSubNamespaceURI)
+	p = p.restart(t, backend, nil)
+	require.Len(t, p.rt.Configuration().PublishedDataSets, 1)
+	p = p.restart(t, backend, []string{"urn:app"})
+	change("urn:app")
 	require.NoError(t, p.srv.Close())
 	require.NoError(t, p.st.Close())
 	st, err := pubsubstore.Open(context.Background(), backend, pubsubstore.Options{Owner: psOwner})

@@ -4,12 +4,14 @@ package pubsub
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	crand "crypto/rand"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -329,7 +331,9 @@ type ActionTarget struct {
 	// ResponseAddress is where the Responder sends its responses. Empty
 	// selects on a broker the action-response topic corresponding to the
 	// RequestAddress, on a datagram transport the address of the
-	// connection (sent along when RequestAddress is another one). The
+	// connection (sent along when RequestAddress is another one), and for
+	// the 'localhost' of UDP unicast (Part 14 §7.3.2.3) the IP address the
+	// request is sent from with the port of the connection. The
 	// connection subscribes to it for the call.
 	ResponseAddress string
 	// SecurityMode and SecurityGroupID secure the UADP messages of the
@@ -675,8 +679,11 @@ func (p *PubSub) receiveAction(c *connection, gen uint64, enc encoding, m *trans
 	}
 	cd := p.codecs(enc)
 	nm, err := cd.Decode(m.Payload, opts)
-	if err == nil && nm.Action != nil && !p.freshNonce(c, gen, nm, keyGroup, 0, time.Now()) {
-		return
+	if err == nil && nm.Action != nil {
+		if !p.freshNonce(c, gen, nm, keyGroup, 0, time.Now()) {
+			return
+		}
+		p.requestKeys(nm, keyGroup)
 	}
 	if err == nil && nm.Chunk != nil {
 		// A chunk of a request or response (§7.2.4.4.4), verified on its
@@ -1005,7 +1012,9 @@ func (p *PubSub) replyAddress(c *connection, enc encoding, nm *message.NetworkMe
 		r.dest = senderAddress(c, m.Source)
 		return r, true
 	}
-	if addr == c.url {
+	// The 'localhost' of UDP unicast (§7.3.2.3) is not an address of the
+	// Responder: in a ResponseAddress it is the host of the Requestor.
+	if addr == c.url && !unicastLocalhost(c.url) {
 		return r, true
 	}
 	if !replyAllowed(addr, m.Source) {
@@ -1047,12 +1056,15 @@ func replyAllowed(addr string, src net.Addr) bool {
 	if err != nil {
 		return false
 	}
-	a, err := netip.ParseAddr(host)
-	if err != nil {
-		return false
-	}
 	ua, ok := src.(*net.UDPAddr)
 	if !ok {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return ua.IP.IsLoopback()
+	}
+	a, err := netip.ParseAddr(host)
+	if err != nil {
 		return false
 	}
 	sa, ok := netip.AddrFromSlice(ua.IP)
@@ -1511,6 +1523,25 @@ func actionOutputs(md *ua.DataSetMetaDataType, dsm *message.DataSetMessage) []*u
 	return out
 }
 
+// unicastAddress returns the address at which a UDP unicast connection to
+// opc.udp://localhost[:port] receives the responses of a peer at dest: the local
+// IP address of the route to it, with the port of the connection.
+func unicastAddress(ctx context.Context, url, dest string) (string, error) {
+	_, port, _ := udp.ParseURL(url)
+	host, dport, err := udp.ParseURL(dest)
+	if err != nil {
+		return "", err
+	}
+	// Connecting a UDP socket sends nothing.
+	conn, err := (&net.Dialer{}).DialContext(ctx, "udp", net.JoinHostPort(host, strconv.Itoa(int(dport))))
+	if err != nil {
+		return "", fmt.Errorf("pubsub: no local address for the ResponseAddress: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	ip := conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap().WithZone("")
+	return udp.Scheme + "://" + netip.AddrPortFrom(ip, port).String(), nil
+}
+
 // CallAction calls an Action target of a Responder (the Requestor of Part 14
 // §6.2.11.2 in 1.05): it sends the request with the inputs on the connection
 // t.Connection and waits for the Done response, which it acknowledges. It
@@ -1577,7 +1608,7 @@ func (p *PubSub) CallAction(ctx context.Context, t ActionTarget, inputs []*ua.Va
 			setupErr = fmt.Errorf("pubsub: the JSON message mapping has no message security: %w", ua.StatusBadInvalidArgument)
 		}
 	}
-	var listen, reqTopic, dest, respAddr string
+	var listen, reqTopic, dest, respAddr, unicastURL string
 	if setupErr == nil {
 		respAddr = t.ResponseAddress
 		if c.broker {
@@ -1597,6 +1628,13 @@ func (p *PubSub) CallAction(ctx context.Context, t ActionTarget, inputs []*ua.Va
 			if respAddr == "" {
 				respAddr = c.url
 			}
+		}
+		if t.ResponseAddress == "" && !c.broker && unicastLocalhost(c.url) {
+			// 'localhost' (§7.3.2.3) tells the Responder nothing, and the
+			// connection does not receive on the port it sends from: the
+			// address is the IP address the request is sent from, and
+			// the port of the connection.
+			respAddr, unicastURL = "", c.url
 		}
 	}
 	if setupErr != nil {
@@ -1661,6 +1699,11 @@ func (p *PubSub) CallAction(ctx context.Context, t ActionTarget, inputs []*ua.Va
 	}
 	if err := p.waitSubscribed(cctx, c, gen, seq, listen); err != nil {
 		return fail(err)
+	}
+	if unicastURL != "" {
+		if respAddr, err = unicastAddress(cctx, unicastURL, cmp.Or(dest, unicastURL)); err != nil {
+			return fail(err)
+		}
 	}
 
 	request := func(ctx context.Context, state ua.ActionState) *actionSend {

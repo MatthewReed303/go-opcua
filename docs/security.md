@@ -85,7 +85,7 @@ c, err := opcua.NewClient(ep.EndpointURL,
 | Nonces | random bytes | ephemeral ECDH public keys |
 | Symmetric keys | P_SHA256 over both nonces | HKDF over the ECDH shared secret |
 | Forward secrecy | no | yes: fresh ephemeral keys for every SecurityToken, including renewals |
-| Passwords and issued tokens | passwords RSA encrypted (§7.40.2.2 of Part 4), issued tokens in an `RsaEncryptedSecret` (§7.40.2.4) | `EccEncryptedSecret`: ephemeral key agreement + ECDSA signature |
+| Passwords and issued tokens | passwords RSA encrypted (§7.40.2.2 of Part 4), those of more than 64 bytes and issued tokens in an `RsaEncryptedSecret` (§7.40.2.4) | `EccEncryptedSecret`: ephemeral key agreement + ECDSA signature |
 | Sequence numbers | start below 1024 | start at 0 |
 
 Nothing about this shows in the API beyond the key type: pick the policy, supply an ECC certificate and key.
@@ -580,8 +580,9 @@ configuration of the server to disk (Part 14 §9.1.2):
   DataSetReaderProperties included: the broker password of an MQTT or AMQP
   connection, which the address space shows as null, is in them in clear
   (Part 14 §6.2.2: properties "may contain information that should not be
-  visible outside the configuration tools"). SecurityGroups, their keys and
-  the PubSubKeyPushTargets are not in the records.
+  visible outside the configuration tools"), and so are the
+  ConfigurationProperties. SecurityGroups, their keys and the
+  PubSubKeyPushTargets are not in the records.
 - **Files.** `pubsubstore.OpenDir` creates its directory 0700 and its files
   0600 (`fxstore.FileStore`), refuses a directory the group or others may
   write, and holds an exclusive lock on it. For encryption at rest, pass
@@ -665,7 +666,10 @@ they are connected to ([pubsub.md](pubsub.md#push-model); Part 14 §8.6).
   `OpAddSecurityGroup`, `OpRemoveSecurityGroup`,
   `OpConfigureSecurityGroupFolders`, `OpInvalidateKeys`,
   `OpForceKeyRotation`), which carry no keys and run over a signed channel
-  too. To exclude an application that has the keys, remove its access and
+  too. CloseAndUpdate of the PubSubConfiguration file changes SecurityGroups
+  and push targets with the same demands for each element
+  ([pubsub.md](pubsub.md#securitygroups-and-push-targets)); the file has no
+  keys and no identities. To exclude an application that has the keys, remove its access and
   call InvalidateKeys ([pubsub.md](pubsub.md#security)).
 - **The target.** `sks.PushDialer` connects over SignAndEncrypt with the
   SecurityPolicyUri of the target only, and fails with
@@ -723,6 +727,8 @@ s, err := server.New(
 Traditional credential-based authentication. **Always use with encryption** — passwords are transmitted after the secure channel is established.
 
 The password is encrypted with the security policy of the UserTokenPolicy, or of the SecureChannel if the token policy names none (Part 4 §7.40.4, Table 189), also when the channel encrypts. The server refuses one in clear text unless that policy is None; the client does not send one in clear text over a channel with mode Sign.
+
+With an RSA policy a password of at most 64 bytes is in the legacy format (Part 4 §7.40.2.2), a longer one is an `RsaEncryptedSecret` (§7.40.4, §7.40.2.4). The server also accepts a longer one in the legacy format, up to 16 blocks of the RSA key (a limit of this server: 3 KiB with a 2048 bit key). It refuses a legacy secret followed by padding that is not zero, as §7.40.2.2 asks; `server.AllowInvalidUserTokenPadding()` accepts it, for a client that cannot do better. The specification has no other limit for passwords and issued tokens: the sizes of messages and ByteStrings bound them, and the key data of an `EncryptedSecret` is bounded before any of it is decrypted.
 
 ```go
 // Client
@@ -953,6 +959,8 @@ s, err := server.New(
 
 The `DefaultAccessController` allows all operations. Override it to enforce your security model.
 
+The Browse permission is that "to see the references to and from the Node" (Part 3 §8.55): Browse, BrowseNext, TranslateBrowsePathsToNodeIds and Query neither return nor follow a Reference to a node that `CheckBrowse` denies, or whose AccessRestrictions with ApplyRestrictionsToBrowse (§8.56) the channel does not fulfil. `CheckBrowse` is called for each of these nodes. A path that leads through such a node is `Bad_NoMatch`; one that starts at it has the status of browsing it.
+
 Data monitored items have the rights of the session and channel their subscription has at the time, not those it had when they were created (Part 4 §5.13.2.1, §5.7.3.1):
 
 - An item that the user may not read (`Bad_UserAccessDenied`, `Bad_NotReadable`) is created all the same and reports that status; any other status is the result of CreateMonitoredItems (`Bad_NodeIdUnknown`, `Bad_SecurityModeInsufficient` of AccessRestrictions). Whether the Variable allows the deadband of such an item (`Bad_FilterNotAllowed`, `Bad_MonitoredItemFilterUnsupported`) is found when the user may read it and reported in the Publish response: the results of CreateMonitoredItems and ModifyMonitoredItems do not tell its DataType.
@@ -1163,11 +1171,14 @@ s, _ := server.New(
   the log, in `Rejection.Status` of the `SessionObserver` and in the audit
   events: an AuditCertificateEventType subtype, named by the message of the
   service event and the CertificateErrorEventId of
-  AuditOpenSecureChannelEventType.
+  AuditOpenSecureChannelEventType. The new certificates of push management
+  have these events too, named by the message of the
+  CertificateUpdateRequestedAuditEventType.
 - **User certificates** (X.509 user identity tokens) have the trust list and
   the options of the DefaultUserTokenGroup of push management. The client is
   told `Bad_IdentityTokenRejected` (§5.7.3.3), the audit events have the
-  detail. Without push management `WithX509UserValidator` decides.
+  detail, also for a certificate that does not parse or whose key does not fit
+  the policy. Without push management `WithX509UserValidator` decides.
 
 A `WithClientCertificateValidator` decides for itself; the StatusCode it
 returns is mapped as above. `WithPushManagement` validates against its trust

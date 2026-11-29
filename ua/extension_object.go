@@ -125,10 +125,7 @@ func (e *ExtensionObject) decodeDepth(b []byte, depth int) (int, error) {
 		return buf.Pos(), nil
 	}
 
-	var v interface{}
-	if e.TypeID.local() {
-		v = eotypes.New(e.TypeID.NodeID)
-	}
+	v := eotypes.New(e.TypeID.localID())
 	if v == nil {
 		slog.Default().Debug("unknown extension object", "type_id", e.TypeID.NodeID)
 		e.RawBody = append([]byte{}, raw...)
@@ -163,6 +160,10 @@ func (e *ExtensionObject) encodeDepth(depth int) ([]byte, error) {
 	}
 	if e.isZero() {
 		e = &ExtensionObject{TypeID: NewTwoByteExpandedNodeID(0), EncodingMask: ExtensionObjectEmpty}
+	}
+	if e.TypeID == nil {
+		// A body needs the type that tells what it is (Part 6 §5.2.2.15).
+		return nil, fmt.Errorf("%w: ExtensionObject without TypeID", errors.ErrInvalidNodeID)
 	}
 	buf.WriteStruct(e.TypeID)
 	if e.EncodingMask == ExtensionObjectEmpty {

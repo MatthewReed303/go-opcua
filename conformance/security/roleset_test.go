@@ -4,7 +4,6 @@ package security
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 
@@ -236,9 +235,17 @@ func TestRoleSet_Authorization(t *testing.T) {
 	require.ErrorIs(t, err, ua.StatusBadUserAccessDenied)
 	observer := rolemgmt.New(bob).Role(ua.RoleObserver.NodeID())
 	require.ErrorIs(t, observer.AddApplication(ctx, "urn:x"), ua.StatusBadUserAccessDenied)
-	require.ErrorIs(t, observer.SetApplicationsExclude(ctx, false), ua.StatusBadUserAccessDenied)
+	// The Properties "shall only be browseable, readable, writeable and
+	// callable by authorized administrators" (§4.4.1): Browse leaves them out
+	// (OPC 10000-3 §8.55), and a Write is denied.
+	require.ErrorIs(t, observer.SetApplicationsExclude(ctx, false), ua.StatusBadNotFound)
+	exclude := ua.NewNumericNodeID(0, id.WellKnownRoleObserverApplicationsExclude)
+	st, err := bob.WriteNodeValue(ctx, exclude, false)
+	require.NoError(t, err)
+	require.Equal(t, ua.StatusBadUserAccessDenied, st)
+	require.Equal(t, ua.StatusBadUserAccessDenied, readStatus(ctx, t, bob, exclude))
 	_, err = observer.Config(ctx)
-	require.ErrorIs(t, err, ua.StatusBadUserAccessDenied, "the Properties are for administrators")
+	require.ErrorIs(t, err, ua.StatusBadNotFound, "the Properties are for administrators")
 
 	signed := r.client(t, ua.MessageSecurityModeSign, "alice")
 	_, err = rolemgmt.New(signed).AddRole(ctx, "Unencrypted", "")
@@ -328,12 +335,12 @@ func TestRoleSet_AuditEvents(t *testing.T) {
 	r := newRoleSetServer(t, server.WithAuditing(true))
 	ctx := roleSetCtx(t)
 	alice := r.client(t, ua.MessageSecurityModeSignAndEncrypt, "alice")
-	f := ua.NewEventFilter().TypeDefinition(ua.NewNumericNodeID(0, id.BaseEventType)).Select("EventType", "SourceName", "Status")
+	f := ua.NewEventFilter().TypeDefinition(ua.NewNumericNodeID(0, id.BaseEventType)).Select("EventType", "SourceName", "Status", "Message")
 	sub, ch, err := alice.NewSubscription().Interval(20*time.Millisecond).
 		MonitorEvents(f.Build(), ua.NewNumericNodeID(0, id.Server)).Start(ctx)
 	require.NoError(t, err)
 	cleanup.Register(t, func() { _ = sub.Cancel(context.Background()) })
-	// next returns the next event whose SourceName is a RoleSet Method.
+	// next returns the next event of a Method call (Part 5 §6.4.27).
 	next := func() []*ua.Variant {
 		t.Helper()
 		deadline := time.After(20 * time.Second)
@@ -343,7 +350,7 @@ func TestRoleSet_AuditEvents(t *testing.T) {
 				require.NoError(t, msg.Error)
 				if enl, ok := msg.Value.(*ua.EventNotificationList); ok {
 					for _, ev := range enl.Events {
-						if name, _ := ev.EventFields[1].Value().(string); strings.HasPrefix(name, "Method/") {
+						if name, _ := ev.EventFields[1].Value().(string); name == "Attribute/Call" {
 							return ev.EventFields
 						}
 					}
@@ -361,13 +368,13 @@ func TestRoleSet_AuditEvents(t *testing.T) {
 	require.NoError(t, err)
 	ev := next()
 	require.True(t, isType(ev, id.AuditUpdateMethodEventType))
-	require.Equal(t, "Method/AddRole", ev[1].Value())
+	require.Equal(t, "AddRole of RoleSet", ev[3].Value().(*ua.LocalizedText).Text)
 	require.Equal(t, true, ev[2].Value())
 
 	require.NoError(t, role.AddApplication(ctx, "urn:audited"))
 	ev = next()
 	require.True(t, isType(ev, id.RoleMappingRuleChangedAuditEventType))
-	require.Equal(t, "Method/AddApplication", ev[1].Value())
+	require.Equal(t, "AddApplication of Audited", ev[3].Value().(*ua.LocalizedText).Text)
 
 	require.ErrorIs(t, role.AddApplication(ctx, "urn:audited"), ua.StatusBadAlreadyExists)
 	ev = next()

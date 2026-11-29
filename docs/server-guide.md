@@ -209,7 +209,7 @@ object:
 | AuditSessionEventType | `Session/CloseSession`, `Session/Timeout`, `Session/Terminated` | a session ended (CloseSession, its timeout, the server shut down), and a CloseSession that failed |
 | AuditCancelEventType | `Session/Cancel` | every Cancel |
 | AuditSessionEventType | `Session/TransferSubscriptions` | every TransferSubscriptions (Part 4 §6.5.10): the SourceNode is the SessionDiagnostics Object of the session that calls, the Message says which subscription was not transferred and why |
-| AuditCertificate…EventType | `Security/Certificate` | an application or user certificate was refused: Expired, Untrusted, Revoked, Mismatch, DataMismatch or Invalid by its status |
+| AuditCertificate…EventType | `Security/Certificate` | an application or user certificate, or one of UpdateCertificate or ApplyChanges, was refused: Expired, Untrusted, Revoked, Mismatch, DataMismatch or Invalid by its status; with Status true a validation error that was suppressed |
 
 They carry Status and StatusCodeId, ClientUserId (`System/OpenSecureChannel`
 and `System/CreateSession` where there is no user yet, null for an anonymous
@@ -232,6 +232,27 @@ Server URI, the Server names, the Discovery URLs and isOnline.
 
 The server does not know what the methods of an application change (Part 4
 §6.5.9): their handlers report with `Server.ReportAuditEvent`.
+
+### Method audit events
+
+The methods the server implements report a subtype of
+AuditUpdateMethodEventType when auditing is on:
+
+| Methods | SourceName | SourceNode |
+|---------|------------|------------|
+| conditions (AuditCondition…EventType, Part 9 §5.10) | `Method/` and the name of the method (Part 9 §5.10.2) | the ConditionId |
+| RoleSet and roles (RoleMappingRuleChangedAuditEventType, AuditUpdateMethodEventType), Reset of alarm metrics, the GDS Directory | `Attribute/Call` (Part 5 §6.4.27) | the object of the method |
+
+MethodId and the Message name the method. A change the application or the
+server makes without a call (`Condition.Enable`, an acknowledgement by
+`Condition.Update`, a TimedShelve that ends, a suppression group) reports the
+event of the method of the same function with the SourceName `Internal/` and
+its name: AuditConditionEventTypes "shall also be notified if the functionality
+of such a Method is performed by some other Server-specific means" (Part 9
+§5.10.1, §5.10.3). A FinishRequest or RevokeCertificate of the GDS that fails
+reports an AuditUpdateMethodEventType: CertificateDeliveredAuditEventType and
+CertificateRevokedAuditEventType are for calls that complete (Part 12 §7.9.13,
+§7.9.14).
 
 ### Change audit events
 
@@ -1141,8 +1162,9 @@ err := s.EmitBaseEvent(nodeID, &server.BaseEvent{
     Severity:   500,
 })
 
-// The same event at the Server Object, the notifiers given and those above
-// them (HasNotifier): one event with one EventId
+// The same event at the Server Object, its SourceNode, the notifiers given
+// and those above them (HasEventSource, HasNotifier): one event with one
+// EventId
 s.ReportEvent(&server.BaseEvent{ /* ... */ }, nodeID)
 ```
 
@@ -1155,6 +1177,26 @@ call of `EmitBaseEvent`: for one event at several nodes use `ReportEvent`, or se
 the EventID. "All Events of the Server shall be accessible subscribing to the
 Events of the Server Object" (Part 5 §8.3.2), which `EmitBaseEvent` on another
 node does not do.
+
+**Notifiers.** A client subscribes to the events of an Object or View whose
+EventNotifier attribute has the SubscribeToEvents bit (Part 3 §5.5.1, §8.59).
+An event item on another Node is refused by CreateMonitoredItems:
+Bad_AttributeIdInvalid on a Node without the attribute, Bad_NotSupported
+without the bit. The Server Object has it; `AddCondition` and
+`EnableEventHistory` set it, and other notifiers get it from the NodeSet or
+the application:
+
+```go
+_ = n.SetAttribute(ua.AttributeIDEventNotifier,
+    server.DataValueFromValue(byte(ua.EventNotifierTypeSubscribeToEvents)))
+```
+
+An event of `ReportEvent` or of a condition is "also provided in the SourceNode
+of the Reference" (Part 3 §7.17, §7.18) for every HasEventSource and
+HasNotifier Reference (and subtypes) that leads to its source, directly or
+through other nodes, once at each notifier however many paths there are. A
+loop of these References, which the specification does not allow, does no
+harm.
 
 ### Model change and semantic change events
 
@@ -1223,8 +1265,13 @@ standard components of its type: ConditionType, AcknowledgeableConditionType,
 AlarmConditionType (the default) and its subtypes, including the exclusive and
 non-exclusive limit alarms (level, deviation, rate of change) and the
 off-normal alarms. The condition gets a HasCondition reference from its
-source, the source becomes an event notifier, and the Server object reports
-its events (HasNotifier) unless a notifier path already exists.
+source. A source Object becomes an event notifier; the Server object refers to
+it with HasNotifier, and to a source that is a Variable or Method with
+HasEventSource, unless another notifier does already. The notifiers above the
+source report the events of the condition too. A Severity outside 1 to 1000 is
+refused (`ErrConditionSeverity`, Part 5 §6.4.2). ConditionClassName is the
+DisplayName of the ConditionClassType unless it is configured, and LastSeverity
+is 0 until the Severity changes first (Part 9 §5.5.2).
 
 ```go
 src := server.NewFolderNode(ua.NewStringNodeID(ns.ID(), "Tank"), "Tank")
@@ -1280,10 +1327,12 @@ sets the Comment of the condition.
 
 An argument of the wrong type is Bad_InvalidArgument with
 inputArgumentResults. The method sets Comment (a null comment keeps it; for
-AddComment it is an error) and ClientUserId (the user name, the certificate subject, the owner of an issued
+AddComment it is an error) and, with a comment, ClientUserId ("the identity of the user who
+inserted the most recent Comment": the user name, the certificate subject, the owner of an issued
 token or `IssuedToken` when the server does not know it, or `Anonymous`). Retain follows the state: an acknowledgeable condition is
 retained while it is unacknowledged or (if confirmable) unconfirmed, an
-alarm also while it is active; a disabled condition is not retained, reports
+alarm also while it is active, a condition with branches while one of them is
+retained; a disabled condition is not retained, reports
 no events and reads `Bad_ConditionDisabled` for its non-identifying
 variables (§5.5.2).
 
@@ -1303,8 +1352,8 @@ OutOfServiceState, SilenceState and LatchedState to an alarm, with their
 methods; `Condition.Update` sets them from the application as well. A latching
 alarm latches when it becomes active and stays latched after it returns to
 inactive until a client calls Reset. SuppressedOrShelved is true while the
-alarm is suppressed, shelved or out of service. Silence ends when the alarm
-becomes active again.
+alarm is suppressed, shelved or out of service. An acknowledgement silences the
+alarm (§5.8.2); silence ends when the alarm becomes active again.
 
 **Dialogs.** A condition of `DialogConditionType` with a `Dialog` config has
 DialogState, Prompt, ResponseOptionSet, DefaultResponse, OkResponse,
@@ -1333,7 +1382,8 @@ as a branch: a copy of the state with its own BranchId and EventIds.
 `CreateBranch` makes one explicitly. ConditionRefresh reports the condition
 and then every retained branch; Acknowledge and Confirm find the branch by
 the EventId, and a branch that needs no more action reports a last event with
-Retain false and is deleted. The `On*` hooks read the branch with
+Retain false and is deleted; a condition that was retained for it only reports
+its own event with Retain false. The `On*` hooks read the branch with
 `BranchIDFromContext`. A condition keeps at most 256 branches
 (`ErrTooManyBranches`); disabling it ends all of them.
 
@@ -1363,8 +1413,9 @@ to normal in the same way, and an activation during OffDelay cancels it.
 `State().PendingActive` / `PendingInactive` tell that a delay runs; the
 other fields of an update apply at once. `ReAlarmTime` re-annunciates an
 alarm that stays active: each time it ends, ReAlarmRepeatCount counts up and
-the alarm needs a new acknowledgement (and confirmation), its silence ends
-and a latching alarm latches; with `Branching` the previous occurrence moves
+the alarm needs a new acknowledgement (and confirmation), its silence ends,
+its active time is that of the re-alarm and a latching alarm latches; the
+count is 0 again when the alarm returns to normal (§5.8.2). With `Branching` the previous occurrence moves
 to a branch. The properties are Durations in milliseconds.
 
 **AudibleSound.** `ConditionConfig.AudibleSound` adds AudibleEnabled (true
@@ -1796,8 +1847,8 @@ srv, err := server.New(
 
 | | Behaviour |
 |---|---|
-| Restore | Once, in the PubSub transaction, before the first change, `BuildPubSubModel` or `Start`: the stored configuration replaces that of `WithPubSub`, which only an empty store keeps. A store that does not load, a configuration that is not valid, or a NodeId in a namespace the server does not have (`pubsubstore.ErrNamespace`; the namespace indexes are mapped by URI) fail them all until the restore succeeds; nothing runs on a partial configuration. A configuration that is not valid is not corrupt: see [Before an upgrade](pubsub.md#before-an-upgrade) for how to correct it |
-| What is written | Each change, in the transaction, after the `PubSubConfigurationHook` accepted it: the configuration Methods (§9.1.3, Enable and Disable of PublishSubscribe and of each component included), CloseAndUpdate of the PubSubConfiguration file (§9.1.3.7.6), `UpdatePubSubConfiguration` and `Revert`, `ChangePubSubConfiguration` and `ChangePubSubConfigurationThen`. One `fxstore.Domain.Apply` of the records that change, the PublishSubscribe Enabled and one record per PublishedDataSet and PubSubConnection with its groups, writers and readers |
+| Restore | Once, in the PubSub transaction, before the first change, `BuildPubSubModel` or `Start`: the stored configuration replaces that of `WithPubSub`, which only an empty store keeps. A store that does not load, a configuration that is not valid, or a NodeId or QualifiedName in a namespace the server does not have (`pubsubstore.ErrNamespace`; the namespace indexes are mapped by URI, but those of a DataSetMetaData with namespaces of its own) fail them all until the restore succeeds; nothing runs on a partial configuration. A configuration that is not valid is not corrupt: see [Before an upgrade](pubsub.md#before-an-upgrade) for how to correct it |
+| What is written | Each change, in the transaction, after the `PubSubConfigurationHook` accepted it: the configuration Methods (§9.1.3, Enable and Disable of PublishSubscribe and of each component included), CloseAndUpdate of the PubSubConfiguration file (§9.1.3.7.6), `UpdatePubSubConfiguration` and `Revert`, `ChangePubSubConfiguration` and `ChangePubSubConfigurationThen`. One `fxstore.Domain.Apply` of the records that change, the PublishSubscribe Enabled and one record per PublishedDataSet and PubSubConnection with its groups, writers and readers, and one of the DefaultSecurityKeyServices, ConfigurationProperties and ConfigurationVersion |
 | A write that fails | The runtime goes back to the configuration before the change and the change fails with `Bad_InternalError` (none of the result codes of §9.1.3 is for a store failure); a hook sees the undo as a Revert. A write with an unknown outcome fences the store: `Store.Settle`, or the next change, finds what landed and writes the configuration the server has back, so a restart never brings a change the server did not apply |
 | Not written | A component with 0:NotPersisted TRUE (§6.2.2 Table 4: the Boolean in namespace 0 in its ConnectionProperties, GroupProperties, DataSetWriterProperties or DataSetReaderProperties), with what is below it, and a DataSetWriter of a PublishedDataSet that is not written. A configuration that is not valid without them (an Action WriterGroup with a PublishingInterval of 0 whose writers are all NotPersisted) is refused with `Bad_ConfigurationError` |
 | Owned elsewhere | The components a `server.PubSubComponentOwner` keeps (`Server.SetPubSubComponentOwner`). `uafx/fxserver.EnableConnections` registers the `Connections`: the components EstablishConnections creates are theirs (restored from `ConnectionOptions.Store` with a persistent ConnectionEndpoint, gone with a non-persistent one) ([uafx.md](uafx.md#persistence)) |
@@ -1980,13 +2031,14 @@ srv, _ := server.New(
 |-----------|--------|
 | Validation | New channels and sessions, and every renewal of a SecurityToken (Part 4 §6.1.7), validate the client application certificate against the trust list (Part 4 §6.1.3): a complete chain with a trusted certificate, issuer certificates as intermediates, and the current CRL of every CA of the chain unless `WithTrustListValidation` suppresses an unknown status; a revoked certificate is never accepted. The client is told `Bad_SecurityChecksFailed`, the audit events have the detail ([security guide](security.md#validating-client-certificates-server)). The other groups validate the same way, with `HTTPSTrustListValidation`, `UserTokenTrustListValidation` and `CertificateGroup.TrustListValidation`. It replaces `WithClientTrustList` and `WithClientCertificateTrustList` (`New` refuses both) |
 | Trust list input | CloseAndUpdate decodes the TrustListDataType exactly; every certificate and CRL must parse, a CRL must be signed by a CA of the lists; at most 1024 entries and `MaxTrustListSize` bytes (default 1 MiB; `Bad_EncodingLimitsExceeded` beyond). A list without the CRLs of its CAs is accepted ("All suppressible errors shall be ignored", Part 12 §7.8.2.5) and refuses their clients once applied, the manager too. `Server.SetGroupTrustList` replaces a list from the application, for one pulled from a GDS |
-| Transactions | AddCertificate, RemoveCertificate, CloseAndUpdate and UpdateCertificate collect their changes in a transaction of the calling session (Part 12 §7.10.2); they take effect at ApplyChanges, CancelChanges drops them, another session gets `Bad_TransactionPending` for a change and `Bad_SessionIdInvalid` for ApplyChanges and CancelChanges (§7.10.9, §7.10.11). Without an active transaction ApplyChanges and CancelChanges are `Bad_NothingToDo`, and ApplyChanges is `Bad_InvalidState` while a TrustList is open for writing: nothing is applied, and it can be called again once the TrustList is closed (§7.10.9). The end of the session cancels its transaction at once and discards the pending changes (§7.10.2, §7.10.9), with the handles of its TrustList files and what they hold without CloseAndUpdate. An ApplyChanges that fails (a certificate to delete that is in use, a `Store` that cannot write) applies nothing and discards the transaction: "If any errors are found then all changes are discarded" (§7.10.2). `ApplyImmediately` applies every change when its method returns |
+| Transactions | AddCertificate, RemoveCertificate, CloseAndUpdate and UpdateCertificate collect their changes in a transaction of the calling session (Part 12 §7.10.2); they take effect at ApplyChanges, CancelChanges drops them, another session gets `Bad_TransactionPending` for a change and `Bad_SessionIdInvalid` for ApplyChanges and CancelChanges (§7.10.9, §7.10.11). Without an active transaction ApplyChanges and CancelChanges are `Bad_NothingToDo`, and ApplyChanges is `Bad_InvalidState` while a TrustList is open for writing: nothing is applied, and it can be called again once the TrustList is closed (§7.10.9). The end of the session cancels its transaction at once and discards the pending changes (§7.10.2, §7.10.9), with the handles of its TrustList files and what they hold without CloseAndUpdate. ApplyChanges validates an application instance certificate again when the trust list of its group changed after UpdateCertificate (the status is that of UpdateCertificate, with the certificate in the TransactionDiagnostics). An ApplyChanges that fails (such a certificate, one to delete that is in use, a `Store` that cannot write) applies nothing and discards the transaction: "If any errors are found then all changes are discarded" (§7.10.2). `ApplyImmediately` applies every change when its method returns |
 | UpdateCertificate | Replaces the certificate of its group and type: an application instance certificate (RSA, ECDSA on NIST and Brainpool curves, Ed25519, Ed448) or the HTTPS certificate of the DefaultHttpsGroup. The key is the one of the last CreateSigningRequest or CreateSelfSignedCertificate, the current key, or a `PEM` or `PFX` (PKCS #12, password from `PFXPassword`; a wrong one is `Bad_NotSupported`) private key. An application instance certificate, of a group of the application too, must carry the server's ApplicationUri and is validated with the trust list of its group, that of the transaction if it has one (Part 12 §7.10.5, Part 4 §6.1.3): its issuers must be in the list (`Bad_CertificateChainIncomplete`), the certificate or one of them, a self-signed certificate itself, must be trusted (`Bad_CertificateUntrusted`) and none revoked (`Bad_CertificateRevoked`, `Bad_CertificateIssuerRevoked`); the errors that may be suppressed, the validity period among them, are ignored and the IssuerCertificates argument is not looked at. Add the CA to the trust list first. A certificate of another type must be valid now and issued by one of the issuer certificates when they are given |
 | After ApplyChanges | New channels and the endpoints use the new certificate, new TLS handshakes the new HTTPS certificate; channels and connections already open keep theirs and keep working. A channel whose client certificate the new application trust list does not accept is closed once its requests, ApplyChanges among them, are answered (Part 12 §7.10.9; ResetToServerDefaults does the same); its session can be activated again on a channel that is accepted. A session whose X.509 user certificate a changed user trust list does not accept is closed with its subscriptions, and so is one of opc.https or opcua+uajson whose application certificate is not accepted |
 | CreateSigningRequest | PKCS #10 for the current key or, with `regeneratePrivateKey`, a new key of the certificate type: RSA (2048, 3072 or 4096 bits), ECDSA P-256 / P-384, brainpoolP256r1 / brainpoolP384r1, Ed25519 or Ed448 (nonce of at least 32 bytes) |
 | CreateSelfSignedCertificate | A new key and a self-signed certificate for a group and type that has none (Part 12 §7.10.6); it takes effect at ApplyChanges. `Bad_InvalidState` for one that has a certificate, counting the transaction: DeleteCertificate in the same transaction empties it, and the two replace the certificate. At least one DNS name or IP address; the subject defaults to the name and manufacturer of the server for an application instance certificate and is required for the others, for an HttpsCertificateType with one of the names as its common name (`Bad_InvalidArgument`). The validity period begins one day ago and is LifetimeInDays long, so a certificate of 365 days ends in 364; at least 2 days, less (0 among them, which is no default) is `Bad_NotSupported` (library interpretation, LIMITATIONS.md). The ApplicationUri is a SAN. `Bad_OutOfRange` for a key size, `Bad_NotSupported` for another parameter the server cannot make a certificate for |
 | DeleteCertificate | Removes the certificate of a group and type at ApplyChanges (Part 12 1.05 §7.10); `Bad_InvalidState` if there is none, counting the transaction. ApplyChanges refuses (`Bad_InvalidState`, in the TransactionDiagnostics, and discards the transaction) to delete the certificate the endpoints advertise, or the HTTPS certificate while there are opc.https / opc.wss endpoints. A deleted type stays in CertificateTypes: CreateSigningRequest with a new key, UpdateCertificate or CreateSelfSignedCertificate fill it again, also in the same transaction. A `CertificateDeleteStore` persists deletions |
 | GetCertificates | The certificate types and certificates of a group (Part 12 §7.10.8) |
+| Audit events | With `server.WithAuditing(true)`: CertificateUpdateRequestedAuditEventType for every UpdateCertificate, with a null PrivateKey (Part 12 §7.10.26); TrustListUpdateRequestedAuditEventType for every CloseAndUpdate, AddCertificate and RemoveCertificate (§7.8.2.12), also refused ones; CertificateUpdatedAuditEventType for each certificate (§7.10.27) and TrustListUpdatedAuditEventType for each trust list (§7.8.2.13) that ApplyChanges, ResetToServerDefaults or, with `ApplyImmediately`, another Method changed. The TrustList objects of `ServeTrustList`, those of a GDS among them, report the events of a TrustList. A change by `SetGroupTrustList` is no Method call and has none |
 | ResetToServerDefaults | Back to the trust lists, certificates and keys the server was configured with (stored through `Store`; `pushstore` empties itself), the groups of the application included; certificates the configuration does not have are deleted. `Bad_TransactionPending` while another session has a transaction; `Bad_InternalError`, with nothing changed, when the `Store` cannot write |
 | Group trust lists | The DefaultUserTokenGroup trust list validates X.509 user tokens before a `WithX509UserValidator` is asked; the DefaultHttpsGroup trust list validates TLS client certificates when `HTTPSClientCertificates` is `HTTPSClientCertificatesVerifyIfGiven` or `HTTPSClientCertificatesRequire` |
 | Alarms | `Alarms: &server.CertificateAlarms{ExpirationLimit, CheckInterval}` adds CertificateExpired (active from `ExpirationLimit`, default 14 days, before the group certificate expires; severity 900 once expired) and TrustListOutOfDate (active when a trust list was not updated for `TrustListUpdateFrequency`) conditions in the namespace `server.CertificateAlarmsNamespaceURI`, evaluated every `CheckInterval` (default 1 minute) and on every change |
@@ -2120,7 +2172,7 @@ defer gd.Close() // before srv.Close; makes later calls fail with Bad_Shutdown
 | Trust list | GetCertificateGroups, GetCertificates (the valid certificates of a group, of all groups of the application for a null CertificateGroupId, OPC 10000-12 §7.9.8), GetTrustList and the TrustList object of each group (the CA certificates and their CRLs, plus the certificates a CertificateAuthorityAdmin adds), GetCertificateStatus, RevokeCertificate, CheckRevocationStatus; `GDS.TrustList`, `GDS.GroupTrustList` |
 | Authorization | Directory queries are open; register / update / unregister need DiscoveryAdmin; certificate requests, revocation and the trust list need CertificateAuthorityAdmin over SignAndEncrypt, or the application itself (a certificate the GDS issued to it, or one `Config.SelfAdmin` accepts); the TrustList object needs SecurityAdmin to write |
 | RolePermissions | The methods carry the RolePermissions of the GDS NodeSet (Call for DiscoveryAdmin, CertificateAuthorityAdmin, ...); the GDS refuses a session none of whose roles may call a method, except an application calling the self-administration methods for itself. `server.RBACAccessController` applies them too, before the GDS, and so refuses self-administration by an application without a role |
-| Audit events | With `server.WithAuditing(true)`: ApplicationRegistrationChangedAuditEventType, CertificateRequestedAuditEventType, CertificateDeliveredAuditEventType and CertificateRevokedAuditEventType of the GDS NodeSet, on the Server object and the Directory, without passwords and private keys; an `EventAccessController` filters them (RBAC: ReceiveEvents for SecurityAdmin) |
+| Audit events | With `server.WithAuditing(true)`: ApplicationRegistrationChangedAuditEventType, CertificateRequestedAuditEventType, CertificateDeliveredAuditEventType and CertificateRevokedAuditEventType of the GDS NodeSet, on the Server object and the Directory, without passwords and private keys, and the TrustListUpdateRequestedAuditEventType and TrustListUpdatedAuditEventType of the TrustList objects; an `EventAccessController` filters them (RBAC: ReceiveEvents for SecurityAdmin) |
 | Persistence | `Config.Store` (`gdsserver.Store`): applications, requests, issuers with their keys and CRLs, the trust list additions; `NewMemoryStore` keeps them in memory, `NewFileStore(dir)` in a directory (one JSON file per record, written to a temporary file, synced and renamed; files 0600, directories 0700). A GDS attached again to the same Store continues with its state |
 
 The pull model is verified against the Global Discovery Server and the GDS

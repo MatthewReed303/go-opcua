@@ -104,8 +104,10 @@ func (c *Connections) adopt(ac *automationComponent, fe *ua.NodeID) {
 		if v, ok := val(c.value(c.childID(n, "Mode"))).(int32); ok {
 			e.mode = uafx.PubSubConnectionEndpointMode(v)
 		}
-		if v, ok := val(c.value(c.childID(n, "CleanupTimeout"))).(float64); ok && v >= 0 {
-			e.cleanup = time.Duration(v * float64(time.Millisecond))
+		if v, ok := val(c.value(c.childID(n, "CleanupTimeout"))).(float64); ok {
+			if d, ok := (&uafx.PubSubConnectionEndpointParameter{CleanupTimeout: v}).CleanupTimeoutDuration(); ok {
+				e.cleanup = d
+			}
 		}
 		e.inputs, _ = val(c.value(c.childID(n, "InputVariables"))).([]*ua.NodeID)
 		e.outputs, _ = val(c.value(c.childID(n, "OutputVariables"))).([]*ua.NodeID)

@@ -118,6 +118,15 @@ one. A publisher that restarted, counting from 1 again, is then taken again
 (`SequenceResyncs`); before, its messages are older and ignored. Without a
 MessageReceiveTimeout the sequence numbers are kept.
 
+A writer that is removed and added again while the runtime exists, which is what
+a change of a DataSetWriter, WriterGroup, PubSubConnection or PublishedDataSet
+through the PubSubConfiguration file or the Methods is, goes on with its sequence
+number; so do the NetworkMessages of its group and, under the same token, their
+MessageNonces. A writer is the same by the Address and PublisherId of its
+connection and its DataSetWriterId, a group by these, its WriterGroupId and
+SecurityGroupId. The numbers of the last 4096 removed components are kept, in
+memory.
+
 `Start` opens the transports in the background. `Ready` waits until every
 running connection has opened its transport and made its first
 subscriptions (readers, discovery listener, Action requests and responses):
@@ -140,6 +149,8 @@ group := pubsub.JSONWriterGroup("Group", 1, time.Second, "plant/line1",
 ```
 
 `MQTTConnection(..., pubsub.MappingUADP)` sends UADP over the broker instead.
+The profile of the connection sets the message mapping (Part 14 §6.2.7.2):
+MessageSettings of the other mapping are refused, also on datagram profiles.
 Topics are the `QueueName` of the writer (or group) and of the reader;
 `SetWriterQueue` / `SetReaderQueue` also set the metadata queue, on which the
 publisher sends retained `ua-metadata` messages. `WithTransportConfig` sets
@@ -508,9 +519,92 @@ cfg, err := r.ReadConfiguration(ctx)
 - `server.WithPubSubAuthorizer` gets the method names (Open, Read, Write,
   CloseAndUpdate, ReserveIds, ...).
 
-Not supported: SubscribedDataSets, SecurityGroups and PubSubKeyPushTargets
-references (Bad_NotSupported); the DefaultSecurityKeyServices,
-ConfigurationProperties and ConfigurationVersion of the file are ignored.
+The DefaultSecurityKeyServices of the file replace those of the server unless
+they are null or empty; the ConfigurationProperties are merged by key, a null
+value deletes one (§9.1.3.7.6). Both are in the file, the Properties of
+PublishSubscribe and the store of `server.WithPubSubStore`. They are applied
+unless RequireCompleteUpdate is TRUE and a reference failed; a
+ConfigurationProperty with the name of a credential is not in the file and its
+value is null in the address space (a file that was read and is written back
+keeps it). The DefaultSecurityKeyServices are the SecurityKeyServices of the
+groups and DataSetReaders that have none (§6.2.12.4), for the caller check of
+SetSecurityKeys (§9.1.3.3) and, with
+`sks.PullerOptions.DefaultSecurityKeyServices`
+(`Server.PubSubDefaultSecurityKeyServices`), for the pull.
+
+#### SecurityGroups and push targets
+
+On a server with `EnableSecurityKeyService` the file has its SecurityGroups
+(§6.2.12.2), without keys, and with `SKSKeyPusher` its PubSubKeyPushTargets
+(§6.2.12.3, §8.6.2), without identities, and CloseAndUpdate changes them;
+without, the references are Bad_NotSupported:
+
+```go
+res, err := r.UpdateConfiguration(ctx, &ua.PubSubConfiguration2DataType{
+	SecurityGroups:       []*ua.SecurityGroupDataType{group},
+	PubSubKeyPushTargets: []*ua.PubSubKeyPushTargetDataType{target}, // lists the group in SecurityGroups
+}, []*ua.PubSubConfigurationRefDataType{
+	remote.Ref(ua.PubSubConfigurationRefMaskElementAdd, ua.PubSubConfigurationRefMaskReferenceSecurityGroup, 0, 0, 0),
+	remote.Ref(ua.PubSubConfigurationRefMaskElementAdd, ua.PubSubConfigurationRefMaskReferencePushTarget, 0, 0, 0),
+}, true)
+```
+
+- **Names.** The key of a SecurityGroup is its Name, or its SecurityGroupId
+  where the Name is empty (both, different: Bad_InvalidArgument), that of a
+  push target its ApplicationUri. ElementAdd without a name makes one for a
+  SecurityGroup. The ConfigurationValues name the added elements, with a null
+  Identifier (§9.1.3.7.4). ElementMatch is Bad_InvalidArgument: §9.1.3.7.2
+  has no parameters for it.
+- **Parameters.** A SecurityGroup gets the defaults and limits of
+  AddSecurityGroup (§8.5.2), a push target those of AddPushTarget (§8.7.2).
+  Folders that do not exist are made, at most 32 deep, and stay. A push
+  target that lists a SecurityGroup the SKS has not (after the operations on
+  SecurityGroups, which come first) is Bad_ConfigurationError.
+  RolePermissions, GroupProperties and PushTargetProperties are
+  Bad_NotSupported.
+- **ElementModify.** Another SecurityPolicyUri or KeyLifetime invalidates all
+  keys of the SecurityGroup (§6.2.12.2), as InvalidateKeys does, and the new
+  ones are pushed (§8.4.2); a modification of neither keeps them. A push
+  target is connected to the SecurityGroups listed and no others; one with
+  other parameters is replaced (§8.6.1). All its SecurityGroups are pushed
+  (§8.6.2).
+- **Authorization.** CloseAndUpdate "may require different user credentials"
+  per element (§9.1.3.7.2): each needs what the Methods that make the change
+  need, next to what CloseAndUpdate needs. That is the channel (Sign at
+  least, or Bad_SecurityModeInsufficient), the Authorizer of the KeyService
+  and the AccessController for the Method:
+
+  | Element | Operations |
+  |---|---|
+  | SecurityGroup, Add | `OpAddSecurityGroup`, and `OpConfigureSecurityGroupFolders` for a new folder |
+  | SecurityGroup, Modify | `OpRemoveSecurityGroup` and those of Add, and `OpInvalidateKeys` where the keys are invalidated |
+  | SecurityGroup, Remove | `OpRemoveSecurityGroup` |
+  | PubSubKeyPushTarget | `OpConfigurePushTargets`, `OpConnectSecurityGroup` for every SecurityGroup listed and `OpDisconnectSecurityGroup` for every other it was connected to |
+
+- **One operation.** The update changes the SKS after the PubSub
+  configuration and its stores, in one change of the KeyService
+  (`security.KeyService.UpdateConfiguration`). When the SKS does not store it
+  the PubSub configuration is restored and the Method fails
+  (Bad_InternalError). `PubSubConfigurationUpdate.Revert` undoes both, or
+  nothing when one changed meanwhile (`server.ErrPubSubChanged`); a
+  SecurityGroup whose removal is undone has new keys, as after InvalidateKeys.
+  The functions of `KeyService.OnChange` and `KeyPusher.OnChange` run in the
+  PubSub transaction then: they do not change the PubSub configuration of the
+  server.
+
+The ConfigurationVersion, a VersionTime (OPC 10000-4 §7.43), is the time of the
+last change, in the file and as the Property of PublishSubscribe (§9.1.3.2,
+§9.1.3.7.1, §9.1.3.7.6). Each change in the PubSub transaction gives it a new,
+greater value: the Methods of §9.1.3, a CloseAndUpdate that applied changes,
+`UpdatePubSubConfiguration`, `Revert` and `ChangePubSubConfiguration`. A change made
+on the runtime directly (`Server.PubSub()`) and the Methods of the Security Key
+Service do not update it. The one of a file that is written is ignored
+(§9.1.3.7.6). `server.WithPubSubStore` keeps it with the configuration: a change
+of components that are not persisted only does not touch the stored one, so that
+the configuration of a restart has its own version. Without a stored one the server
+starts with the current time.
+
+Not supported: SubscribedDataSets references (Bad_NotSupported).
 
 ## Security
 
@@ -526,6 +620,10 @@ of that SecurityGroup from a `security.KeySource`:
 | `sks.NewPuller(rt, sks.PullerOptions{...})` | pull the keys of every secured group whose SecurityKeyServices name an SKS |
 
 Pass it with `pubsub.WithKeySource(id, ks)` or `pubsub.WithKeySourceLookup`.
+`sks.KeySource` calls GetSecurityKeys with StartingTokenId 0 "at a period of half
+the KeyLifetime" (Part 14 §8.3.2), also for Subscribers, and right after a key
+change that leaves it at most one future key; a failed call is tried again with
+backoff (`MinRetry` to `MaxRetry`).
 A secured writer group sends nothing until it has keys; a reader requires at
 least the security mode of its group and rejects messages with unknown tokens,
 bad signatures or weaker security.
@@ -573,7 +671,10 @@ SKS with ApplicationType SERVER (the pull model, Part 14 §6.2.5.4 Table 40;
 a DataSetReader without them takes those of its group), and whose keys the
 runtime has from no other source, it starts a `KeySource` on the first SKS
 that answers and sets it with `SetKeySource`. A first fetch that fails on
-every SKS is tried again with backoff (`MinRetry` to `MaxRetry` of its `Source`);
+every SKS is tried again with backoff (`MinRetry` to `MaxRetry` of its `Source`),
+and it and every later one after the `0:SksPullRetryInterval` of the
+ConnectionProperties in place of the backoff (§6.2.7.4 Table 47; the shortest of
+the connections of the SecurityGroupId, as it was when the first fetch began);
 until then the group has no keys (§5.4.5.3: PreOperational). When the
 configuration no longer has the SecurityGroupId, the Puller removes and
 closes its KeySource; `Close` removes them all. `sks.EndpointDialer` is its
@@ -642,8 +743,42 @@ InvalidateKeys too: a source that asks for no future keys (`NoFutureKeys`, a
 MaxFutureKeyCount of 0) gets an unknown token at every key change and keeps no
 past key, and static keys that change with `SetKeys` need lists that overlap
 (`SetKeys(uri, 1, {k1, k2}, ...)`, then `SetKeys(uri, 2, {k2, k3}, ...)`).
-Not done: the Force key reset bit of the security header (§7.2.4.4.2), see
-[LIMITATIONS.md](../LIMITATIONS.md).
+A DataSetMessage or Action message with the Force key reset bit in its
+security header ("This bit is set if all keys will be made invalid", §7.2.4.4.2
+Table 154) makes the Subscriber ask its KeySource for new keys, if it is a
+`security.KeyRequester`: a `sks.KeySource` fetches, at most once per MinRetry.
+Only a message that passed the verification of its signature and its
+MessageNonce check does that, so neither a forged nor a replayed one. A
+Publisher does not set the bit, see [LIMITATIONS.md](../LIMITATIONS.md).
+
+### Expired keys
+
+A key expires when the next one is due. A `KeyRing` whose last key expired
+keeps using it (`Stale`), for two KeyLifetimes: "If the last available key
+expires and the Publisher does not receive a new key in two times the
+KeyLifetime it shall go into Error state and shall stop sending messages
+secured with the expired key. If a Subscriber receives messages for a key
+longer than two times the KeyLifetime it shall stop processing messages with
+the expired key" (Part 14 §6.2.12.2 Table 89). Then `CurrentKeys` and
+`KeysForToken` return `security.ErrKeyExpired`, which wraps `ErrNoKeys`; past
+keys end the same way. Table 89 does not say when the two KeyLifetimes of the
+Subscriber begin; they are counted from the expiry of the key as those of the
+Publisher, so that a Subscriber processes what a Publisher may still send.
+
+- A WriterGroup with an expired key is in Error, its writers are Paused and
+  nothing is sent; a DataSetReader of an expired key is in Error, its
+  OverrideValueHandling applies and messages secured with the key are refused
+  ("If the updates fail and the PubSub components do not have up to date key
+  material, the state of the affected components change to Error", §5.4.5.3).
+  The keys of readers are checked every second, those of a WriterGroup at every
+  publishing interval.
+- Components that never had keys stay PreOperational (§5.4.5.3).
+- After a pull, a push or `SetKeys` with new keys a WriterGroup is Operational
+  at its next check and a DataSetReader PreOperational until its next message
+  (§6.2.1 Table 2). An expired key that the SKS names as the current one is
+  valid again; the replay protection of its messages goes on.
+- Keys without a KeyLifetime (0) do not expire, nor do those of a KeySource of
+  the application that does not return `ErrKeyExpired`.
 
 ### Pushed keys
 
@@ -770,7 +905,8 @@ have no keys.
 - Removing a push target cancels a push in progress and does not wait for
   it: a SetSecurityKeys request already sent may still be executed.
 
-Not supported: the PubSubKeyPushTargets of a PubSubConfiguration file.
+The PubSubKeyPushTargets of a PubSubConfiguration file:
+[SecurityGroups and push targets](#securitygroups-and-push-targets).
 
 ### SKS persistence
 
@@ -1036,7 +1172,10 @@ upgrade, with the server stopped:
 st, err := pubsubstore.OpenDir(ctx, dir, pubsubstore.Options{Owner: appURI})
 // namespaces is the NamespaceArray of the server.
 cfg, err := st.LoadPubSubConfiguration(ctx, namespaces)
-// Edit cfg until pubsub.Validate(cfg) returns nil.
+// Edit cfg until pubsub.Validate returns nil for its components:
+err = pubsub.Validate(&ua.PubSubConfigurationDataType{
+	PublishedDataSets: cfg.PublishedDataSets, Connections: cfg.Connections, Enabled: cfg.Enabled,
+})
 err = st.StorePubSubConfiguration(ctx, cfg, namespaces)
 err = st.Close()
 ```
@@ -1428,7 +1567,11 @@ res, err := requestor.CallAction(ctx, pubsub.ActionTarget{
   Responder only accepts for the host the request came from or a multicast
   group. Without a ResponseAddress they go to the IP address and port the request
   came from (UDP unicast, §7.3.2.3), on multicast and broadcast to its own
-  connection address. The writer group of a
+  connection address. A Requestor whose connection has the Address of UDP unicast,
+  `opc.udp://localhost[:port]` (or no host), and no `ActionTarget.ResponseAddress`
+  sends the IP address the request leaves from with the port of its connection,
+  as it does not receive on the port it sends from. A Responder takes `localhost`
+  in a ResponseAddress only from a Requestor on its own host. The writer group of a
   Responder (and its Action writers) is PreOperational until its connection
   is subscribed to where the requests arrive (the request queue on a broker,
   after the SUBACK or attach): once it is Operational, requests are heard.

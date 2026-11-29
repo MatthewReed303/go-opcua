@@ -128,6 +128,7 @@ var (
 	ErrConditionUnsupport = errors.New("server: condition type does not have this state")
 	ErrBranchUnknown      = errors.New("server: condition branch not found")
 	ErrTooManyBranches    = errors.New("server: too many condition branches")
+	ErrConditionSeverity  = errors.New("server: condition severity out of range (1 to 1000)")
 )
 ```
 
@@ -222,6 +223,8 @@ AccessController defines the interface for controlling access to server operatio
 Each method is called before the corresponding service executes. Return [ua.StatusOK](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusOK) to allow the operation, or an appropriate status code (e.g., [ua.StatusBadUserAccessDenied](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusBadUserAccessDenied)) to deny it.
 
 CheckRead is also asked for every data MonitoredItem: when it is created, when it is sampled and when its values are put into a Publish or Republish response, outside of a request and concurrently, also without [WithParallelSessions](#func-withparallelsessions). An item that it denies with [ua.StatusBadUserAccessDenied](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusBadUserAccessDenied) or [ua.StatusBadNotReadable](https://pkg.go.dev/github.com/otfabric/go-opcua/ua#StatusBadNotReadable) is created and reports the status (Part 4 §5.13.2.1). The items report a change of what it answers with their next sample or Publish response; call [Server.ChangeNotification](#func-server-changenotification) for the node to have it reported at once. The server itself sees to it when the user, the roles or the channel of a session change.
+
+CheckBrowse is asked for the Node of a Browse, BrowseNext, Query or TranslateBrowsePathsToNodeIds and for the target of each Reference that these return or follow: the References to a Node it denies are left out (Part 3 §8.55, Browse).
 
 The [Session](#type-session) parameter is the session of the request (nil without one): its SessionId, user identity and roles, for role-based or user-based access control.
 
@@ -882,7 +885,8 @@ Clock is the time source of the alarm timers: shelving, OnDelay / OffDelay, ReAl
 ```go
 type Condition struct {
 
-	// targets are the notifiers whose event items receive the events.
+	// notifiers are the nodes that report the events, with those above
+	// them (targets): the source and ConditionConfig.Notifiers.
 
 	// table are the components of the instance.
 
@@ -902,6 +906,9 @@ type Condition struct {
 
 	// metricsTouched are the AlarmMetrics a change counted in, to notify
 	// after the change (mu).
+
+	// actions are the actions of a change whose audit events are to be
+	// reported after the change (mu).
 
 }
 ```
@@ -1118,14 +1125,18 @@ type ConditionConfig struct {
 	Name string
 	// Source is the SourceNode of the condition's events: the object or
 	// variable the condition is about. It gets a HasCondition and a
-	// HasComponent reference to the condition and becomes an event
-	// notifier. Required.
+	// HasComponent reference to the condition. An object becomes an event
+	// notifier (HasNotifier), a variable or method an event source
+	// (HasEventSource) of the Server object, unless another notifier refers
+	// to it already. Required.
 	Source *ua.NodeID
 	// SourceName is reported in the events. Default: the BrowseName of
 	// Source.
 	SourceName string
 	// Notifiers are further event notifiers that report the events of the
-	// condition, in addition to Source and the Server object.
+	// condition, in addition to Source, the Server object and the notifiers
+	// above them, which refer to them with HasNotifier or HasEventSource.
+	// They get the SubscribeToEvents bit of the EventNotifier attribute.
 	Notifiers []*ua.NodeID
 	// ConditionClassID / ConditionClassName classify the condition.
 	// Default: BaseConditionClassType.
@@ -3657,6 +3668,14 @@ type Option func(*serverConfig) error
 
 Option is an option function type to modify the configuration.
 
+#### func AllowInvalidUserTokenPadding
+
+```go
+func AllowInvalidUserTokenPadding() Option
+```
+
+AllowInvalidUserTokenPadding accepts a password in the legacy format (Part 4 §7.40.2.2) that is followed by padding which is not all zeros: "Servers shall reject UserIdentityTokens with invalid padding. Administrators shall be able to configure Servers to accept UserIdentityTokens with invalid padding." Use it only for a client that cannot do better.
+
 #### func AllowUsernameOnNone
 
 ```go
@@ -4447,6 +4466,14 @@ type PubSubChange struct {
 	// [PubSubConfigurationUpdate.Moved]; nil for the other changes.
 	Moved []PubSubComponentMove
 
+	// top: the top-level fields, SecurityGroups or push targets changed too,
+	// which the hook does not see.
+
+	// applied: the change is a CloseAndUpdate, which updates the
+	// ConfigurationVersion also when it changed nothing.
+
+	// version is the ConfigurationVersion the change gives the configuration.
+
 	// ids are the components before the change by path, for a
 	// PubSubConfigurationRestorer; nil for another hook.
 
@@ -4524,7 +4551,10 @@ type PubSubConfigurationStore interface {
 	// NodeId in a namespace the server does not have included, fails the
 	// restore: the server does not start with a configuration other than
 	// the latest one.
-	LoadPubSubConfiguration(ctx context.Context, namespaces []string) (*ua.PubSubConfigurationDataType, error)
+	//
+	// The SecurityGroups and PubSubKeyPushTargets of a configuration are kept
+	// by the stores of the Security Key Service (package pubsub/sksstore).
+	LoadPubSubConfiguration(ctx context.Context, namespaces []string) (*ua.PubSubConfiguration2DataType, error)
 	// StorePubSubConfiguration makes cfg, whose NodeIds are in the
 	// namespaces of namespaces, the stored configuration, all or nothing.
 	// It returns nil when cfg is durable. On an error the server does not
@@ -4533,8 +4563,11 @@ type PubSubConfigurationStore interface {
 	// configuration it held before, or refuse later writes until it does,
 	// so that a restarted server never starts with a change it did not
 	// apply. cfg leaves out the components with 0:NotPersisted TRUE and
-	// those a [PubSubComponentOwner] keeps; the store does not keep it.
-	StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfigurationDataType, namespaces []string) error
+	// those a [PubSubComponentOwner] keeps; the store does not keep it. It has
+	// the PublishedDataSets, the Connections, Enabled, the
+	// DefaultSecurityKeyServices, the ConfigurationProperties and the
+	// ConfigurationVersion.
+	StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfiguration2DataType, namespaces []string) error
 }
 ```
 
@@ -4558,6 +4591,9 @@ type PubSubConfigurationUpdate struct {
 	// new one and not listed. Computed in the PubSub transaction.
 	Moved []PubSubComponentMove
 
+	// The top-level fields before and after, and the undo of the changes of
+	// SecurityGroups and push targets (nil: none).
+
 }
 ```
 
@@ -4577,7 +4613,7 @@ Created reports whether the update added the component id to the PubSub runtime:
 func (u *PubSubConfigurationUpdate) Revert() error
 ```
 
-Revert restores the configuration the update replaced, provided the configuration is still the one the update applied: else it changes nothing and returns ErrPubSubChanged. It does nothing for an update that applied no changes. The ids the update used stay released.
+Revert restores the configuration the update replaced, provided the configuration is still the one the update applied: else it changes nothing and returns ErrPubSubChanged. It does nothing for an update that applied no changes. The ids the update used stay released. A SecurityGroup the update removed comes back with new keys (pubsub/security.KeyService.UpdateConfiguration).
 
 Revert is safe for concurrent use: calls run one after the other in the PubSub transaction, and those after the first that restored the configuration do nothing.
 
@@ -5401,7 +5437,7 @@ SecurityKeyService is a KeyService published in the address space of a server by
 func (h *SecurityKeyService) Close()
 ```
 
-Close detaches the server from the KeyService and the KeyPusher: groups and push targets added or removed later no longer change the address space. The methods stay registered, and the KeyPusher stays open.
+Close detaches the server from the KeyService and the KeyPusher: groups and push targets added or removed later no longer change the address space, and CloseAndUpdate does not change them. The methods stay registered, and the KeyPusher stays open.
 
 #### func (SecurityKeyService) KeyService
 
@@ -5468,6 +5504,9 @@ type Server struct {
 
 	SubscriptionService  *SubscriptionService
 	MonitoredItemService *MonitoredItemService
+	// unstarted is set until Start has made the services, which what runs
+	// beside it (a notification of the application, of a configuration
+	// that is restored) may look for; see monitoredItems.
 
 	// view and query hold the Browse and Query continuation points, which
 	// are released with their session (sessionRemoved).
@@ -5756,7 +5795,7 @@ EnableSecurityKeyPush makes the server a target of SetSecurityKeys (Part 14 §9.
 
 The method only runs over a SignAndEncrypt secure channel and for callers the SKSAuthorizer allows. Unknown groups are Bad\_NotFound, a policy other than the ring's Bad\_SecurityPolicyRejected and keys of the wrong length Bad\_SecurityChecksFailed (as open62541). Call it before Start.
 
-"The OPC UA Client calling this Method shall be the SKS application with the ApplicationUri that matches the ApplicationUri in the SecurityKeyServices parameter of the WriterGroup, ReaderGroup or DataSetReader objects using the SecurityGroupId" (§9.1.3.3): on a server with a PubSub runtime ([WithPubSub](#func-withpubsub)), or with the option [SKSConfiguration](#func-sksconfiguration), the client certificate of the secure channel must be for the ApplicationUri of an element of the SecurityKeyServices of a WriterGroup, ReaderGroup or DataSetReader of the configuration that secures messages with the SecurityGroupId (a DataSetReader without SecurityKeyServices has those of its ReaderGroup, §6.2.9.11), else the call is Bad\_UserAccessDenied: also when the configuration has no such object, or none of them names an SKS. Without either there is no configuration to compare with, and the Authorizer alone decides.
+"The OPC UA Client calling this Method shall be the SKS application with the ApplicationUri that matches the ApplicationUri in the SecurityKeyServices parameter of the WriterGroup, ReaderGroup or DataSetReader objects using the SecurityGroupId" (§9.1.3.3): on a server with a PubSub runtime ([WithPubSub](#func-withpubsub)), or with the option [SKSConfiguration](#func-sksconfiguration), the client certificate of the secure channel must be for the ApplicationUri of an element of the SecurityKeyServices of a WriterGroup, ReaderGroup or DataSetReader of the configuration that secures messages with the SecurityGroupId (a DataSetReader without SecurityKeyServices has those of its ReaderGroup, §6.2.9.11, and a group without has the DefaultSecurityKeyServices of the server, §6.2.12.4), else the call is Bad\_UserAccessDenied: also when the configuration has no such object, or none of them names an SKS. Without either there is no configuration to compare with, and the Authorizer alone decides.
 
 #### func (Server) EnableSecurityKeyService
 
@@ -5780,6 +5819,8 @@ AddSecurityGroup adjusts a MaxPastKeyCount + MaxFutureKeyCount above 65534 (see 
 GetSecurityKeys and GetSecurityGroup only run over a SignAndEncrypt secure channel, the other methods, which carry no keys, over a Sign channel too ("at least a signed communication channel", §8.4.2, §8.4.3, §8.5.2, §8.5.3; Bad\_SecurityModeInsufficient); all of them only for callers the Authorizer of ks allows (Bad\_UserAccessDenied). Call it once, before Start.
 
 With the option [SKSKeyPusher](#func-skskeypusher) it implements the push model too: the Methods AddPushTarget, RemovePushTarget, AddPushTargetFolder and RemovePushTargetFolder of PublishSubscribe.KeyPushTargets (i=25440) and of every folder below it, and a PubSubKeyPushTargetType node per push target with its Properties, ConnectSecurityGroups, DisconnectSecurityGroups and TriggerKeyUpdate, and a HasPushedSecurityGroup reference to every SecurityGroup connected to it. These Methods also run over a Sign channel (§8.6.3 to §8.7.3).
+
+On a server with [WithPubSub](#func-withpubsub) the PubSubConfiguration file has the SecurityGroups and push targets, and CloseAndUpdate changes them (§9.1.3.7.2, §9.1.3.7.6), with the demands of the Methods above for each element. ks and the KeyPusher then call the functions of their OnChange within the PubSub transaction: those do not change the PubSub configuration of the server.
 
 #### func (Server) Endpoints
 
@@ -5909,6 +5950,14 @@ func (s *Server) PubSubComponentID(nodeID *ua.NodeID) (pubsub.ComponentID, bool)
 
 PubSubComponentID returns the PubSub component of an object of the information model.
 
+#### func (Server) PubSubDefaultSecurityKeyServices
+
+```go
+func (s *Server) PubSubDefaultSecurityKeyServices() []*ua.EndpointDescription
+```
+
+PubSubDefaultSecurityKeyServices returns the DefaultSecurityKeyServices of the PubSub configuration: those of the groups and DataSetReaders that have no SecurityKeyServices (Part 14 §6.2.12.4). CloseAndUpdate sets them, and [WithPubSubStore](#func-withpubsubstore) keeps them. It is the DefaultSecurityKeyServices of an sks.Puller on the runtime of the server. The caller does not change the elements.
+
 #### func (Server) PubSubNodeID
 
 ```go
@@ -6009,7 +6058,9 @@ The event goes to the event items of the Server object, of the notifiers given a
 func (s *Server) ReportEvent(ev *BaseEvent, notifiers ...*ua.NodeID)
 ```
 
-ReportEvent reports an event at the Server Object, "the root notifier of a Server", through which "All Events of the Server shall be accessible" (Part 5 §8.3.2, Part 3 §7.17), at the notifiers given, and at the notifiers that refer to one of them with HasNotifier, directly or through others ("If the TargetNode of a Reference of this type generates an Event, then this Event shall also be provided in the SourceNode of the Reference", Part 3 §7.18). It is one event, with the same EventId, Time and ReceiveTime at every notifier, and it is reported once at each. The event gets the fields of [BaseEvent](#type-baseevent) the application leaves unset. [Server.ReportAuditEvent](#func-server-reportauditevent) reports audit events.
+ReportEvent reports an event at the Server Object, "the root notifier of a Server", through which "All Events of the Server shall be accessible" (Part 5 §8.3.2, Part 3 §7.17), at its SourceNode, at the notifiers given, and at the notifiers above them: those that refer to one of them with HasEventSource, HasNotifier or a subtype, directly or through others ("If the TargetNode of a Reference of this type generates an Event, then this Event shall also be provided in the SourceNode of the Reference", Part 3 §7.18). It is one event, with the same EventId, Time and ReceiveTime at every notifier, and it is reported once at each. The event gets the fields of [BaseEvent](#type-baseevent) the application leaves unset. [Server.ReportAuditEvent](#func-server-reportauditevent) reports audit events.
+
+Clients subscribe to the notifiers whose EventNotifier attribute has the SubscribeToEvents bit (Part 3 §5.5.1, §8.59), which the application sets.
 
 #### func (Server) ReservePubSubIDs
 

@@ -34,14 +34,22 @@
 //	pds/<h>       a PublishedDataSetDataType,
 //	conn/<h>      a PubSubConnectionDataType with its groups, writers
 //	              and readers: a format byte (1), the NamespaceArray the
-//	              NodeIds of the record are in (a list of strings as in
-//	              root) and the structure in the OPC UA Binary encoding
-//	              (Part 6 §5.2).
+//	              NodeIds and QualifiedNames of the record are in (a list
+//	              of strings as in root) and the structure in the OPC UA
+//	              Binary encoding (Part 6 §5.2).
+//	top           the DefaultSecurityKeyServices,
+//	              ConfigurationProperties and ConfigurationVersion, where
+//	              there are any: a PubSubConfiguration2DataType without
+//	              other fields, written as conn/<h> is.
 //
 // <h> is the first 16 bytes of the SHA-256 of the Name, in hexadecimal.
-// The NodeIds of a record are mapped to the NamespaceArray of the server
-// when it is loaded; a NodeId in a namespace the server does not have fails
-// the load (ErrNamespace). An ExtensionObject the library has no Go type
+// The NodeIds and QualifiedNames of a record are mapped to the
+// NamespaceArray of the server when it is loaded; one in a namespace the
+// server does not have fails the load (ErrNamespace). A QualifiedName with an
+// index beyond the NamespaceArray of the record names no namespace and is
+// left. A DataSetMetaDataType with namespaces of its own is left too: they
+// are what its NodeIds and QualifiedNames are in (Part 5 §12.31, Part 14
+// §6.2.3.2.2). An ExtensionObject the library has no Go type
 // for is stored with its body as it is; its TypeId is mapped, the NodeIds
 // in its body cannot be. What the server leaves out is not stored: the
 // components with 0:NotPersisted TRUE (Part 14 §6.2.2 Table 4) and those a
@@ -216,7 +224,7 @@ func diff(cur, want map[string][]byte) fxstore.Batch {
 // that change. It settles the store first. An error wraps
 // fxstore.ErrNotCommitted when nothing of cfg is durable; any other error
 // is an unknown outcome, which fences the store until Settle.
-func (s *Store) StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfigurationDataType, namespaces []string) error {
+func (s *Store) StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfiguration2DataType, namespaces []string) error {
 	want, err := records(cfg, namespaces)
 	if err != nil {
 		return fxstore.AsNotCommitted(err)
@@ -246,11 +254,11 @@ func (s *Store) StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConf
 	}
 }
 
-// LoadPubSubConfiguration returns the stored configuration with its NodeIds
-// in the namespaces of namespaces, nil when the store holds none. A NodeId
-// in a namespace that namespaces does not have fails with ErrNamespace.
+// LoadPubSubConfiguration returns the stored configuration with its NodeIds and
+// QualifiedNames in the namespaces of namespaces, nil when the store holds none.
+// One in a namespace that namespaces does not have fails with ErrNamespace.
 // The configuration belongs to the caller.
-func (s *Store) LoadPubSubConfiguration(_ context.Context, namespaces []string) (*ua.PubSubConfigurationDataType, error) {
+func (s *Store) LoadPubSubConfiguration(_ context.Context, namespaces []string) (*ua.PubSubConfiguration2DataType, error) {
 	st, err := decodeState(s.d.State())
 	if err != nil || st == nil {
 		return nil, err
@@ -263,6 +271,11 @@ func (s *Store) LoadPubSubConfiguration(_ context.Context, namespaces []string) 
 	for i, c := range st.conns {
 		if err := newNSMap(st.cnNS[i], namespaces).remap(c); err != nil {
 			return nil, fmt.Errorf("pubsubstore: the PubSubConnection %q: %w", c.Name, err)
+		}
+	}
+	if st.top != nil {
+		if err := newNSMap(st.topNS, namespaces).remap(st.top); err != nil {
+			return nil, fmt.Errorf("pubsubstore: the top-level fields: %w", err)
 		}
 	}
 	return st.config(), nil

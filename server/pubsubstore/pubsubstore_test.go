@@ -30,11 +30,11 @@ var nsA = []string{"http://opcfoundation.org/UA/", "urn:server", "urn:a", "urn:b
 // config returns a configuration with NodeIds in the namespaces 2 and 3 of
 // nsA: published variables, targets of a reader, a NodeId in a Variant of
 // the ConnectionProperties and an ExpandedNodeId.
-func config(conns ...string) *ua.PubSubConfigurationDataType {
+func config(conns ...string) *ua.PubSubConfiguration2DataType {
 	pds := pubsub.PublishedDataItems("Data",
 		pubsub.Var("x", ua.NewStringNodeID(2, "x"), ua.TypeIDDouble),
 		pubsub.Var("y", ua.NewFourByteNodeID(3, 10), ua.TypeIDInt32))
-	cfg := &ua.PubSubConfigurationDataType{Enabled: true, PublishedDataSets: []*ua.PublishedDataSetDataType{pds}}
+	cfg := &ua.PubSubConfiguration2DataType{Enabled: true, PublishedDataSets: []*ua.PublishedDataSetDataType{pds}}
 	for i, name := range conns {
 		c := pubsub.UDPConnection(name, "opc.udp://239.0.0.1:4840", uint16(i+1))
 		c.ConnectionProperties = []*ua.KeyValuePair{
@@ -50,6 +50,14 @@ func config(conns ...string) *ua.PubSubConfigurationDataType {
 	return cfg
 }
 
+// withTop sets the top-level fields of cfg, with a NodeId in the namespace 2
+// of nsA.
+func withTop(cfg *ua.PubSubConfiguration2DataType) *ua.PubSubConfiguration2DataType {
+	cfg.DefaultSecurityKeyServices = []*ua.EndpointDescription{{EndpointURL: "opc.tcp://sks:4840", Server: &ua.ApplicationDescription{ApplicationURI: "urn:sks"}}}
+	cfg.ConfigurationProperties = []*ua.KeyValuePair{{Key: &ua.QualifiedName{Name: "Node"}, Value: ua.MustVariant(ua.NewNumericNodeID(2, 7))}}
+	return cfg
+}
+
 func encoded(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := ua.Encode(v)
@@ -57,13 +65,13 @@ func encoded(t *testing.T, v any) []byte {
 	return b
 }
 
-func requireSame(t *testing.T, want, got *ua.PubSubConfigurationDataType) {
+func requireSame(t *testing.T, want, got *ua.PubSubConfiguration2DataType) {
 	t.Helper()
 	require.NotNil(t, got)
 	require.Equal(t, encoded(t, want), encoded(t, got))
 }
 
-func load(t *testing.T, s *Store) *ua.PubSubConfigurationDataType {
+func load(t *testing.T, s *Store) *ua.PubSubConfiguration2DataType {
 	t.Helper()
 	cfg, err := s.LoadPubSubConfiguration(context.Background(), nsA)
 	require.NoError(t, err)
@@ -123,13 +131,61 @@ func TestRoundTrip(t *testing.T) {
 	require.NoError(t, s.StorePubSubConfiguration(ctx, one, nsA))
 	requireSame(t, one, load(t, s))
 	require.Len(t, s.d.State(), 3)
-	empty := &ua.PubSubConfigurationDataType{}
+	empty := &ua.PubSubConfiguration2DataType{}
 	require.NoError(t, s.StorePubSubConfiguration(ctx, empty, nsA))
 	got = load(t, s)
 	require.NotNil(t, got)
 	require.False(t, got.Enabled)
 	require.Empty(t, got.Connections)
 	require.Len(t, s.d.State(), 1)
+}
+
+// TestTopLevel: the DefaultSecurityKeyServices and ConfigurationProperties are
+// one record, only where there are any; the other fields of a file are not
+// stored. Its NodeIds are mapped.
+func TestTopLevel(t *testing.T) {
+	ctx := context.Background()
+	b := &fxstore.MemoryStore{}
+	s := openMem(t, b)
+	cfg := withTop(config())
+	in := withTop(config())
+	in.SecurityGroups = []*ua.SecurityGroupDataType{{Name: "not stored"}}
+	in.PubSubKeyPushTargets = []*ua.PubSubKeyPushTargetDataType{{ApplicationURI: "not stored"}}
+	require.NoError(t, s.StorePubSubConfiguration(ctx, in, nsA))
+	require.Len(t, s.d.State(), 3)
+	requireSame(t, cfg, load(t, s))
+	got, err := s.LoadPubSubConfiguration(ctx, []string{nsA[0], "urn:b", nsA[1], "urn:a"})
+	require.NoError(t, err)
+	require.Equal(t, uint16(3), got.ConfigurationProperties[0].Value.Value().(*ua.NodeID).Namespace())
+	_, err = s.LoadPubSubConfiguration(ctx, []string{nsA[0], "urn:b"})
+	require.ErrorIs(t, err, ErrNamespace)
+
+	top := &ua.PubSubConfiguration2DataType{ConfigurationProperties: cfg.ConfigurationProperties}
+	require.NoError(t, s.StorePubSubConfiguration(ctx, top, nsA))
+	requireSame(t, top, load(t, s))
+	_, err = s.LoadPubSubConfiguration(ctx, []string{nsA[0]})
+	require.ErrorIs(t, err, ErrNamespace)
+
+	require.NoError(t, s.StorePubSubConfiguration(ctx, config(), nsA))
+	requireSame(t, config(), load(t, s))
+	require.Len(t, s.d.State(), 2)
+
+	// The ConfigurationVersion.
+	top = &ua.PubSubConfiguration2DataType{ConfigurationVersion: 7}
+	require.NoError(t, s.StorePubSubConfiguration(ctx, top, nsA))
+	requireSame(t, top, load(t, s))
+	require.Len(t, s.d.State(), 2)
+
+	defer func(e func(any) ([]byte, error)) { encode = e }(encode)
+	encode = func(v any) ([]byte, error) {
+		if _, ok := v.(*ua.PubSubConfiguration2DataType); ok {
+			return nil, errors.New("no")
+		}
+		return ua.Encode(v)
+	}
+	err = s.StorePubSubConfiguration(ctx, withTop(config()), nsA)
+	require.ErrorContains(t, err, "the top-level fields: no")
+	require.Equal(t, fxstore.NotCommitted, fxstore.OutcomeOf(err))
 }
 
 // TestNamespaces: the NodeIds are mapped to the NamespaceArray of the
@@ -155,6 +211,8 @@ func TestNamespaces(t *testing.T) {
 	require.Equal(t, ua.NewStringNodeID(300, "t").String(), tv.TargetVariables[0].TargetNodeID.String())
 	props := got.Connections[0].ConnectionProperties
 	require.Equal(t, ua.NewNumericNodeID(1, 7).String(), props[0].Value.Value().(*ua.NodeID).String())
+	require.Equal(t, "1:Node", props[0].Key.String())
+	require.Equal(t, "Where", props[1].Key.String())
 	require.Equal(t, uint16(300), props[1].Value.Value().(*ua.ExpandedNodeID).NodeID.Namespace())
 
 	// A missing namespace fails.
@@ -205,6 +263,34 @@ func TestRemap(t *testing.T) {
 		F time.Time
 		g *ua.NodeID
 	}{A: nilIface, B: &ua.Variant{}, D: ua.NewNumericNodeID(0, 1), E: []byte{1}, g: ua.NewNumericNodeID(1, 1)}))
+	// QualifiedNames, also in Variants and in the BrowsePath of a select
+	// clause of an event.
+	q := func(ns uint16) *ua.QualifiedName { return &ua.QualifiedName{NamespaceIndex: ns, Name: "n"} }
+	names := []*ua.QualifiedName{q(1), q(0), q(2), q(5)}
+	require.NoError(t, m.remap(&ua.PublishedEventsDataType{SelectedFields: []*ua.SimpleAttributeOperand{{BrowsePath: names}}}))
+	require.Equal(t, []*ua.QualifiedName{q(2), q(0), q(2), q(5)}, names, "an index beyond the NamespaceArray stays")
+	kv := &ua.KeyValuePair{Key: q(1), Value: ua.MustVariant([]*ua.QualifiedName{q(1), q(0)})}
+	require.NoError(t, m.remap(kv))
+	require.Equal(t, q(2), kv.Key)
+	require.Equal(t, []*ua.QualifiedName{q(2), q(0)}, kv.Value.Value())
+	require.ErrorIs(t, newNSMap([]string{"u0", "u1"}, []string{"u0"}).remap(q(1)), ErrNamespace)
+	// A structure with namespaces of its own is left.
+	md := func(ns ...string) *ua.DataSetMetaDataType {
+		return &ua.DataSetMetaDataType{Namespaces: ns, Fields: []*ua.FieldMetaData{{DataType: ua.NewNumericNodeID(1, 3)}}}
+	}
+	own, none := md("urn:own"), md()
+	require.NoError(t, m.remap(&ua.DataSetReaderDataType{DataSetMetaData: own}))
+	require.NoError(t, m.remap(&ua.DataSetReaderDataType{DataSetMetaData: none}))
+	require.Equal(t, uint16(1), own.Fields[0].DataType.Namespace())
+	require.Equal(t, uint16(2), none.Fields[0].DataType.Namespace())
+	for _, v := range []any{
+		&ua.DataTypeSchemaHeader{Namespaces: []string{"urn:own"}, SimpleDataTypes: []*ua.SimpleTypeDescription{{Name: q(1)}}},
+		&ua.UABinaryFileDataType{Namespaces: []string{"urn:own"}, Body: ua.MustVariant(q(1))},
+	} {
+		before := encoded(t, v)
+		require.NoError(t, m.remap(v))
+		require.Equal(t, before, encoded(t, v))
+	}
 	// The same index stays.
 	n := ua.NewNumericNodeID(0, 5)
 	require.NoError(t, m.remap(n))
@@ -387,6 +473,7 @@ func TestOpenErrors(t *testing.T) {
 		"extra record":    func(m map[string][]byte) { m[k("conn/zz")] = []byte{1} },
 		"missing record":  func(m map[string][]byte) { delete(m, k(nameKey(connPrefix, "A"))) },
 		"bad record":      func(m map[string][]byte) { m[k(nameKey(connPrefix, "A"))] = []byte{1, 0, 7} },
+		"bad top":         func(m map[string][]byte) { m[k(topKey)] = []byte{1, 0, 7} },
 		"missing pds":     func(m map[string][]byte) { delete(m, k(nameKey(pdsPrefix, "Data"))) },
 		"pds of the conn": func(m map[string][]byte) { m[k(nameKey(pdsPrefix, "Data"))] = m[k(nameKey(connPrefix, "A"))] },
 		"renamed conn": func(m map[string][]byte) {
@@ -415,7 +502,7 @@ func TestOpenErrors(t *testing.T) {
 	require.NoError(t, err)
 	cfg, err := s.LoadPubSubConfiguration(ctx, nsA)
 	require.NoError(t, err)
-	require.ErrorIs(t, pubsub.Validate(cfg), ua.StatusBadConfigurationError)
+	require.ErrorIs(t, pubsub.Validate(&ua.PubSubConfigurationDataType{PublishedDataSets: cfg.PublishedDataSets, Connections: cfg.Connections}), ua.StatusBadConfigurationError)
 
 	// OpenDir: a directory that cannot be one, and a store of another
 	// owner (the FileStore is closed again: a second open works).
@@ -511,7 +598,7 @@ func TestConcurrent(t *testing.T) {
 	require.NoError(t, <-done)
 	requireSame(t, config("A"), load(t, s))
 
-	cfgs := []*ua.PubSubConfigurationDataType{config("A"), config("B", "C"), config("C"), config()}
+	cfgs := []*ua.PubSubConfiguration2DataType{config("A"), config("B", "C"), config("C"), config()}
 	var wg sync.WaitGroup
 	for i := range 8 {
 		wg.Go(func() {
@@ -527,7 +614,7 @@ func TestConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 	final := encoded(t, load(t, s))
-	require.True(t, slices.ContainsFunc(cfgs, func(c *ua.PubSubConfigurationDataType) bool { return bytes.Equal(encoded(t, c), final) }))
+	require.True(t, slices.ContainsFunc(cfgs, func(c *ua.PubSubConfiguration2DataType) bool { return bytes.Equal(encoded(t, c), final) }))
 }
 
 // TestOpaqueExtensionObject: an ExtensionObject the library has no Go type

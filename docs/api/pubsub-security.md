@@ -81,6 +81,18 @@ var (
 Errors of the policies.
 
 ```go
+var ErrConfigurationChanged = fmt.Errorf("pubsub/security: the configuration changed after the update: %w", ua.StatusBadInvalidState)
+```
+
+ErrConfigurationChanged reports that SecurityGroups or push targets changed after KeyService.UpdateConfiguration changed them, which its undo therefore does not undo. It wraps Bad\_InvalidState.
+
+```go
+var ErrKeyExpired = fmt.Errorf("pubsub/security: the key expired more than two key lifetimes ago: %w", ErrNoKeys)
+```
+
+ErrKeyExpired is returned for a key that expired more than two KeyLifetimes ago (Part 14 §6.2.12.2 Table 89). It wraps ErrNoKeys.
+
+```go
 var ErrNoKeys = errors.New("pubsub/security: no keys for this security token")
 ```
 
@@ -115,6 +127,14 @@ func Authorize(ctx context.Context, a Authorizer, c *Caller, op Operation, secur
 ```
 
 Authorize checks a call to a Security Key Service method: the secure channel must use SignAndEncrypt (Part 14 §8.3.2, §9.1.3.3: the keys must only travel encrypted; Bad\_SecurityModeInsufficient otherwise), then the Authorizer (DefaultAuthorizer if nil) decides (Bad\_UserAccessDenied). The operations on SecurityGroups, their folders and push targets carry no keys and need "at least a signed communication channel" (§8.4.2, §8.4.3, §8.5.2, §8.5.3, §8.6.3 to §8.6.5, §8.7.2, §8.7.3): Sign or SignAndEncrypt.
+
+### func CheckSecurityGroup
+
+```go
+func CheckSecurityGroup(cfg SecurityGroupConfig) error
+```
+
+CheckSecurityGroup returns the error AddSecurityGroup has for cfg, whatever SecurityGroups there are.
 
 ### func DefaultAuthorizer
 
@@ -210,16 +230,52 @@ func (c *Caller) UserName() string
 
 UserName is the user name of a UserNameIdentityToken, "" otherwise.
 
+### type ConfigurationUpdate
+
+```go
+type ConfigurationUpdate struct {
+	// RemoveGroups are the SecurityGroupIds of SecurityGroups to remove. They
+	// are disconnected from every push target, except those AddTargets and
+	// ModifyTargets connect a new SecurityGroup of that id to.
+	RemoveGroups []string
+	AddGroups    []SecurityGroupConfig
+	// ModifyGroups replace the configuration of SecurityGroups. "If the
+	// SecurityPolicyUri or the KeyLifetime of an existing SecurityGroup are
+	// modified, all existing keys of the SecurityGroup are invalidated" (Part
+	// 14 §6.2.12.2), as by InvalidateKeys. Future keys above a smaller
+	// MaxFutureKeyCount are not handed out any more, and become current in
+	// their turn.
+	ModifyGroups []SecurityGroupConfig
+	// RemoveTargets are the ApplicationUris of push targets to remove.
+	RemoveTargets []string
+	// AddTargets and ModifyTargets are connected to their SecurityGroups and
+	// to no others; the keys of all of them are pushed: "The first push is
+	// started at the time a SecurityGroup is assigned to the
+	// PubSubKeyPushTarget" (§8.6.2). A modified target with another
+	// configuration is removed and a new one is added (§8.6.1).
+	AddTargets    []StoredTarget
+	ModifyTargets []StoredTarget
+}
+```
+
+ConfigurationUpdate is a change of the SecurityGroups of a KeyService and the push targets of its KeyPusher that is made as a whole: "Add, modify and remove operations for all PubSub configuration elements including DataSets and security key exchange configuration can be executed in one atomic write operation" (Part 14 §9.1.2). The removals come first; what is removed may be added again, as a new element.
+
 ### type GroupEvent
 
 ```go
 type GroupEvent struct {
-	Added  bool
-	Config SecurityGroupConfig
+	Added bool
+	// Modified is set, beside Added, for a SecurityGroup that was there before
+	// and has the configuration Config now.
+	Modified bool
+	Config   SecurityGroupConfig
+
+	// by is the KeyPusher of an update, which has disconnected the group.
+
 }
 ```
 
-GroupEvent tells a KeyService listener that a SecurityGroup was added or removed.
+GroupEvent tells a KeyService listener that a SecurityGroup was added, modified (UpdateConfiguration) or removed.
 
 ### type KeyPusher
 
@@ -260,6 +316,14 @@ func (p *KeyPusher) AddPushTarget(t PushTarget) error
 ```
 
 AddPushTarget adds a push target, without SecurityGroups, and the folders of its path that do not exist. Errors carry the status codes of the Method (Part 14 §8.7.2): Bad\_InvalidArgument (a \*PushTargetError for an argument of the Method), Bad\_NodeIdExists for an ApplicationUri in use.
+
+#### func (KeyPusher) CheckPushTarget
+
+```go
+func (p *KeyPusher) CheckPushTarget(t PushTarget) error
+```
+
+CheckPushTarget returns the error AddPushTarget has for t, whatever push targets there are.
 
 #### func (KeyPusher) Close
 
@@ -307,7 +371,7 @@ KeyService returns the KeyService whose keys are pushed.
 func (p *KeyPusher) OnChange(fn func(applicationURI string)) (cancel func())
 ```
 
-OnChange registers a function called after a push target or folder was added or removed, a SecurityGroup connected or disconnected, or a push ended; applicationURI is that of the target, "" for a folder. The returned function unregisters it. The function must not block.
+OnChange registers a function called after a push target or folder was added or removed, a SecurityGroup connected or disconnected, or a push ended; applicationURI is that of the target, "" for a folder. The returned function unregisters it. The function must not block, and on a server whose CloseAndUpdate changes push targets must not change the PubSub configuration of the server.
 
 #### func (KeyPusher) PushTarget
 
@@ -385,6 +449,16 @@ type KeyPusherConfig struct {
 
 KeyPusherConfig configures a KeyPusher.
 
+### type KeyRequester
+
+```go
+type KeyRequester interface {
+	RequestKeys()
+}
+```
+
+KeyRequester is implemented by a KeySource that can fetch its keys before they are due, as a Subscriber does when the security header of a message has the "Force key reset" flag (Part 14 §7.2.4.4.2 Table 154). RequestKeys does not wait for the keys. It is called for every such message that passed the security checks: an implementation limits the rate at which it asks the Security Key Service.
+
 ### type KeyRing
 
 ```go
@@ -398,7 +472,7 @@ type KeyRing struct {
 }
 ```
 
-KeyRing holds the keys of one SecurityGroup as a Publisher or Subscriber receives them from an SKS (GetSecurityKeys) or has them pushed (SetSecurityKeys): the current key, the future keys and a few past keys, by token id. It moves to the next key every KeyLifetime, measured from the TimeToNextKey of the last SetKeys. When it runs out of future keys it keeps using the last one, as open62541 does, and Stale reports it.
+KeyRing holds the keys of one SecurityGroup as a Publisher or Subscriber receives them from an SKS (GetSecurityKeys) or has them pushed (SetSecurityKeys): the current key, the future keys and a few past keys, by token id. It moves to the next key every KeyLifetime, measured from the TimeToNextKey of the last SetKeys. When it runs out of future keys it keeps using the last one, Stale reports it, for two KeyLifetimes after that expired; then it returns ErrKeyExpired until SetKeys gives it keys: "If the last available key expires and the Publisher does not receive a new key in two times the KeyLifetime it shall go into Error state and shall stop sending messages secured with the expired key. If a Subscriber receives messages for a key longer than two times the KeyLifetime it shall stop processing messages with the expired key" (Part 14 §6.2.12.2 Table 89). The two KeyLifetimes of both count from the expiry of the key: a Subscriber processes what a Publisher may still send. Keys without a KeyLifetime do not expire.
 
 KeyRing implements KeySource and is safe for concurrent use.
 
@@ -416,7 +490,7 @@ NewKeyRing returns an empty KeyRing for a SecurityGroup with the given policy. O
 func (r *KeyRing) CurrentKeys() (*Keys, error)
 ```
 
-CurrentKeys returns the keys to secure outgoing messages with.
+CurrentKeys returns the keys to secure outgoing messages with, ErrNoKeys if the ring is empty or ErrKeyExpired if its last key expired more than two KeyLifetimes ago.
 
 #### func (KeyRing) CurrentTokenID
 
@@ -424,7 +498,7 @@ CurrentKeys returns the keys to secure outgoing messages with.
 func (r *KeyRing) CurrentTokenID() uint32
 ```
 
-CurrentTokenID is the token id of the current key, 0 if the ring is empty.
+CurrentTokenID is the token id of the current key, also if it expired; 0 if the ring is empty.
 
 #### func (KeyRing) FutureKeyCount
 
@@ -448,7 +522,7 @@ KeyLifetime is the lifetime of a key of the last SetKeys.
 func (r *KeyRing) KeysForToken(tokenID uint32) (*Keys, error)
 ```
 
-KeysForToken returns the keys of a token the ring holds (past, current or future), or ErrNoKeys.
+KeysForToken returns the keys of a token the ring holds (past, current or future), ErrKeyExpired for one that expired more than two KeyLifetimes ago, or ErrNoKeys.
 
 #### func (KeyRing) Policy
 
@@ -480,7 +554,7 @@ SetKeys installs keys as returned by GetSecurityKeys or pushed with SetSecurityK
 func (r *KeyRing) Stale() bool
 ```
 
-Stale reports whether a key change was due while the ring had no future key: the current key is used beyond its lifetime.
+Stale reports whether a key change was due while the ring had no future key: the current key is used beyond its lifetime, for up to two more.
 
 #### func (KeyRing) TimeToNextKey
 
@@ -640,7 +714,7 @@ KeySource returns a KeySource with the keys of a SecurityGroup of the KeyService
 func (ks *KeyService) OnChange(fn func(GroupEvent)) (cancel func())
 ```
 
-OnChange registers a function called after a SecurityGroup was added or removed; the returned function unregisters it.
+OnChange registers a function called after a SecurityGroup was added, modified or removed; the returned function unregisters it. On a server whose CloseAndUpdate changes SecurityGroups the function must not change the PubSub configuration of the server.
 
 #### func (KeyService) RemoveSecurityGroup
 
@@ -666,16 +740,30 @@ func (ks *KeyService) SecurityGroups() []SecurityGroupConfig
 
 SecurityGroups returns the configurations of all SecurityGroups, sorted by id.
 
+#### func (KeyService) UpdateConfiguration
+
+```go
+func (ks *KeyService) UpdateConfiguration(p *KeyPusher, u ConfigurationUpdate) (undo func() error, err error)
+```
+
+UpdateConfiguration makes u, all or nothing, in one write of each store: the SecurityGroups first, which are written back when the push targets are refused; the error has both when that is refused too, and the next change stores them. p is a KeyPusher of ks, which u needs to change push targets; a KeyPusher other than p follows as it follows RemoveSecurityGroup.
+
+The errors are those of the functions that make one change: Bad\_NotFound for a SecurityGroup or push target that is not there, Bad\_NodeIdExists for one that is there already, and those of CheckSecurityGroup and CheckPushTarget.
+
+undo makes the changes undone, as another update: a SecurityGroup that was removed comes back with new keys, whose SecurityTokenIds follow those it had, and the folders that were made for a push target stay. It returns ErrConfigurationChanged, and changes nothing, when what u changed was changed again.
+
 ### type KeySource
 
 ```go
 type KeySource interface {
 	// Policy is the security policy of the SecurityGroup.
 	Policy() Policy
-	// CurrentKeys are the keys to secure outgoing messages with.
+	// CurrentKeys are the keys to secure outgoing messages with; it returns
+	// ErrKeyExpired if the last key expired more than two KeyLifetimes ago,
+	// after which nothing may be sent with it, and ErrNoKeys without keys.
 	CurrentKeys() (*Keys, error)
 	// KeysForToken returns the keys of a received message's token; it
-	// returns ErrNoKeys if the token is unknown or expired.
+	// returns ErrNoKeys if the token is unknown or expired (ErrKeyExpired).
 	KeysForToken(tokenID uint32) (*Keys, error)
 }
 ```

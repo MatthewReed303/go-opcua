@@ -107,24 +107,35 @@ func (e *ExpandedNodeID) Decode(b []byte) (int, error) {
 	return buf.Pos(), buf.Error()
 }
 
+// Encode writes the NamespaceURI and the ServerIndex when they are there: the
+// first is "Not present if null or empty", the second "Not present if 0" (Part
+// 6 §5.2.2.10 Table 21), whatever the flags of the NodeID say. "If the
+// NamespaceUri is present, then the encoder shall encode the NamespaceIndex as
+// 0 in the stream".
 func (e *ExpandedNodeID) Encode() ([]byte, error) {
 	buf := NewBuffer(nil)
-	if e == nil {
-		return []byte{}, fmt.Errorf("%w: ExpandedNodeID is nil", errors.ErrInvalidNodeID)
-	}
-	if e.NodeID == nil {
+	if e == nil || e.NodeID == nil {
+		// The null ExpandedNodeId is i=0 (Part 6 §5.1.2 Table 1).
 		buf.WriteInt16(0)
-	} else {
-		buf.WriteStruct(e.NodeID)
-		if e.HasNamespaceURI() {
-			buf.WriteString(e.NamespaceURI)
-		}
-		if e.HasServerIndex() {
-			buf.WriteUint32(e.ServerIndex)
-		}
+		return buf.Bytes(), buf.Error()
+	}
+	n := *e.NodeID
+	n.mask &^= 0xC0 // the flags of the NamespaceURI and the ServerIndex
+	if e.NamespaceURI != "" {
+		n.SetURIFlag()
+		n.ns = 0
+	}
+	if e.ServerIndex != 0 {
+		n.SetIndexFlag()
+	}
+	buf.WriteStruct(&n)
+	if e.NamespaceURI != "" {
+		buf.WriteString(e.NamespaceURI)
+	}
+	if e.ServerIndex != 0 {
+		buf.WriteUint32(e.ServerIndex)
 	}
 	return buf.Bytes(), buf.Error()
-
 }
 
 // HasNamespaceURI checks if an ExpandedNodeID has NamespaceURI Flag.
@@ -140,12 +151,23 @@ func (e *ExpandedNodeID) HasServerIndex() bool {
 // namespaceUA is the URI of namespace 0.
 const namespaceUA = "http://opcfoundation.org/UA/"
 
-// local reports whether e names a node of the server that sent it by the
-// NamespaceIndex of its NodeID. The NodeID of any other is no key for the
-// types registered by NodeId: "If it is specified, then the NamespaceIndex
-// inside the NodeId shall be ignored" (Part 6 §5.2.2.10).
-func (e *ExpandedNodeID) local() bool {
-	return e.ServerIndex == 0 && (e.NamespaceURI == "" || e.NamespaceURI == namespaceUA && e.NodeID.ns == 0)
+// localID returns the NodeId by which e names a node of the server that sent
+// it, the key for the types registered by NodeId: its NodeID or, with the
+// NamespaceURI of namespace 0, that of namespace 0, because "the NamespaceIndex
+// inside the NodeId shall be ignored" then (Part 6 §5.2.2.10). It returns nil
+// for a node of another server or of another NamespaceURI.
+func (e *ExpandedNodeID) localID() *NodeID {
+	switch {
+	case e.ServerIndex != 0:
+		return nil
+	case e.NamespaceURI == "":
+		return e.NodeID
+	case e.NamespaceURI != namespaceUA:
+		return nil
+	}
+	n := *e.NodeID
+	n.ns = 0
+	return &n
 }
 
 // ParseExpandedNodeID returns a node id from a string definition of the format

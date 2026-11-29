@@ -320,7 +320,7 @@ func (p *PubSub) countSent(g *writerGroup, st *sendStats, now time.Time) {
 
 // groupKeys returns the security mode of a writer group and, for a secured
 // group, its current keys. It records whether the keys are available, which
-// makes the group Operational or PreOperational. ok is false if the group
+// makes the group Operational, PreOperational or, if they expired, Error. ok is false if the group
 // was stopped or a secured group has no keys.
 func (p *PubSub) groupKeys(g *writerGroup, gen uint64) (ks security.KeySource, mode ua.MessageSecurityMode, ok bool) {
 	p.lock()
@@ -335,17 +335,21 @@ func (p *PubSub) groupKeys(g *writerGroup, gen uint64) (ks security.KeySource, m
 	}
 	ks = p.source(groupID)
 	ok = ks != nil
+	var keysErr error
 	if ok {
 		_, err := ks.CurrentKeys()
 		ok = err == nil
+		if errors.Is(err, security.ErrKeyExpired) {
+			keysErr = err
+		}
 	}
 	p.lock()
 	defer p.unlock()
 	if g.gen != gen {
 		return nil, mode, false
 	}
-	if g.keysOK != ok {
-		g.keysOK = ok
+	if g.keysOK != ok || (g.keysErr == nil) != (keysErr == nil) {
+		g.keysOK, g.keysErr = ok, keysErr
 		p.reconcileLocked()
 	}
 	return ks, mode, ok
@@ -1063,7 +1067,7 @@ func (e *encoder) transmit(ctx context.Context, outs []*outDSM, b []byte, conten
 		e.lose(outs)
 		return
 	}
-	g.nmSeq++
+	g.seqs.nm.Add(1)
 	for _, o := range outs {
 		e.sent(o)
 	}
@@ -1097,7 +1101,7 @@ func (e *encoder) sendChunks(ctx context.Context, o *outDSM, maxSize int) {
 	// The sequence numbers of the chunks are used even if a chunk is
 	// not sent: a subscriber must not mistake a later chunk for one of
 	// them.
-	g.nmSeq += n
+	g.seqs.nm.Add(uint32(n))
 	var own *dataSetWriter
 	if o.own {
 		own = o.w
@@ -1180,7 +1184,7 @@ func (e *encoder) dataMessage(chunk []*outDSM, number uint16) *message.NetworkMe
 			WriterGroupID:        g.cfg.WriterGroupID,
 			GroupVersion:         g.uadpMsg.GroupVersion,
 			NetworkMessageNumber: number,
-			SequenceNumber:       g.nmSeq + 1,
+			SequenceNumber:       g.seqs.next(),
 		}
 	} else {
 		nm.JSONMask = g.jsonMsg.NetworkMessageContentMask
@@ -1323,7 +1327,7 @@ func (e *encoder) sendMetaData(ctx context.Context, w *dataSetWriter) {
 			PublisherID: e.pubID,
 			Discovery: &message.Discovery{
 				Type:            message.DiscoveryDataSetMetaData,
-				SequenceNumber:  g.nmSeq,
+				SequenceNumber:  uint16(g.seqs.nm.Load()),
 				DataSetWriterID: w.cfg.DataSetWriterID,
 				MetaData:        md,
 				StatusCode:      ua.StatusGood,
