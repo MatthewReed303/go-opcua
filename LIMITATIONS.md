@@ -24,6 +24,26 @@ behaviour you may notice, and the deviations of peers are in
   ExtensionObject bodies. A JSON-encoded body (the UA JSON transports) of a
   type without a Go type is still a decoding error; binary bodies inside JSON
   and XML are decoded.
+- An ExtensionObject without a Go type is kept as it is (TypeId, encoding and
+  body) and written back unchanged in UA Binary; this is a property of the
+  library, OPC 10000-6 does not ask for it. Its limits:
+  - The bytes after the structure in the body of a registered type (of a
+    later version of the structure, say) are skipped and lost when the value
+    is encoded again. OPC 10000-6 §5.2.2.15 does not say what a decoder does
+    with them.
+  - NodeIds in an opaque body have the NamespaceArray of the peer that wrote
+    it. Nothing maps them: `server/pubsubstore` and the records of
+    `uafx/fxserver` map the TypeId to the NamespaceArray of the server, not
+    the body.
+  - JSON cannot represent an object with a TypeId and no body (null), and
+    a body of the null length (length zero). XML cannot represent the null
+    length of a binary body (length zero) nor an empty XML body (no body).
+    OPC 10000-6 §5.1.11 makes null and empty the same.
+  - A TypeId with a NamespaceUri that has no index becomes a String NodeId in
+    JSON and XML (OPC 10000-6 §5.4.2.10); the 1.04 JSON form cannot be
+    decoded again then. JSON replaces invalid UTF-8 in an XML body.
+  - An XML body goes into an XML document as the markup it is: text that is
+    not well-formed makes the document invalid.
 - OPC UA FX (UAFX, OPC 10000-81): the information model, and
   connections with PubSub (EstablishConnections and CloseConnections, served
   by `uafx/fxserver` and called by `uafx`), with ControlGroups; a
@@ -135,7 +155,7 @@ behaviour you may notice, and the deviations of peers are in
   generated Method contracts (`uamethod`, and `gds/gdsmethod` for the GDS
   Directory) cover FileType, FileDirectoryType and the families of
   docs/roadmap.md phase 2; the Method handlers and clients outside them
-  (the PubSub configuration model, alarms, UAFX) keep their argument code. `filetransfer.Directory.Entries` recognizes the Objects
+  (alarms, UAFX) keep their argument code. `filetransfer.Directory.Entries` recognizes the Objects
   whose TypeDefinition is FileType or FileDirectoryType, not those of a
   subtype. The FileType Methods are tested against go-opcua only, besides
   the TrustList reads and writes of the interop suite.
@@ -148,9 +168,9 @@ behaviour you may notice, and the deviations of peers are in
 - Model change events (`server`): only nodes with a NodeVersion Property are
   reported (Part 3 §9.32.2); the server has no View other than the default,
   so the events go to the Server Object only. `ImportNodeSetXML` reports
-  nothing. A Value of a Property with the SemanticChange bit that a
-  `SetValueFunc` or another data source changes is not seen, only a Write or
-  `Node.SetAttribute`.
+  nothing. A change of a Property with the SemanticChange bit by a
+  `SetValueFunc` or another data source is seen when the application
+  announces it with `Server.ChangeNotification`; the server does not poll.
 - NamespaceMetadata (`server`): a `MapNamespace` has none; NamespaceFile and
   ConfigurationVersion are not provided; StaticNodeIdTypes,
   StaticNumericNodeIdRange and StaticStringNodeIdPattern promise no static
@@ -219,31 +239,49 @@ behaviour you may notice, and the deviations of peers are in
 - A Publish request whose timeoutHint elapsed in the queue (`server`) is
   answered with Bad_Timeout without processing its Acknowledgements.
   A later Publish request acknowledges them again.
-- OperationLimits of the server (OPC 10000-5 §6.3.11) in the client: `Read`,
-  `Write`, `Browse` and `BrowseNext` read MaxNodesPerRead, MaxNodesPerWrite
-  and MaxNodesPerBrowse once per session and split a larger request, and
-  `Call` sends one Method per request. TranslateBrowsePathsToNodeIds,
-  RegisterNodes, UnregisterNodes, HistoryRead, HistoryUpdate, the
-  MonitoredItem services (MaxMonitoredItemsPerCall) and `Client.Send` send
-  the request as the application built it. A split `Write` is not atomic: when
-  a later request fails, the values of the earlier ones are written, and the
-  call returns the error.
-- Profiles of OPC 10000-7: the server claims none. Its default
-  ServerProfileArray is the list of Profiles whose mandatory ConformanceUnits
-  are all evidenced in [docs/profiles.md](docs/profiles.md), and neither
-  target is. The Micro Embedded Device 2025 Server Profile has 27 of its 30
-  mandatory ConformanceUnits evidenced. It lacks three things:
-  - Sessions served in parallel: one dispatcher serves every session.
-  - A default ApplicationInstanceCertificate.
-  - The SemanticsChanged bit for a change made by a SetValueFunc or another
-    data source.
+- Servers without Subscriptions: `Client.WatchValues` falls back to Read when
+  it starts, for the Value attribute. `Subscribe`, `SubscriptionBuilder` and
+  the `monitor` package return the error of the server. `WatchValues` does
+  not change the service later, when a reconnect reaches a server that no
+  longer supports Subscriptions, and a Read does not see a change that is
+  undone before the next one.
+- `WatchServers` and `WatchEndpoints` see what the DiscoveryEndpoint answers
+  at their interval, without security. They change no connected client. They
+  are tested against go-opcua only.
+- Sessions in parallel (`server`): the server does its own work one request at
+  a time, with one lock. It releases the lock while application code runs that
+  a request waits for (docs/server-guide.md, Sessions in Parallel). Application
+  code it still calls with the lock holds up every session when it is slow: a
+  Method of `RegisterSerialMethod`, the AccessController in services other than
+  Read, Call, HistoryRead, HistoryUpdate and CreateMonitoredItems, the value
+  function of a Variable that is written, queried or monitored with a deadband
+  or an AggregateFilter, the methods of an application's `NameSpace` other than
+  reading a Value, and the SessionObserver. The Methods of this module (push
+  management, GDS, PubSub, RoleSet, files, alarms, UAFX) are serial Methods:
+  a slow store or the generation of a key in one of them holds up every
+  session.
+- Default certificate (`server.WithDefaultCertificate`): RSA only, self-signed,
+  valid for 365 days and not renewed, with the ManufacturerName as Organization,
+  where OPC 10000-6 §6.2.2 recommends the operator's. A server whose default certificate
+  expired does not start until the files are replaced or removed.
+- Server certificate validation of the client (OPC 10000-4 §6.1.3):
+  revocation is checked only with `TrustList` (an `Enrollment` uses it), from
+  the CRLs of the list, not online (OCSP) and not per CA; a partial or
+  indirect CRL does not count as one. The host name is checked only for a
+  certificate that is not trusted (`OnUntrustedCertificate`), and the
+  certificate is not checked again when the SecurityToken is renewed
+  (§6.1.7), only by `Client.SetTrustList` and a new channel.
+- Profiles of OPC 10000-7: the server claims the Micro Embedded Device 2025
+  Server Profile, whose mandatory ConformanceUnits are all evidenced in
+  [docs/profiles.md](docs/profiles.md), in its default ServerProfileArray. It
+  claims it only with an opc.tcp endpoint, a certificate and a SecurityPolicy
+  other than None, parallel sessions and model change events; it does not
+  look at other options, such as small limits (`WithServerProfiles` sets the
+  array). Nothing is certified by the OPC Foundation.
 
-  The Standard UA Client 2025 Profile lacks the OperationLimits honoured by
-  every service (above), re-discovery, a fallback to Read without
-  Subscriptions, a default ApplicationInstanceCertificate, a pulled
-  revocation list applied, acceptance of an unknown certificate by
-  administration, and obsolete security policies behind administrative
-  intervention. The ServerCapabilities
+  The Standard UA Client 2025 Profile lacks a default
+  ApplicationInstanceCertificate and obsolete security policies behind
+  administrative intervention. The ServerCapabilities
   ConformanceUnits Property (Optional) is not served. The Part 14 PubSub
   Profiles are not in the inventory yet.
 

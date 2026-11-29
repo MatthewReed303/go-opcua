@@ -8,7 +8,7 @@
 
 | Service Set | Client Methods | Status |
 |-------------|---------------|--------|
-| **Discovery** | `GetEndpoints`, `FindServers`, `FindServersWithFilter`, `FindServersOnNetwork`, `FindServersOnNetworkWithFilter`, `RegisterServer`, `RegisterServer2`, `DiscoverServers` | Fully implemented |
+| **Discovery** | `GetEndpoints`, `FindServers`, `FindServersWithFilter`, `FindServersOnNetwork`, `FindServersOnNetworkWithFilter`, `RegisterServer`, `RegisterServer2`, `DiscoverServers`, `WatchServers`, `WatchEndpoints` | Fully implemented |
 | **Session** | Automatic via `Connect` / `Close` | Fully implemented |
 | **Attribute** | `Read`, `ReadValue`, `Write`, `WriteValue` | Fully implemented (`IndexRange`, `TimestampsToReturn`) |
 | **Attribute (History)** | `HistoryReadRawModified`, `HistoryReadProcessed`, `HistoryReadAtTime`, `HistoryReadEvent`, `HistoryReleaseContinuationPoints`, `HistoryUpdateData`, `HistoryUpdateEvents`, `HistoryDeleteRawModified`, `HistoryDeleteAtTime`, `HistoryDeleteEvents`; Annotations: `HistoryReadAnnotations`, `HistoryUpdateStructureData`, `ReadAnnotations`, `UpdateAnnotations` | Fully implemented (server-dependent; go-opcua default `*Historian` covers raw/modified/at-time/processed and events + update/delete) |
@@ -18,7 +18,7 @@
 | **Method** | `Call`, `CallMethod`; typed contracts of package `uamethod` | Fully implemented |
 | **Files** (Part 20, over Method + Call) | package `filetransfer`: FileType (`Open`, `Read`, `Write`, `Position`, `SetPosition`, `Close`, `ReadAll`, `WriteAll`, `Info`, `io.Reader` / `io.Writer`) and FileDirectoryType (`Entries`, `CreateDirectory`, `CreateFile`, `Delete`, `MoveOrCopy`) | Implemented; see [Files](#files-part-20) |
 | **Role management** (Part 18, over Method + Call, Read, Write) | package `rolemgmt`: RoleSet (`Roles`, `AddRole`, `RemoveRole`) and roles (`Config`, `AddIdentity`, `RemoveIdentity`, `AddApplication`, `RemoveApplication`, `AddEndpoint`, `RemoveEndpoint`, `SetApplicationsExclude`, `SetEndpointsExclude`) | Implemented; see [Role management](#role-management-opc-10000-18) |
-| **Subscription** | `Subscribe`, `SubscriptionBuilder`, `SetPublishingMode`, `Republish`, `TransferSubscriptions` | Fully implemented; reconnect recovery via `WithSubscriptionRecoveryHandler` |
+| **Subscription** | `Subscribe`, `SubscriptionBuilder`, `SetPublishingMode`, `Republish`, `TransferSubscriptions`, `WatchValues` | Fully implemented; reconnect recovery via `WithSubscriptionRecoveryHandler`; Read instead on [servers without Subscriptions](#servers-without-subscriptions) |
 | **Monitored Items** | `Monitor`, `ModifyMonitoredItems`, `Unmonitor`, `SetMonitoringMode`, `SetTriggering` | Fully implemented (exact queues / Overflow on go-opcua servers) |
 | **Query** | `QueryFirst`, `QueryNext` | Fully implemented (server-dependent) |
 | **Alarms & Conditions** (Part 9, over Method + Monitored Items) | `NewConditionEventFilter`, `ParseConditionEvent`, `Acknowledge`, `Confirm`, `AddComment`, `EnableCondition`, `DisableCondition`, `TimedShelve`, `OneShotShelve`, `Unshelve`, `ConditionRefresh`, `ConditionRefresh2`; of Part 9 1.05 `Suppress`, `Unsuppress`, `RemoveFromService`, `PlaceInService`, `Silence`, `Reset`, `Respond`, `GetGroupMemberships` and the `*2` variants; `ReadAlarmMetrics`, `ResetAlarmMetrics`; `NewAuditConditionEventFilter`, `ParseAuditConditionEvent` | Implemented; see [Alarms and Conditions](#alarms-and-conditions) |
@@ -368,6 +368,50 @@ registration expires unless it is renewed (every 10 minutes is customary). A
 go-opcua server does all of it by itself: see
 `server.WithDiscoveryRegistration` in the [server guide](server-guide.md#discovery).
 
+### Detecting new servers and changed endpoints
+
+`WatchServers` and `WatchEndpoints` call FindServers and GetEndpoints again
+and again and report what is different: the ConformanceUnits Discovery Client
+Find Servers Dynamic ("Detect new Servers after an initial FindServers Service
+call") and Discovery Client Get Endpoints Dynamic ("Detect changes to the
+Endpoints after an initial GetEndpoints Service call") of OPC 10000-7. Nothing
+polls unless an application ranges over one of them.
+
+```go
+for change, err := range opcua.WatchServers(ctx, opcua.DiscoveryURL("plant-gateway"), time.Minute) {
+    if err != nil {
+        log.Println(err) // this call failed (the last error is ctx.Err()); the next one is a minute away
+        continue
+    }
+    for _, app := range change.New { // empty the first time: change.Servers has the initial list
+        fmt.Println("new server", app.ApplicationURI, app.DiscoveryURLs)
+    }
+}
+
+for change, err := range opcua.WatchEndpoints(ctx, "opc.tcp://server:4840", time.Minute) {
+    // change.Endpoints, change.Added, change.Removed
+}
+```
+
+- The first value has the initial list. After that, a value comes only when
+  there is a new server, or a change of the endpoints.
+- A server is its ApplicationUri (Part 4 §5.5.2.1). One that was gone from a
+  response and is back is new again; a server that is gone is not reported.
+- Endpoints are compared by the fields of Part 4 §5.5.1 (ApplicationUri,
+  EndpointUrl, SecurityMode, SecurityPolicyUri, UserIdentityTokens,
+  TransportProfileUri, SecurityLevel) and the server certificate, in any
+  order. An endpoint that changed is in `Added` as it is now and in `Removed`
+  as it was.
+- Bounds: one call at a time, the interval counted from the end of the call
+  before (default `opcua.DefaultDiscoveryWatchInterval`, a minute; at least
+  100 ms), each within the `DialTimeout` and the `RequestTimeout` of the
+  options. The calls run in the goroutine of the loop and no call is made
+  while its body runs: there is nothing to close. `break` or a done `ctx` ends
+  the watch.
+- The answers come over a channel without security. A new server is a hint,
+  and changed endpoints are a reason to select one again; a connected client
+  is not changed.
+
 ### Connection diagnostics (ping)
 
 To test connectivity at different layers:
@@ -449,6 +493,10 @@ if _, err := c.Read(ctx, req); err != nil {
 | `InsecureNoSecurity()` | Connect without message security; required for policy None over opc.tcp (INSECURE) |
 | `InsecureSkipVerify()` | Skip server certificate validation (INSECURE, dev only) |
 | `TrustedCertificates(certs...)` | Add CA/self-signed certs to trust pool |
+| `TrustList(tl)` | Validate server certificates against a whole trust list with its revocation lists ([security guide](security.md#trust-list-with-revocation-client)); `Client.SetTrustList` replaces it |
+| `TrustListValidation(o)` | Suppress a missing revocation list of the `TrustList` |
+| `OnUntrustedCertificate(h)` | Decide about a valid server certificate that is not trusted ([security guide](security.md#unknown-server-certificates)) |
+| `InsecureAcceptAnyValidCertificate()` | Accept every valid server certificate, trusted or not (INSECURE) |
 | `ReverseConnect(listenAddr, opts...)` | Wait for the server to connect instead of dialling it ([reverse connect](#reverse-connect)) |
 | `ReverseConnectListener(l, opts...)` | Reverse connect through a shared `*uacp.ReverseListener` |
 | `DialTimeout(d)` | Time allowed to establish the connection, or to wait for a reverse connection |
@@ -471,15 +519,44 @@ application that changes a default documents its own value.
 | Requests in flight | not limited by the client; each waits up to the request timeout (10 s) | `RequestTimeout` |
 | Message size | 65535-byte buffers; a message up to the server's MaxMessageSize and MaxChunkCount, or 2 MiB and 512 chunks when the server sets none | `Dialer` (`uacp.Acknowledge`) |
 | Variant array | 65535 elements over all dimensions (`ua.MaxVariantArrayLength`) | |
-| Operations per request | the server's MaxNodesPerRead, MaxNodesPerWrite and MaxNodesPerBrowse: `Read`, `Write`, `Browse` and `BrowseNext` split a larger request; `Call` sends one Method; `ReadMulti` sends at most 32 nodes per Read | `ReadMultiWithChunkSize` |
+| Operations per request | the OperationLimits of the server (OPC 10000-5 §6.3.11): every service they apply to splits a larger request, see [operation limits](#operation-limits); `Call` sends one Method; `Client.Send` sends the request as it is; `ReadMulti` sends at most 32 nodes per Read | `ReadMultiWithChunkSize` |
 | Browse continuation points | not limited by the client; `BrowseAll` and `Node.BrowseAll` follow one continuation point per node until it is used up, within the server's MaxBrowseContinuationPoints | |
 | History continuation points | not limited by the client; `ReadHistoryAll` follows one and releases it when the iteration stops early | |
 | Subscriptions | not limited by the client: the server's MaxSubscriptionsPerSession applies | |
 | Publish requests | one per Subscription and one more outstanding, at most 10; after `Bad_TooManyPublishRequests`, no more than the server held for the rest of the session | `MaxPublishRequests` |
-| MonitoredItems | not limited by the client; `Monitor` sends its items in one CreateMonitoredItems request, within the server's MaxMonitoredItemsPerCall | |
+| MonitoredItems | not limited by the client; `Monitor` splits its items by the server's MaxMonitoredItemsPerCall | |
 | Retransmission queue | none in the client: a sequence number gap is filled with Republish from the server's queue; the messages of the subscription received meanwhile wait, the other subscriptions go on | |
 | Notifications per Publish response | 10000 requested (MaxNotificationsPerPublish) | `SubscriptionParameters` |
 | Queue of a Subscription | the channel the application passes to `Subscribe`; a notification that does not fit is dropped and counted in the stats | |
+
+
+### Operation limits
+
+The client honours the OperationLimits of the server (OPC 10000-5 §6.3.11):
+"The Client shall honour Server limits described in ServerCapabilites Object
+of Server" (OPC 10000-7, Base Info Client Honour Operation Limits). It reads
+them once per session, before the first request with more than one operation.
+A request with more operations than its limit goes as several requests, one
+after the other, and their results come back as one response, in the order of
+the operations.
+
+| Limit | Requests |
+|---|---|
+| MaxNodesPerRead, MaxNodesPerWrite | `Read`, `Write` and the calls built on them |
+| MaxNodesPerBrowse | `Browse`, `BrowseNext` |
+| MaxNodesPerRegisterNodes | `RegisterNodes`, `UnregisterNodes` |
+| MaxNodesPerTranslateBrowsePathsToNodeIds | `TranslateBrowsePathsToNodeIDs` |
+| MaxNodesPerNodeManagement | `AddNodes`, `DeleteNodes`, `AddReferences`, `DeleteReferences` |
+| MaxNodesPerHistoryReadData, MaxNodesPerHistoryReadEvents | the HistoryRead calls; the AggregateType list of `HistoryReadProcessed` is split with the nodes |
+| MaxNodesPerHistoryUpdateData, MaxNodesPerHistoryUpdateEvents | the HistoryUpdate calls |
+| MaxMonitoredItemsPerCall | `Monitor`, `ModifyMonitoredItems`, `SetMonitoringMode`, `Unmonitor`, `SetTriggering` (the sum of its links, the links to remove first), and the recreation of a subscription after a reconnect |
+
+When one of the requests fails, the call fails with its error. What the
+requests before it left on the server and the caller does not get is undone,
+best effort: `RegisterNodes` unregisters, `Monitor` deletes the items it
+created, and Browse and history continuation points are released. Other
+changes stay: the values of a `Write`, for example, are written. A server
+that exposes no limit, or whose limits cannot be read, gets the request whole.
 
 ### Time synchronization
 
@@ -980,6 +1057,45 @@ for msg := range notifyCh {
 
 The same EOF wrapping applies: if the server closes the connection during `Subscribe` or `Monitor`, the error wraps `io.EOF` with a hint; use `errors.Is(err, io.EOF)` to detect it.
 
+### Servers without Subscriptions
+
+`WatchValues` reports values and their changes with a Subscription, and from a
+server that does not support Subscriptions with the Read service alone: the
+ConformanceUnit Subscription Client Fallback of OPC 10000-7, "The Client shall
+interoperate with Servers that do not support Subscriptions by only using Read
+Service".
+
+```go
+for change, err := range c.WatchValues(ctx, time.Second, temperature, pressure) {
+    if err != nil {
+        log.Println(err) // a Read failed, or the last error of the watch
+        continue
+    }
+    fmt.Println(change.NodeID, change.Value.Status, change.Value.Value.Value())
+}
+```
+
+- `interval` is the publishing and the sampling interval, or the pause between
+  two Reads (default `opcua.DefaultWatchInterval`, 1 s; at least 10 ms between
+  Reads). `change.Read` tells which of the two is used.
+- It reads when the server answers CreateSubscription or CreateMonitoredItems
+  with `Bad_ServiceUnsupported`, `Bad_NotImplemented` or `Bad_NotSupported`.
+  Any other error, `Bad_TooManySubscriptions` for example, ends the watch. The
+  choice is made once, at the start.
+- With Read, the first value of each node and every later one with another
+  status or value is reported, as a Subscription with the trigger STATUS_VALUE
+  does (Part 4 §7.10). A change that is undone before the next Read is not
+  seen. A Read that fails, during a reconnect for example, is reported, and
+  the watch goes on.
+- A node that cannot be read or monitored is a value with its Bad status and
+  no `Value`.
+- The Reads run in the goroutine of the loop, one at a time, within the
+  `RequestTimeout`, and split by MaxNodesPerRead: there is nothing to close.
+  `break`, a done `ctx` or `Client.Close` ends the watch, and the Subscription
+  is deleted.
+- Events need a Subscription. `Subscribe`, the builder and the `monitor`
+  package do not fall back: they return the error of the server.
+
 ### Server Object Methods for subscriptions
 
 The Methods of the Server Object of OPC 10000-5 §9 that take a subscription,
@@ -1225,9 +1341,10 @@ Package `uamethod` has generated contracts of Methods of namespace 0
 (FileType, FileDirectoryType, RoleSetType, RoleType, ServerType,
 TrustListType, ServerConfigurationType, PubSubConfigurationType,
 PubSubKeyServiceType, SecurityGroupFolderType, PubSubKeyPushTargetType,
-PubSubKeyPushTargetFolderType and PublishSubscribeType; the `gds`,
-`pubsub/remote`, `pubsub/sks` and `uafx/fxcm` clients use them): typed inputs and outputs and a
-call function that checks the outputs against the declaration. A nil
+PubSubKeyPushTargetFolderType, PublishSubscribeType, DataSetFolderType,
+PubSubConnectionType, WriterGroupType, ReaderGroupType, PubSubStatusType
+and PubSubDiagnosticsType; the `gds`, `pubsub/remote`, `pubsub/sks` and
+`uafx/fxcm` clients use them): typed inputs and outputs and a call function that checks the outputs against the declaration. A nil
 method NodeId calls the declaration of the type, which a server maps to
 the Method of the Object (Part 4 §5.12.2.2 in 1.05.06):
 
@@ -1686,8 +1803,18 @@ e, err := pc.Enroll(ctx, &gds.EnrollRequest{
     CertificateType: gds.EccNistP256ApplicationCertificateType,
     Key:             key, // nil: the GDS generates the key
 })
-opts, err := e.ClientOptions()   // certificate, key and trusted CAs for opcua.NewClient
+opts, err := e.ClientOptions()   // certificate, key and trust list with its CRLs for opcua.NewClient
 sopts := e.ServerOptions()       // ApplicationIdentity and push management with the trust list
+```
+
+The client refuses a server certificate the trust list revokes, or whose CA
+has no current revocation list in it
+([security guide](security.md#trust-list-with-revocation-client)). Revocation
+lists expire, so a client that keeps running pulls the list again:
+
+```go
+tl, err := pc.ReadTrustList(ctx, e.ApplicationID, nil)
+err = client.SetTrustList(tl)    // a connection to a revoked server is closed
 ```
 
 Registering needs the DiscoveryAdmin role and a certificate request the

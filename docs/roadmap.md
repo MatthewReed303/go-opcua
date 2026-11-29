@@ -110,7 +110,17 @@ for the SKS and the `uafx/fxcm` RemoteSKS; PublishSubscribeType (§9.1.3:
 SetSecurityKeys, AddConnection, RemoveConnection), whose SetSecurityKeys
 `EnableSecurityKeyPush` and `pubsub/sks` use; and PubSubKeyPushTargetType
 and PubSubKeyPushTargetFolderType (§8.6, §8.7), contracts only, as the
-server has no push targets. The GDS families are done: the generator
+server has no push targets. The PubSub configuration model is done:
+DataSetFolderType (§9.1.4.5), PubSubConnectionType (§9.1.5), WriterGroupType
+and ReaderGroupType (§9.1.6), PubSubStatusType (§9.1.10) and
+PubSubDiagnosticsType (§9.1.11), with AddConnection and RemoveConnection of
+PublishSubscribeType, for the Methods of `server/pubsub_model.go` and the
+`pubsub/remote` client; AddPublishedEvents, AddPublishedEventsTemplate,
+AddDataSetFolder and RemoveDataSetFolder are contracts only, and the
+Methods the server does not serve of ExtensionFieldsType,
+PublishedDataItemsType, PublishedEventsType, DataSetReaderType,
+TargetVariablesType and SubscribedDataSetFolderType are not generated. The
+GDS families are done: the generator
 reads a NodeSet with the one of namespace 0, resolves DataTypes across
 both (the built-in type of a subtype by its supertypes, a Structure of
 another namespace as an ExtensionObject, NodeIds by namespace URI) and
@@ -132,10 +142,8 @@ generated contracts would check them once for core, GDS, PubSub, UAFX and
 companion specifications. Also remaining:
 the UAFX AutomationComponentType and FunctionalEntityType Methods, whose
 arguments are DataTypes of a third NodeSet (UAFX Data, see
-`TestNextFamilies`); the PubSub configuration Methods of the
-server (AddConnection, RemoveConnection and the Methods of the
-PubSubConnection, group and DataSet types in `server/pubsub_model.go`),
-of alarms and of UAFX, still written by hand; and the events a Method
+`TestNextFamilies`); the Methods of alarms and of UAFX, still written by
+hand; and the events a Method
 generates (AlwaysGeneratesEvent), mandatory children and state machine
 transitions, which are not generated.
 
@@ -153,7 +161,7 @@ transitions, which are not generated.
 | AuditWriteUpdate, AuditHistoryUpdate, AuditNodeManagement events | done in v1.43.0, with auditing on (`server.WithChangeAuditing(false)` turns them off); no ledger row |
 | History annotations (UpdateStructureData) | done in v1.43.0: UpdateStructureDataDetails, ReadAnnotationDataDetails, the Annotations Property (`EnableAnnotations`), `AnnotationHistoryProvider`, client helpers; no ledger row |
 | Client session keepalive while idle | done in v1.43.0 |
-| ServerProfileArray | done in v1.43.0: every Mandatory ServerCapabilities Property has a value (Part 5 §6.3.2); ServerProfileArray from `WithServerProfiles`, else the Profiles phase 5 evidences, none yet |
+| ServerProfileArray | done in v1.43.0: every Mandatory ServerCapabilities Property has a value (Part 5 §6.3.2); ServerProfileArray from `WithServerProfiles`, else the Profiles phase 5 evidences |
 
 Done in v1.43.0: the DataTypeDefinition Attribute of every Structure, Union,
 Enumeration and OptionSet DataType of namespace 0 and of the imported models,
@@ -261,31 +269,46 @@ with tests:
 - The capacities and time synchronization documentation (Core Capacities,
   Time Sync - Support).
 
-The server Profile now has 27 of 30 evidenced, 3 partial and none missing.
-Standard UA Client 2025 has 40 of 48 evidenced, 7 partial and 1 missing.
-Neither is claimed, so the computed ServerProfileArray is empty; the gaps are
-listed in the report and in LIMITATIONS.md.
+That left 27 of 30 evidenced and 3 partial. The third slice (v1.43.0) closed
+those three, each with tests:
+
+- Sessions served in parallel (Session Multiple): a request that waits for
+  the application holds up its session only.
+- A default certificate, `server.WithDefaultCertificate` (Security Default
+  ApplicationInstance Certificate).
+- The SemanticsChanged bit for a value from a data source, announced with
+  `Server.ChangeNotification` (SemanticChange Bit).
+
+The server Profile now has 30 of 30 evidenced and is the default
+ServerProfileArray, for a configuration with an opc.tcp endpoint, a
+certificate and a SecurityPolicy other than None, parallel sessions and model
+change events.
 
 Client slice (v1.43.0): the client keeps one Publish request per
 Subscription and one more outstanding (at most `MaxPublishRequests`, fewer
 after Bad_TooManyPublishRequests), fills a sequence number gap in a live
-session with Republish, splits Read, Write, Browse and BrowseNext by the
+session with Republish, splits the requests of every service by the
 OperationLimits of the server, and documents its capacities and time
 synchronization ([client-guide.md](client-guide.md#capacities)); tests show
 case-sensitive NodeIds and BrowseNames, a DerivedSignatureKeyLength of 0 for
 SecurityPolicy None and a client against a server without type nodes. Left
-of the mandatory client units: the OperationLimits of the services that are
-not split, the two Discovery dynamic units, Subscription Client Fallback,
-the pulled revocation list of the GDS pull model, Security Administration,
-Security Policy Required and a default ApplicationInstanceCertificate.
+of the mandatory client units: Security Policy Required and a default
+ApplicationInstanceCertificate.
 
-Next slices: close the three partial units of the server Profile. These are
-sessions served in parallel (Session Multiple), a default certificate
-(Security Default ApplicationInstance Certificate) and the SemanticsChanged
-bit for a value from a data source (SemanticChange Bit). Then close the rest
-of the client Profile; make a claim depend on the
-configuration of the server (a Profile is claimed only for the endpoints,
-security and limits it is configured with), and only then serve the
+Discovery and fallback slice (v1.43.0): `WatchServers` and `WatchEndpoints`
+(Discovery Client Find Servers Dynamic and Get Endpoints Dynamic) and
+`Client.WatchValues` (Subscription Client Fallback), all opt in.
+
+Client security slice (v1.43.0): `TrustList` and `Client.SetTrustList`, the
+whole pulled trust list with its revocation lists (Pull Model for Global
+Certificate and TrustList Management), and `OnUntrustedCertificate` and
+`InsecureAcceptAnyValidCertificate` (Security Administration), opt in. Standard
+UA Client 2025 has 46 of 48 evidenced, 2 partial and none missing.
+
+Standard UA Client 2025 is not claimed; the gaps are listed in the report and in LIMITATIONS.md.
+
+Next slices: close the rest of the client Profile; make the claim depend on
+the limits the server is configured with as well, and then serve the
 ConformanceUnits Property; ledger rows against independent peers for the
 units tested Go to Go only; the Part 14 UDP UADP Periodic Fixed publisher
 and subscriber Profiles.
@@ -355,6 +378,16 @@ PCP), the Qos and ReceiveQos Variables of a flow in the address space of the Con
 onto the PubSub configuration (Part 84 ConformanceUnits UAFX
 ConnectionManager PubSubCommunicationFlowConfiguration Qos and
 SubscriberConfiguration ReceiveQos).
+
+## Release housekeeping
+
+- v1.43.0: `.otfabric/docsync.json` accepts the DS-REL finding of v1.43.0,
+  whose notes are older than a day while it is developed. Remove the entry in
+  a PR of its own right after v1.43.0 is tagged: before the tag, the removal
+  fails the check it restores.
+- docsync: DS-REL does not tell notes of a release under development from
+  those of a forgotten one. Follow-up there: an explicit draft state of a
+  release section, with the rule enforced for finalized notes.
 
 ## Later, on demand
 

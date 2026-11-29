@@ -4,10 +4,12 @@ package opcua_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
 	opcua "github.com/otfabric/go-opcua"
+	"github.com/otfabric/go-opcua/errors"
 	"github.com/otfabric/go-opcua/internal/testutil"
 	"github.com/otfabric/go-opcua/internal/testutil/cleanup"
 	"github.com/otfabric/go-opcua/ua"
@@ -124,4 +126,60 @@ func TestClient_recreateSubscription_MonitoredItemFails(t *testing.T) {
 
 	err = c.TestingRecreateSubscription(ctx, sub.SubscriptionID)
 	require.Error(t, err)
+}
+
+// idChanger gives the subscription another id while its CreateMonitoredItems
+// is on the way.
+type idChanger struct {
+	requestCounter
+	sub  *opcua.Subscription
+	once sync.Once
+}
+
+func (m *idChanger) OnRequest(service string) {
+	if service == "CreateMonitoredItems" {
+		m.once.Do(func() { m.sub.TestingSetID(m.sub.SubscriptionID + 1000) })
+	}
+	m.requestCounter.OnRequest(service)
+}
+
+// TestMonitor_RecreatedMeanwhile: the items of a subscription that was
+// recreated while CreateMonitoredItems was on its way are created again.
+func TestMonitor_RecreatedMeanwhile(t *testing.T) {
+	t.Parallel()
+	srv, url := testutil.NewTestServer(t)
+	ns := testutil.AddTestNodes(t, srv)
+	m := &idChanger{}
+	c := connectCovClient(t, url, opcua.WithMetrics(m))
+	ctx := context.Background()
+
+	notify := make(chan *opcua.PublishNotificationData, 16)
+	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 50 * time.Millisecond}, notify)
+	require.NoError(t, err)
+	m.sub = sub
+	_, err = sub.Monitor(ctx, ua.TimestampsToReturnBoth,
+		opcua.NewMonitoredItemCreateRequestWithDefaults(ua.NewStringNodeID(ns.ID(), "IntVar"), ua.AttributeIDValue, 1))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.n["CreateMonitoredItems"] >= 2
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+// A subscription is recreated with an id the client knows another one by (a
+// server bug, Part 4 §5.14.2): it does not replace the other one, and the
+// recreation fails.
+func TestClient_recreateSubscription_IDInUse(t *testing.T) {
+	_, url := testutil.NewTestServer(t)
+	c := testutil.NewTestClient(t, url)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sub, err := c.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 200 * time.Millisecond}, make(chan *opcua.PublishNotificationData, 16))
+	require.NoError(t, err)
+	cleanup.Register(t, func() { _ = c.CloseSession(context.Background()) })
+	// the server hands out consecutive ids
+	defer c.TestingOccupyID(sub.SubscriptionID + 1)()
+	require.ErrorIs(t, c.TestingRecreateSubscription(ctx, sub.SubscriptionID), errors.ErrInvalidSubscriptionID)
 }

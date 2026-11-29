@@ -426,7 +426,21 @@ func (c *Client) SetPublishingMode(ctx context.Context, publishingEnabled bool, 
 func (c *Client) Republish(ctx context.Context, subscriptionID, sequenceNumber uint32) (*ua.RepublishResponse, error)
 func (c *Client) TransferSubscriptions(ctx context.Context, subscriptionIDs []uint32, sendInitialValues bool) (*ua.TransferSubscriptionsResponse, error)
 func (c *Client) NewSubscription() *SubscriptionBuilder
+
+const DefaultWatchInterval = time.Second
+func (c *Client) WatchValues(ctx context.Context, interval time.Duration, nodeIDs ...*ua.NodeID) iter.Seq2[ValueChange, error]
+
+type ValueChange struct {
+    Index  int // in nodeIDs
+    NodeID *ua.NodeID
+    Value  *ua.DataValue
+    Read   bool // read: the server does not support Subscriptions
+}
 ```
+
+`WatchValues` reports values and their changes with a Subscription, and with
+Read from a server that does not support Subscriptions, see the
+[client guide](docs/client-guide.md#servers-without-subscriptions).
 
 The Methods of the Server Object (OPC 10000-5 §9), called with the contracts of
 package [`uamethod`](#package-uamethod) on the Server Object (i=2253). A Bad result
@@ -835,6 +849,20 @@ const DiscoveryPort = 4840
 func DiscoveryURL(host string) string
 func DiscoverServers(ctx context.Context, host string, opts ...Option) (*DiscoveryResult, error)
 
+const DefaultDiscoveryWatchInterval = time.Minute
+func WatchServers(ctx context.Context, endpoint string, interval time.Duration, opts ...Option) iter.Seq2[ServersChange, error]
+func WatchEndpoints(ctx context.Context, endpoint string, interval time.Duration, opts ...Option) iter.Seq2[EndpointsChange, error]
+
+type ServersChange struct {
+    Servers []*ua.ApplicationDescription // the FindServers response
+    New     []*ua.ApplicationDescription // not in the response before
+}
+
+type EndpointsChange struct {
+    Endpoints      []*ua.EndpointDescription // the GetEndpoints response
+    Added, Removed []*ua.EndpointDescription // compared with the response before
+}
+
 type DiscoveryResult struct {
     DiscoveryServerURL   string
     Servers              []*ua.ApplicationDescription // FindServers
@@ -846,6 +874,10 @@ type DiscoveryResult struct {
 
 The helpers accept [`ReverseConnect`](#reverse-connect-client) and then run
 over a connection the server opened.
+
+`WatchServers` and `WatchEndpoints` call FindServers and GetEndpoints again
+and again and yield new servers and changed endpoints, see the
+[client guide](docs/client-guide.md#detecting-new-servers-and-changed-endpoints).
 
 ---
 
@@ -956,6 +988,10 @@ All option functions return `Option` and are passed to `NewClient`:
 | `InsecureNoSecurity()` | Connect without message security; required for policy None over opc.tcp (INSECURE) |
 | `InsecureSkipVerify()` | Skip server certificate validation (INSECURE) |
 | `TrustedCertificates(certs ...*x509.Certificate)` | Add CA/self-signed certs to the trust pool |
+| `TrustList(tl *ua.TrustListDataType)` | Validate against a whole trust list, revocation lists included; `Client.SetTrustList` replaces it |
+| `TrustListValidation(o ua.TrustListValidationOptions)` | Suppress a missing revocation list |
+| `OnUntrustedCertificate(h UntrustedCertificateHandler)` | Decide about a valid certificate that is not trusted |
+| `InsecureAcceptAnyValidCertificate()` | Accept every valid certificate (INSECURE) |
 | `TLSConfig(c *tls.Config)` | TLS of `opc.wss` and `opc.https` endpoints: `RootCAs` for the server's TLS certificate (system roots when nil), `Certificates` for mutual TLS. TLS 1.2 is the minimum. Separate from the application instance certificate |
 | `HTTPClient(c *http.Client)` | The `*http.Client` of `opc.https` endpoints (proxies, transports); `TLSConfig` is then not used for them |
 | `TransportProfile(uri string)` | The transport mapping of the endpoint by its TransportProfileUri: `ua.TransportProfileHTTPSJSON` (an `opc.https` endpoint) or `ua.TransportProfileWSSJSON` (an `opc.wss` endpoint) select UA JSON instead of UA Binary; a scheme mismatch fails `Connect` with `errors.ErrInvalidEndpoint`. `SecurityFromEndpoint` sets it from the endpoint |
@@ -1772,6 +1808,7 @@ GeneralModelChangeEvents (Part 3 §9.32.2). See the
 type MethodHandler func(ctx context.Context, objectID, methodID *ua.NodeID, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode)
 
 func (s *Server) RegisterMethod(objectID, methodID *ua.NodeID, handler MethodHandler)
+func (s *Server) RegisterSerialMethod(objectID, methodID *ua.NodeID, handler MethodHandler) // one call at a time
 func (n *Node) SetMethodArguments(in, out []*ua.Argument) error
 func InvalidArguments(ctx context.Context, results []ua.StatusCode) ua.StatusCode // Bad_InvalidArgument with these inputArgumentResults
 func ArgumentStatus(ctx context.Context, err error) ua.StatusCode                  // the same for an error of a contract's Unpack
@@ -1904,6 +1941,8 @@ server publishes it with `SetServerState`. Without one every request is
 | `SoftwareVersion(s string)` | Software version string |
 | `SetLogger(l *slog.Logger)`, `WithSlogLogger(l *slog.Logger)` | Logger (`*slog.Logger`; silent by default; `nil` restores silent) |
 | `WithResponseWriteTimeout(d time.Duration)` | Close the connection of a client that has not read a response for `d` (default 15 s) |
+| `WithParallelSessions(enabled bool)` | Serve the requests of different sessions in parallel (default true); `false` serves all sessions from one goroutine, as v1.42 did |
+| `WithDefaultCertificate(certFile, keyFile string)` | Read the application instance certificate from these PEM files, or create a self-signed one there on the first start; ignored with a certificate of another option |
 | `WithMaxPendingResponses(n int)` | Stop reading a client's requests while `n` of its responses are unwritten (default 256; waiting Publish requests do not count) |
 | `WithMaxSessions(n int)` | Most sessions the server keeps, activated or not (default 100); CreateSession beyond it fails with `BadTooManySessions`; published as ServerCapabilities `MaxSessions` |
 | `WithMaxSubscriptions(n int)` | Most subscriptions over all sessions (default 1024); CreateSubscription beyond it fails with `BadTooManySubscriptions`; published as `MaxSubscriptions` |

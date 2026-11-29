@@ -24,7 +24,7 @@ A client refuses to run without message security unless asked to, and trusts onl
 - **Exceptions defined by the specification:** the discovery helpers `GetEndpoints`, `FindServers`, `FindServersOnNetwork` and `DiscoverServers` need no opt-in, and neither do `opc.https` and `opc.wss`, which TLS secures.
 - **A missing server certificate is an error.** With Sign or SignAndEncrypt, a server that presents no certificate is refused (`errors.ErrNoCertificate`).
 - **The discovery answer is verified.** A client whose endpoint was selected from a `GetEndpoints` answer compares that answer with the endpoints of the CreateSession response and refuses the connection when they differ (`ua.StatusBadSecurityChecksFailed`, see [Auto-Detection](#auto-detection)); `InsecureSkipDiscoveredEndpointsCheck()` turns this off.
-- **Trust comes from your trust list only.** Server certificates are validated against `TrustedCertificates`. The system CA pool is not used, because it serves web PKI names, not OPC UA application instance certificates (Part 4 §6.1.3). TLS for `opc.https` and `opc.wss` keeps its own roots (`TLSConfig`).
+- **Trust comes from your trust list only.** Server certificates are validated against `TrustedCertificates` and `TrustList`. The system CA pool is not used, because it serves web PKI names, not OPC UA application instance certificates (Part 4 §6.1.3). TLS for `opc.https` and `opc.wss` keeps its own roots (`TLSConfig`).
 
 ---
 
@@ -315,7 +315,40 @@ Each policy can operate in three modes:
 
 ## Certificate Generation
 
-OPC-UA requires X.509 certificates for secure communication. The library includes a certificate generator for testing.
+OPC-UA requires X.509 certificates for secure communication. A server can create its own default certificate; the library also includes a certificate generator for testing.
+
+### Default Certificate
+
+`server.WithDefaultCertificate(certFile, keyFile)` gives a server installed
+without a certificate a valid default ApplicationInstanceCertificate
+(ConformanceUnit Security Default ApplicationInstance Certificate). On the
+first start `server.New` creates a self-signed certificate with a new
+2048-bit RSA key as OPC 10000-6 §6.2.2 (Table 50) describes it, and writes
+both, PEM encoded (the key as PKCS #8 with mode 0600); every later start
+reads them:
+
+```go
+srv, err := server.New(
+    server.EndPoint("plc.example", 4840),
+    server.ServerName("Pump"),
+    server.ManufacturerName("Acme"),
+    server.ApplicationURI("urn:acme:pump"), // optional
+    server.WithDefaultCertificate("/var/lib/pump/pki/own/certs/pump.pem",
+        "/var/lib/pump/pki/own/private/pump.pem"),
+    server.EnableSecurity(ua.SecurityPolicyURIBasic256Sha256, ua.MessageSecurityModeSignAndEncrypt),
+)
+```
+
+- **Subject:** CommonName the `ServerName`, Organization the `ManufacturerName` (Table 50 says the Organization should be the one that operates the server, which the library does not know; a CA-signed certificate can name it)
+- **subjectAltName:** the ApplicationUri (the `ApplicationURI` option, else `urn:<host name>:<ServerName>`), the host names and addresses of the endpoints and the host name of the machine
+- **keyUsage:** digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment and keyCertSign (self-signed); **extendedKeyUsage:** serverAuth and clientAuth; **basicConstraints:** cA FALSE; subject and authority key identifiers
+- **Validity:** 365 days. `server.New` fails on a certificate that is not valid now (OPC 10000-4 §6.1.3), on a key that does not belong to it, on one file without the other and on a certificate for another ApplicationUri than the `ApplicationURI` option. It never replaces the files: delete both to have new ones created.
+
+A server configured with `Certificate` and `PrivateKey` or `ApplicationIdentity`
+uses that certificate; the default is neither read nor created. Clients trust
+a self-signed certificate only once it is in their trust list; replace it
+with a CA-signed certificate for production (push management, below, can do
+that at run time).
 
 ### Test Certificates
 
@@ -889,10 +922,64 @@ c, _ := opcua.NewClient(endpoint,
 
 | Check | Description |
 |-------|-------------|
-| **Trust chain** | Certificate must chain to a trusted root (the certificates given to `TrustedCertificates`) |
+| **Trust chain** | Certificate must chain to a trusted root (the certificates given to `TrustedCertificates`); no revocation list is checked, see below |
 | **Expiration** | Rejects expired or not-yet-valid certificates |
 | **Key usage** | Rejects certificates that declare `KeyUsage` without `DigitalSignature` (and, for RSA certificates, `KeyEncipherment` for SignAndEncrypt) |
 | **ApplicationURI SAN** | When using `SecurityFromEndpoint`, URI SANs must match the endpoint `ApplicationDescription` |
+
+### Trust List with Revocation (client)
+
+`opcua.TrustList` takes a whole `ua.TrustListDataType` (OPC 10000-12
+§7.8.2.8): TrustedCertificates, TrustedCrls, IssuerCertificates and
+IssuerCrls, for example one pulled from a GDS. `gds.Enrollment.ClientOptions`
+uses it. Certificates of `TrustedCertificates` are trusted as well. The
+client then validates the chain with the steps of OPC 10000-4 §6.1.3,
+Table 100, and the error wraps their StatusCode:
+
+| Check | StatusCode |
+|-------|------------|
+| The chain is complete, up to a self-signed certificate the server presents or a list holds, and its signatures are valid | `Bad_CertificateChainIncomplete`, `Bad_CertificateInvalid` |
+| A certificate of the chain is trusted | `Bad_CertificateUntrusted` |
+| Validity period | `Bad_CertificateTimeInvalid`, `Bad_CertificateIssuerTimeInvalid` |
+| Every CA of the chain has a current revocation list, unless suppressed | `Bad_CertificateRevocationUnknown`, `Bad_CertificateIssuerRevocationUnknown` |
+| Nothing in the chain is revoked; never suppressed | `Bad_CertificateRevoked`, `Bad_CertificateIssuerRevoked` |
+
+Key usage and the ApplicationUri are checked as above. A revocation list is
+current until its nextUpdate, and when it has no critical extension (a delta,
+partial or indirect list); a certificate on an outdated list stays revoked.
+The host name is not checked for a trusted certificate, and nothing is looked
+up online (OCSP).
+
+`opcua.TrustListValidation` suppresses a missing revocation list with the
+bits of OPC 10000-12 §7.8.2.10: SuppressRevocationStatusUnknown for that of
+the certificate's issuer, SuppressIssuerRevocationStatusUnknown for those
+above. The other bits are refused.
+
+`Client.SetTrustList` replaces the list of a running client. If it no longer
+accepts the certificate of the current connection, the client closes the
+connection, and with AutoReconnect connects again once the certificate passes.
+
+### Unknown Server Certificates
+
+A server certificate that is not trusted is refused. An administrator can
+decide otherwise (ConformanceUnit Security Administration) in two ways:
+
+- `opcua.OnUntrustedCertificate(h)` asks `h`, which can ask the user or
+  compare with a pinned certificate. An error refuses the certificate.
+- `opcua.InsecureAcceptAnyValidCertificate()` accepts it. **This does not
+  authenticate the server**: anyone can make a valid certificate.
+
+Either way the certificate must pass every other check: its chain is complete
+with valid signatures up to a self-signed certificate (a self-signed
+certificate is its own), nothing in it has expired or, with `TrustList`, is
+revoked or has an unknown revocation status, the key usage fits, a DNS name
+or IP address of it is the host of the endpoint URL
+(`Bad_CertificateHostNameInvalid`), and its URI is the ApplicationUri of the
+server, which must be known from `SecurityFromEndpoint`
+(`Bad_CertificateUriInvalid`). The client logs what it accepts at Warn, and
+`PeerCertificate.Verified` is false. Unlike `InsecureSkipVerify`, which skips
+every check, this still refuses an expired certificate or one for another
+host or application.
 
 ### Validating Client Certificates (server)
 
@@ -927,7 +1014,8 @@ c, _ := opcua.NewClient(endpoint,
 `Client.PeerCertificate` returns the server certificate of the active
 secure channel as the client checked it when it opened that channel: the
 certificate, the security mode and policy, whether it was validated
-(`Verified`, false with `InsecureSkipVerify` or without message security)
+(`Verified`, false with `InsecureSkipVerify`, for an accepted certificate
+that is not trusted, or without message security)
 and the ApplicationUri its URI SAN was checked against (OPC 10000-6
 §6.2.2). A reconnect opens a new channel, validated anew, possibly with a
 renewed certificate: read it again for each use.
@@ -1143,7 +1231,7 @@ Size the limits to the clients you expect: an engineering tool and a few HMIs ne
 
 | Option | Default | Refusal |
 |---|---|---|
-| `WithOperationLimits(l)` | 32 per service (a zero field: no limit) | The whole request: `Bad_TooManyOperations` (Part 4 §7.38). Covers Read, Write, Call, Browse / BrowseNext, RegisterNodes / UnregisterNodes, TranslateBrowsePathsToNodeIds, NodeManagement, the MonitoredItem services and HistoryRead / HistoryUpdate |
+| `WithOperationLimits(l)` | 32 per service (a zero field: no limit) | The whole request: `Bad_TooManyOperations` (Part 4 §7.38). Covers Read, Write, Call, Browse / BrowseNext, RegisterNodes / UnregisterNodes, TranslateBrowsePathsToNodeIds, NodeManagement, the MonitoredItem services (SetTriggering: the sum of its links to add and to remove, Part 5 §6.3.11) and HistoryRead / HistoryUpdate |
 | `WithMaxMonitoredItems(n)` | 100000 (server) | CreateMonitoredItems: `Bad_TooManyMonitoredItems` per item beyond the limit |
 | `WithMaxMonitoredItemsPerSubscription(n)` | 10000 | as above |
 | `WithMaxMonitoredItemsPerSession(n)` | 20000 | as above |

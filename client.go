@@ -123,6 +123,9 @@ type Client struct {
 	// peer is the PeerCertificate of the channel it names, recorded when
 	// the client validated it (PeerCertificate).
 	peer atomic.Pointer[channelPeer]
+	// trustMu keeps SetTrustList out between the check of a server
+	// certificate and the recording of its peer.
+	trustMu sync.RWMutex
 
 	// sechanErr receives the errors of the current secure channel. Every
 	// secure channel gets its own channel (see Dial) so that an error of a
@@ -929,13 +932,12 @@ func (c *Client) Dial(ctx context.Context) error {
 
 	// Validate the server certificate configured via SecurityFromEndpoint
 	// or RemoteCertificate before proceeding.
-	if err := c.cfg.validateServerCertificate(c.cfg.sechan.RemoteCertificate, c.cfg.sechan.SecurityMode); err != nil {
+	if err := c.checkPeer(sc); err != nil {
 		_ = sc.Close()
 		_ = conn.Close()
 		c.setSecureChannel(nil)
 		return err
 	}
-	c.recordPeer(sc)
 
 	return nil
 }
@@ -1000,11 +1002,10 @@ func (c *Client) dialJSON() error {
 // useDirectChannel makes sc, a channel without UACP connection and secure
 // conversation, the channel of the client.
 func (c *Client) useDirectChannel(sc *uasc.SecureChannel, errCh chan error) error {
-	if err := c.cfg.validateServerCertificate(c.cfg.sechan.RemoteCertificate, c.cfg.sechan.SecurityMode); err != nil {
+	if err := c.checkPeer(sc); err != nil {
 		_ = sc.Close()
 		return err
 	}
-	c.recordPeer(sc)
 	c.connMu.Lock()
 	c.conn = nil
 	c.activeEndpoint = c.endpointURL
@@ -1288,7 +1289,8 @@ type PeerCertificate struct {
 	SecurityPolicyURI string
 	// Verified: the client validated Certificate when it opened the
 	// channel (trust list, validity, key usage, OPC 10000-4 §6.1.3);
-	// false with InsecureSkipVerify or without message security.
+	// false with InsecureSkipVerify, for a certificate that is not trusted
+	// but accepted (OnUntrustedCertificate), or without message security.
 	Verified bool
 	// ApplicationURI is the ApplicationUri the client verified the URI
 	// SAN of Certificate against (OPC 10000-6 §6.2.2), from the endpoint
@@ -1302,15 +1304,16 @@ type channelPeer struct {
 }
 
 // recordPeer records the PeerCertificate of sc, whose server certificate
-// the client has just validated.
-func (c *Client) recordPeer(sc *uasc.SecureChannel) {
+// the client has just validated; verified tells whether against its trust
+// list.
+func (c *Client) recordPeer(sc *uasc.SecureChannel, verified bool) {
 	pc := PeerCertificate{
 		SecurityMode:      c.cfg.sechan.SecurityMode,
 		SecurityPolicyURI: c.cfg.sechan.SecurityPolicyURI,
 	}
 	if pc.SecurityMode != ua.MessageSecurityModeNone && pc.SecurityMode != ua.MessageSecurityModeInvalid {
 		pc.Certificate = slices.Clone(c.cfg.sechan.RemoteCertificate)
-		pc.Verified = !c.cfg.certValidator.insecureSkipVerify && len(pc.Certificate) > 0
+		pc.Verified = verified && len(pc.Certificate) > 0
 		if pc.Verified {
 			pc.ApplicationURI = c.cfg.certValidator.serverApplicationURI
 		}
@@ -1502,7 +1505,7 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 		}
 
 		// Validate the server certificate from the CreateSession response.
-		if err := c.cfg.validateServerCertificate(res.ServerCertificate, c.cfg.sechan.SecurityMode); err != nil {
+		if _, err := c.checkServerCertificate(res.ServerCertificate); err != nil {
 			return err
 		}
 
@@ -1972,11 +1975,30 @@ func (c *Client) sendWithTimeout(ctx context.Context, req ua.Request, timeout ti
 		return ua.StatusBadServerNotConnected
 	}
 	var authToken *ua.NodeID
-	if s := c.Session(); s != nil {
+	s := c.Session()
+	if s != nil {
 		authToken = s.resp.AuthenticationToken
 		c.noteSessionRequest()
 	}
+	if in, ok := ctx.Value(sentInKey{}).(*atomic.Pointer[Session]); ok {
+		in.Store(s)
+	}
 	return sc.SendRequestWithTimeout(ctx, req, authToken, timeout, h)
+}
+
+// sentInKey is the context key of withSentIn.
+type sentInKey struct{}
+
+// withSentIn returns a context for a request whose session matters: once the
+// request is sent, in holds the session it was sent in (the last one, if it
+// was sent again). Asking for the session of the client before or after the
+// request does not tell: the application or the reconnect logic may activate
+// another one at any time. in starts as the session the client has now, for
+// a request that is not sent at all.
+func (c *Client) withSentIn(ctx context.Context) (_ context.Context, in *atomic.Pointer[Session]) {
+	in = new(atomic.Pointer[Session])
+	in.Store(c.Session())
+	return context.WithValue(ctx, sentInKey{}, in), in
 }
 
 // Node returns a node object which accesses its attributes
@@ -2162,7 +2184,7 @@ func (c *Client) Read(ctx context.Context, req *ua.ReadRequest) (*ua.ReadRespons
 	req = cloneReadRequest(req)
 
 	if b := chunks(len(req.NodesToRead), c.operationLimits(ctx, len(req.NodesToRead)).read); len(b) > 1 {
-		return c.readChunks(ctx, req, b)
+		return c.readChunks(req, b, func(part *ua.ReadRequest) (*ua.ReadResponse, error) { return c.read(ctx, part) })
 	}
 	return c.read(ctx, req)
 }
@@ -2217,18 +2239,19 @@ func (c *Client) read(ctx context.Context, req *ua.ReadRequest) (*ua.ReadRespons
 //
 // The client honours the OperationLimits of the server (OPC 10000-5
 // §6.3.11; the ConformanceUnit Base Info Client Honour Operation Limits of
-// OPC 10000-7). The first Read, Write, Browse or BrowseNext of a session with
-// more than one operation reads MaxNodesPerRead, MaxNodesPerWrite and
-// MaxNodesPerBrowse. A request with more operations than its limit is sent
-// as several requests of at most that many, one after the other. The
-// results come back as one response, in the order of the operations; its
-// header is that of the first response, with the string tables of all of
-// them, and the DiagnosticInfos refer to that table. When one of the
-// requests fails, the call fails with its error, and the operations of the
-// requests before it have been carried out: for Write, those values are
-// written. A response with another number of results than its request fails
-// the call with [ua.StatusBadUnknownResponse]. A server that exposes no
-// limit, or whose limits cannot be read, gets the request whole.
+// OPC 10000-7), in every service they apply to. The first request of a
+// session with more than one operation reads them. A request with more
+// operations than its limit is sent as several requests of at most that
+// many, one after the other. The results come back as one response, in the
+// order of the operations; its header is that of the first response, with
+// the string tables of all of them, and the DiagnosticInfos refer to that
+// table. When one of the requests fails, the call fails with its error, and
+// the operations of the requests before it have been carried out: for Write,
+// those values are written; RegisterNodes, Browse, HistoryRead and
+// [Subscription.Monitor] undo, best effort, what the caller does not get. A
+// response with another number of results than its request fails the call
+// with [ua.StatusBadUnknownResponse]. A server that exposes no limit, or
+// whose limits cannot be read, gets the request whole.
 func (c *Client) Write(ctx context.Context, req *ua.WriteRequest) (*ua.WriteResponse, error) {
 	stats.Client().Add("Write", 1)
 	stats.Client().Add("NodesToWrite", int64(len(req.NodesToWrite)))
@@ -2318,6 +2341,23 @@ func (c *Client) BrowseNext(ctx context.Context, req *ua.BrowseNextRequest) (*ua
 	return send[ua.BrowseNextResponse](ctx, c, req)
 }
 
+// TranslateBrowsePathsToNodeIDs executes a synchronous
+// TranslateBrowsePathsToNodeIds request (Part 4 §5.9.4), with one result per
+// browse path. [Node.TranslateBrowsePathsToNodeIDs] resolves one path.
+//
+// A request with more paths than the
+// MaxNodesPerTranslateBrowsePathsToNodeIds of the server (OPC 10000-5
+// §6.3.11) is sent as several requests, see [Client.Write].
+func (c *Client) TranslateBrowsePathsToNodeIDs(ctx context.Context, req *ua.TranslateBrowsePathsToNodeIDsRequest) (*ua.TranslateBrowsePathsToNodeIDsResponse, error) {
+	stats.Client().Add("TranslateBrowsePathsToNodeIDs", 1)
+	stats.Client().Add("BrowsePaths", int64(len(req.BrowsePaths)))
+
+	if b := chunks(len(req.BrowsePaths), c.operationLimits(ctx, len(req.BrowsePaths)).translate); len(b) > 1 {
+		return c.translateChunks(ctx, req, b)
+	}
+	return send[ua.TranslateBrowsePathsToNodeIDsResponse](ctx, c, req)
+}
+
 // RegisterNodes registers node ids for more efficient reads.
 //
 // Part 4, Section 5.8.5.
@@ -2325,6 +2365,9 @@ func (c *Client) RegisterNodes(ctx context.Context, req *ua.RegisterNodesRequest
 	stats.Client().Add("RegisterNodes", 1)
 	stats.Client().Add("NodesToRegister", int64(len(req.NodesToRegister)))
 
+	if b := chunks(len(req.NodesToRegister), c.operationLimits(ctx, len(req.NodesToRegister)).registerNodes); len(b) > 1 {
+		return c.registerChunks(ctx, req, b)
+	}
 	return send[ua.RegisterNodesResponse](ctx, c, req)
 }
 
@@ -2335,6 +2378,9 @@ func (c *Client) UnregisterNodes(ctx context.Context, req *ua.UnregisterNodesReq
 	stats.Client().Add("UnregisterNodes", 1)
 	stats.Client().Add("NodesToUnregister", int64(len(req.NodesToUnregister)))
 
+	if b := chunks(len(req.NodesToUnregister), c.operationLimits(ctx, len(req.NodesToUnregister)).registerNodes); len(b) > 1 {
+		return c.unregisterChunks(ctx, req, b)
+	}
 	return send[ua.UnregisterNodesResponse](ctx, c, req)
 }
 
@@ -2375,6 +2421,9 @@ func (c *Client) AddNodes(ctx context.Context, req *ua.AddNodesRequest) (*ua.Add
 	stats.Client().Add("AddNodes", 1)
 	stats.Client().Add("NodesToAdd", int64(len(req.NodesToAdd)))
 
+	if b := chunks(len(req.NodesToAdd), c.operationLimits(ctx, len(req.NodesToAdd)).nodeManagement); len(b) > 1 {
+		return c.addNodesChunks(ctx, req, b)
+	}
 	return send[ua.AddNodesResponse](ctx, c, req)
 }
 
@@ -2385,6 +2434,9 @@ func (c *Client) DeleteNodes(ctx context.Context, req *ua.DeleteNodesRequest) (*
 	stats.Client().Add("DeleteNodes", 1)
 	stats.Client().Add("NodesToDelete", int64(len(req.NodesToDelete)))
 
+	if b := chunks(len(req.NodesToDelete), c.operationLimits(ctx, len(req.NodesToDelete)).nodeManagement); len(b) > 1 {
+		return c.deleteNodesChunks(ctx, req, b)
+	}
 	return send[ua.DeleteNodesResponse](ctx, c, req)
 }
 
@@ -2395,6 +2447,9 @@ func (c *Client) AddReferences(ctx context.Context, req *ua.AddReferencesRequest
 	stats.Client().Add("AddReferences", 1)
 	stats.Client().Add("ReferencesToAdd", int64(len(req.ReferencesToAdd)))
 
+	if b := chunks(len(req.ReferencesToAdd), c.operationLimits(ctx, len(req.ReferencesToAdd)).nodeManagement); len(b) > 1 {
+		return c.addReferencesChunks(ctx, req, b)
+	}
 	return send[ua.AddReferencesResponse](ctx, c, req)
 }
 
@@ -2405,6 +2460,9 @@ func (c *Client) DeleteReferences(ctx context.Context, req *ua.DeleteReferencesR
 	stats.Client().Add("DeleteReferences", 1)
 	stats.Client().Add("ReferencesToDelete", int64(len(req.ReferencesToDelete)))
 
+	if b := chunks(len(req.ReferencesToDelete), c.operationLimits(ctx, len(req.ReferencesToDelete)).nodeManagement); len(b) > 1 {
+		return c.deleteReferencesChunks(ctx, req, b)
+	}
 	return send[ua.DeleteReferencesResponse](ctx, c, req)
 }
 
@@ -2493,7 +2551,7 @@ func (c *Client) HistoryReadAtTime(ctx context.Context, nodes []*ua.HistoryReadV
 // historyRead sends a HistoryRead request and decodes, with the
 // DynamicTypeDecoding option, the values and events of its results.
 func (c *Client) historyRead(ctx context.Context, req *ua.HistoryReadRequest) (*ua.HistoryReadResponse, error) {
-	res, err := send[ua.HistoryReadResponse](ctx, c, req)
+	res, err := c.sendHistoryRead(ctx, req)
 	if err != nil || res == nil {
 		return res, err
 	}
@@ -2520,11 +2578,7 @@ func (c *Client) HistoryUpdateData(ctx context.Context, details ...*ua.UpdateDat
 		}
 	}
 
-	req := &ua.HistoryUpdateRequest{
-		HistoryUpdateDetails: eos,
-	}
-
-	return send[ua.HistoryUpdateResponse](ctx, c, req)
+	return c.sendHistoryUpdate(ctx, eos, historyUpdateDataLimit)
 }
 
 // HistoryUpdateEvents updates historical events for one or more nodes.
@@ -2542,11 +2596,7 @@ func (c *Client) HistoryUpdateEvents(ctx context.Context, details ...*ua.UpdateE
 		}
 	}
 
-	req := &ua.HistoryUpdateRequest{
-		HistoryUpdateDetails: eos,
-	}
-
-	return send[ua.HistoryUpdateResponse](ctx, c, req)
+	return c.sendHistoryUpdate(ctx, eos, historyUpdateEventsLimit)
 }
 
 // HistoryDeleteRawModified deletes raw or modified historical data within a time range.
@@ -2564,11 +2614,7 @@ func (c *Client) HistoryDeleteRawModified(ctx context.Context, details ...*ua.De
 		}
 	}
 
-	req := &ua.HistoryUpdateRequest{
-		HistoryUpdateDetails: eos,
-	}
-
-	return send[ua.HistoryUpdateResponse](ctx, c, req)
+	return c.sendHistoryUpdate(ctx, eos, historyUpdateDataLimit)
 }
 
 // HistoryDeleteAtTime deletes historical data values at specific timestamps.
@@ -2586,11 +2632,7 @@ func (c *Client) HistoryDeleteAtTime(ctx context.Context, details ...*ua.DeleteA
 		}
 	}
 
-	req := &ua.HistoryUpdateRequest{
-		HistoryUpdateDetails: eos,
-	}
-
-	return send[ua.HistoryUpdateResponse](ctx, c, req)
+	return c.sendHistoryUpdate(ctx, eos, historyUpdateDataLimit)
 }
 
 // HistoryDeleteEvents deletes historical events matching specific event IDs.
@@ -2608,11 +2650,7 @@ func (c *Client) HistoryDeleteEvents(ctx context.Context, details ...*ua.DeleteE
 		}
 	}
 
-	req := &ua.HistoryUpdateRequest{
-		HistoryUpdateDetails: eos,
-	}
-
-	return send[ua.HistoryUpdateResponse](ctx, c, req)
+	return c.sendHistoryUpdate(ctx, eos, historyUpdateEventsLimit)
 }
 
 // NamespaceArray returns the list of namespaces registered on the server.

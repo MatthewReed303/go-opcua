@@ -5,6 +5,7 @@ package opcua
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/otfabric/go-opcua/internal/receipt"
 	"github.com/otfabric/go-opcua/ua"
@@ -164,17 +165,52 @@ func (c *Client) deliverPublishResponse(ctx context.Context, res *ua.PublishResp
 // deliverPublishResponseOf is deliverPublishResponse for a request sent in
 // session sentIn with the acknowledgements acks.
 func (c *Client) deliverPublishResponseOf(ctx context.Context, res *ua.PublishResponse, sentIn *Session, acks []*ua.SubscriptionAcknowledgement) (orphan uint32) {
-	p := &receivedPublish{session: sentIn, acks: acks}
+	p := &receivedPublish{sentIn: new(atomic.Pointer[Session]), acks: acks}
+	p.sentIn.Store(sentIn)
 	c.receivePublish(p, res)
 	c.noteActivity(res)
 	return c.deliverReceived(ctx, p)
 }
 
+// TestingActivateSession is ActivateSession without having the subscriptions
+// recreated in s.
+func (c *Client) TestingActivateSession(ctx context.Context, s *Session) error {
+	_, err := c.activateSession(ctx, s)
+	return err
+}
+
 // TestingRecoverSubscription has the connection monitor recreate the
-// subscription id.
+// subscription id, if the client has it.
 func (c *Client) TestingRecoverSubscription(id uint32) {
 	c.subMux.RLock()
 	sub := c.subs[id]
 	c.subMux.RUnlock()
-	c.recreateSubscriptionLater(sub)
+	if sub != nil {
+		c.recreateSubscriptionLater(sub)
+	}
+}
+
+// TestingSetID gives the subscription another id, as a recreation does.
+func (s *Subscription) TestingSetID(id uint32) { s.setID(id) }
+
+// TestingDistrust makes the client trust no certificate, without closing the
+// connection as SetTrustList does.
+func (c *Client) TestingDistrust() {
+	c.cfg.certValidator.trustedCerts, c.cfg.certValidator.trustedCertsList = nil, nil
+}
+
+// TestingOccupyID makes the client know a subscription by id, until free is
+// called.
+func (c *Client) TestingOccupyID(id uint32) (free func()) {
+	c.subMux.Lock()
+	defer c.subMux.Unlock()
+	other := &Subscription{c: c}
+	c.subs[id] = other
+	return func() {
+		c.subMux.Lock()
+		defer c.subMux.Unlock()
+		if c.subs[id] == other {
+			delete(c.subs, id)
+		}
+	}
 }
