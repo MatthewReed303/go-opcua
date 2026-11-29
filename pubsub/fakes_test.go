@@ -34,6 +34,10 @@ type memBus struct {
 	sent     map[string][]memSent
 	maxSize  map[string]int
 	failOpen map[string]int
+	// holdOpen makes opens of a URL wait for the channel to be closed,
+	// whatever their context says; held counts them.
+	holdOpen map[string]chan struct{}
+	held     map[string]int
 	failSend map[string]bool
 	// blockSend makes Send block until its context ends or the
 	// connection is closed, like a broker transport waiting for an
@@ -73,6 +77,8 @@ var bus = &memBus{
 	sent:      map[string][]memSent{},
 	maxSize:   map[string]int{},
 	failOpen:  map[string]int{},
+	holdOpen:  map[string]chan struct{}{},
+	held:      map[string]int{},
 	failSend:  map[string]bool{},
 	blockSend: map[string]bool{},
 	failSub:   map[string]bool{},
@@ -81,6 +87,15 @@ var bus = &memBus{
 
 func init() {
 	transport.Register("mem", func(ctx context.Context, cfg transport.Config) (transport.Connection, error) {
+		bus.mu.Lock()
+		hold := bus.holdOpen[cfg.URL]
+		if hold != nil {
+			bus.held[cfg.URL]++
+		}
+		bus.mu.Unlock()
+		if hold != nil {
+			<-hold
+		}
 		bus.mu.Lock()
 		defer bus.mu.Unlock()
 		if bus.failOpen[cfg.URL] > 0 {

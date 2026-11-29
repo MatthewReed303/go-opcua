@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-opcua/pubsub/message"
 	"github.com/otfabric/go-opcua/pubsub/security"
 	"github.com/otfabric/go-opcua/pubsub/transport"
+	"github.com/otfabric/go-opcua/pubsub/transport/udp"
 	"github.com/otfabric/go-opcua/pubsub/uadp"
 	"github.com/otfabric/go-opcua/ua"
 )
@@ -647,7 +648,7 @@ func (p *PubSub) receiveAction(c *connection, gen uint64, enc encoding, m *trans
 					mode = m
 				}
 				if m > ua.MessageSecurityModeNone && ks == nil {
-					ks = p.KeySource(groupID)
+					ks = p.source(groupID)
 					keyGroup = groupID
 				}
 			})
@@ -672,11 +673,7 @@ func (p *PubSub) receiveAction(c *connection, gen uint64, enc encoding, m *trans
 		},
 	}
 	cd := p.codecs(enc)
-	var nm *message.NetworkMessage
-	var err error
-	if p.protect("decode", func() { nm, err = cd.Decode(m.Payload, opts) }) {
-		err = errDecodePanic
-	}
+	nm, err := cd.Decode(m.Payload, opts)
 	if err == nil && nm.Action != nil && !p.freshNonce(c, gen, nm, keyGroup, 0, time.Now()) {
 		return
 	}
@@ -1026,13 +1023,10 @@ func replyAllowed(addr string, src net.Addr) bool {
 	if scheme != "opc.udp" {
 		return src == nil
 	}
-	if sharedAddress(addr) {
+	if src == nil || udp.Multicast(addr) {
 		return true
 	}
-	if src == nil {
-		return true
-	}
-	host, _, err := net.SplitHostPort(strings.TrimPrefix(addr, "opc.udp://"))
+	host, _, err := udp.ParseURL(addr)
 	if err != nil {
 		return false
 	}
@@ -1261,15 +1255,13 @@ func (p *PubSub) actionTransport(ctx context.Context, c *connection, gen uint64,
 		p.unlock()
 		return tc, nil
 	}
-	cfg, err := p.transportConfig(c)
+	cfg, err := p.transportConfig(c, dest, c.iface)
 	p.unlock()
 	if err != nil {
 		return nil, err
 	}
 	cfg.URL, cfg.ListenAddress = dest, ""
-	octx, cancel := context.WithTimeout(ctx, openTimeout)
-	tc, err := transport.Open(octx, cfg)
-	cancel()
+	tc, err := p.open(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -1306,7 +1298,7 @@ func (p *PubSub) encodeAction(s *actionSend, maxSize int) ([][]byte, error) {
 		opts.MetaData = func(message.PublisherID, uint16, uint16) *ua.DataSetMetaDataType { return md }
 	}
 	if s.enc == encUADP && s.mode > ua.MessageSecurityModeNone {
-		ks := p.KeySource(s.groupID)
+		ks := p.source(s.groupID)
 		if ks == nil {
 			return nil, fmt.Errorf("pubsub: no keys of SecurityGroup %q: %w", s.groupID, security.ErrNoKeys)
 		}
@@ -1318,11 +1310,7 @@ func (p *PubSub) encodeAction(s *actionSend, maxSize int) ([][]byte, error) {
 		}
 	}
 	cd := p.codecs(s.enc)
-	var b []byte
-	var err error
-	if p.protect("encode", func() { b, err = cd.Encode(s.nm, opts) }) {
-		err = errors.New("pubsub: encoding the action message panicked")
-	}
+	b, err := cd.Encode(s.nm, opts)
 	if err != nil || maxSize <= 0 || len(b) <= maxSize {
 		return [][]byte{b}, err
 	}
@@ -1335,11 +1323,7 @@ func (p *PubSub) encodeAction(s *actionSend, maxSize int) ([][]byte, error) {
 	dsm := *nm.Messages[0]
 	dsm.SequenceNumber = uint32(uint16(p.actSeq.Add(1)))
 	nm.Messages = []*message.DataSetMessage{&dsm}
-	var parts [][]byte
-	if p.protect("encode", func() { parts, err = cd.EncodeChunks(&nm, opts, maxSize) }) {
-		err = errors.New("pubsub: encoding the action message panicked")
-	}
-	return parts, err
+	return cd.EncodeChunks(&nm, opts, maxSize)
 }
 
 // actionMaxSize returns the largest action NetworkMessage s may be sent

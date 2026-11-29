@@ -79,6 +79,7 @@ Packages are tiered by intended audience and stability commitment:
 | `internal/qos/` | QosCategory and DatagramQos of PubSub datagrams: normalization, validation by direction and comparison, for `pubsub/` and the capabilities of `uafx/fxserver/` |
 | `internal/appcert/` | Default ApplicationInstanceCertificate of `opcua.WithDefaultCertificate` and `server.WithDefaultCertificate` |
 | `internal/trustlist/` | Validation of a certificate against a TrustListDataType, revocation lists included, for the client and the push management of `server/` |
+| `internal/methodargs/` | The arguments of the Methods the library serves, checked against their generated contracts (`uamethod`, `gds/gdsmethod`, `uafx/fxmethod`, `di/dimethod`): null values, inputArgumentResults; for `server/`, `gds/gdsserver/` and `uafx/fxserver/` |
 | `internal/websocket/` | RFC 6455 framing, messages and handshake of the `opc.wss` transport |
 | `internal/mqtt/`, `internal/amqp/`, `internal/mdns/` | MQTT 3.1.1 / 5.0 and AMQP 1.0 clients of the PubSub transports; the mDNS responder of multicast discovery |
 | `internal/cmd/schemamanifest/` | Pins, downloads and verifies the schema inputs (`schema/manifest.json`) |
@@ -407,7 +408,7 @@ The reconnect loop tries progressively more expensive recovery actions:
 
 1. **createSecureChannel** — Channel lost (EOF, invalid channel ID). Cheapest fix.
 2. **restoreSession** — Activates the existing session on the new channel.
-3. **recreateSession** — Session invalid on server, or ActivateSession failed. Creates new session.
+3. **recreateSession** — Session invalid on server, or ActivateSession failed (a server refuses it over a new SecureChannel with mode Sign when the user is anonymous, OPC 10000-4 §5.7.3.1). Creates new session.
 4. **transferSubscriptions** — Moves subscriptions to the new session.
 5. **restoreSubscriptions** — Republishes missed notifications using sequence numbers.
 6. **abortReconnect** — Critical failure (e.g., connection refused). No recovery possible.

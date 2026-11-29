@@ -151,18 +151,23 @@ Locks of the ControlGroups and ConnectionConfigurationSets of
 `uafx/fxserver`.
 The Call service checks the built-in type and ValueRank of the arguments
 of every namespace against the InputArguments Property (a DataType of a
-companion specification by its supertypes), and a handler names the
-arguments it refuses itself with `server.InvalidArguments`. What remains:
-the validation is not yet one layer driven by the generated contracts:
-the Call service checks built-in types only, while the exact DataType of
-an ExtensionObject body (by its encoding NodeId), the compatibility of a
-subtype with the declared DataType, null Variants of scalar arguments and
-the semantic constraints of a Method (value ranges, enumerations, required
-Strings), with their own status per argument, are checked by each handler
-(the GDS Directory with `gds/gdsmethod`); a server binding of the
-generated contracts would check them once for core, GDS, PubSub, UAFX and
-companion specifications. Also remaining: the mandatory children and state machine transitions, which are not
-generated.
+companion specification by its supertypes). The handlers of core, PubSub, SKS,
+push, the GDS Directory and UAFX check the rest against the generated
+contracts in one place (`internal/methodargs`): the null Variants of OPC
+10000-6 §5.1.9, the DataType of a Structure package `ua` knows, and the
+inputArgumentResults of every argument that is refused. What remains: a
+Structure of another namespace (an ApplicationRecordDataType, the UAFX
+DataTypes) and the semantic constraints of a Method (value ranges,
+enumerations, required Strings), which no NodeSet has, are checked by the
+handlers, which name the argument; a handler of an application (a companion
+specification) checks its own with `server.InvalidArguments`. The
+Transitions of ShelvedStateMachineType and ExclusiveLimitStateMachineType
+(FromState, ToState) and the mandatory children `uafx.Inspect` looks for are
+generated (`cmd/methods`, `server/statemachines_gen.go`,
+`uafx/mandatory_gen.go`). Also remaining: the state machine of
+`uafx/fxcm/statemachine.go`, whose conditions and events are written by hand
+with its Transitions, and the members `uafx/fxcm/verify.go` reads, a selection
+of optional and mandatory ones that no ModellingRule makes.
 
 ## Phase 3: core symmetry
 
@@ -339,8 +344,8 @@ the list), see [server-guide.md](server-guide.md).
 
 PubSub inventory (v1.43.0): the Publisher and the Subscriber UDP UADP Periodic
 Fixed 2022 Profile of Part 14, which the pinned export contains, are targets
-of the inventory, with the roles publisher and subscriber. 9 of 14 mandatory
-units of the Publisher and 8 of 15 of the Subscriber are evidenced, the others
+of the inventory, with the roles publisher and subscriber. 13 of 14 mandatory
+units of the Publisher and 10 of 15 of the Subscriber are evidenced, the others
 are partial, so neither Profile is. A server does not list them: its
 ServerProfileArray and ConformanceUnits hold the units of the Server category.
 
@@ -355,11 +360,19 @@ PublishingOffset in aligned PublishingIntervals, the DataSetClassId of a reader
 and the HeaderLayoutUri, see "RawData" and "Timing in the PublishingInterval" of
 [pubsub.md](pubsub.md).
 
+UDP addresses (v1.43.0): the default port, broadcast and the Address of a
+WriterGroup, see "UDP addresses" of [pubsub.md](pubsub.md).
+
+Announcements (v1.43.0): those of changes and the cyclic DataSetWriter
+configuration, and the probe of a reader once it receives messages, see "UADP
+discovery" of [pubsub.md](pubsub.md).
+
 Next slices: the partial units of the two PubSub Profiles (ReceiveOffset and
 ProcessingOffset; a GroupVersion that follows the configuration, which touches
-the reconcile of a refused change and the persisted and adopted configuration;
-the Address of a WriterGroup and the default port of UDP; unsolicited announcements of changes; discovery requests of a reader
-only once it receives messages); ledger rows against independent peers for
+the reconcile of a refused change and the persisted and adopted configuration:
+kept at run time only it would go back at a restart and differ from the one the
+address space and the stored configuration show;
+the use of DataSetWriter configuration announcements by a reader); ledger rows against independent peers for
 the units tested Go to Go only.
 
 ## Phase 6: UAFX Part 84
@@ -433,8 +446,7 @@ configuration, where unknown and absent are still taken for the same:
   a ReaderGroup are not looked at.
 - The SubscribedDataSet of a DataSetReader of an unknown type: the DataSets
   are received and written to nothing.
-- The DiscoveryAddress of a PubSubConnection and the Address of a
-  `DatagramWriterGroupTransport2DataType` of an unknown type: ignored. The
+- The DiscoveryAddress of a PubSubConnection of an unknown type: ignored. The
   Address of a `DatagramDataSetReaderTransportDataType` with an unknown TypeId
   and no body: ignored, with a body it is refused.
 - The DataSetSource of a PublishedDataSet of an unknown type: refused when its

@@ -241,20 +241,18 @@ func (p *PubSub) actionAnnouncementsLocked(g *writerGroup, ws []*dataSetWriter, 
 	return append(out, a)
 }
 
-// announceActions sends the unprompted Action discovery messages of a writer
-// group that became Operational. p.mu is held; the messages go out in
-// the background.
-func (p *PubSub) announceActions(g *writerGroup) {
-	var ws []*dataSetWriter
-	now := time.Now()
-	for _, w := range g.writers {
-		if w.running && w.isAction() {
-			ws = append(ws, w)
-			w.metaSentAt = now
-		}
-	}
+// announceActions sends the unprompted Action discovery messages of Action
+// writers of a group that became available: with the group, or added to it
+// ("The Responder shall send this message without a corresponding discovery
+// probe if the configuration of the Action changed", §7.2.4.6.11). p.mu is
+// held; the messages go out in the background.
+func (p *PubSub) announceActions(g *writerGroup, ws []*dataSetWriter) {
 	if len(ws) == 0 {
 		return
+	}
+	now := time.Now()
+	for _, w := range ws {
+		w.metaSentAt = now
 	}
 	anns := p.actionAnnouncementsLocked(g, ws, true, now)
 	if len(anns) == 0 {
@@ -282,7 +280,7 @@ func (p *PubSub) sendActionAnnouncements(ctx context.Context, c *connection, gen
 			enc = encUADP
 			opts := &uadp.EncodeOptions{}
 			if g := a.g; g != nil && g.mode > ua.MessageSecurityModeNone {
-				ks := p.KeySource(g.cfg.SecurityGroupID)
+				ks := p.source(g.cfg.SecurityGroupID)
 				if ks == nil {
 					continue
 				}
@@ -571,17 +569,13 @@ func (p *PubSub) receiveActionMetaData(c *connection, gen uint64, enc encoding, 
 				mode = w.mode
 			}
 			if w.mode > ua.MessageSecurityModeNone && ks == nil {
-				ks, keyGroup = p.KeySource(w.groupID), w.groupID
+				ks, keyGroup = p.source(w.groupID), w.groupID
 			}
 		}
 		return max(mode, ua.MessageSecurityModeNone), ks, nil
 	}
 	cd := p.codecs(encUADP)
-	var nm *message.NetworkMessage
-	var err error
-	if p.protect("decode", func() { nm, err = cd.Decode(m.Payload, opts) }) {
-		return false
-	}
+	nm, err := cd.Decode(m.Payload, opts)
 	if err != nil {
 		return false
 	}
@@ -605,8 +599,7 @@ func (p *PubSub) receiveActionMetaData(c *connection, gen uint64, enc encoding, 
 		if err != nil || payload == nil {
 			return false
 		}
-		chunkNM := nm
-		if p.protect("decode", func() { nm, err = cd.DecodeReassembled(chunkNM, payload, opts) }) || err != nil {
+		if nm, err = cd.DecodeReassembled(nm, payload, opts); err != nil {
 			return false
 		}
 	}

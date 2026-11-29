@@ -5,8 +5,6 @@ package pubsub
 import (
 	"fmt"
 	"math"
-	"net"
-	"net/netip"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,6 +15,7 @@ import (
 	"github.com/otfabric/go-opcua/pubsub/transport"
 	"github.com/otfabric/go-opcua/pubsub/transport/eth"
 	mqtttransport "github.com/otfabric/go-opcua/pubsub/transport/mqtt"
+	"github.com/otfabric/go-opcua/pubsub/transport/udp"
 	"github.com/otfabric/go-opcua/ua"
 )
 
@@ -210,30 +209,18 @@ func connectionURL(c *ua.PubSubConnectionDataType) (url, iface string, ok bool) 
 
 // sharedAddress tells whether the address of a datagram connection reaches
 // the publishers and the subscribers alike, so that a publisher can listen
-// on it for discovery probes: a multicast group, or a transport other than
-// UDP. A unicast UDP address is the subscriber's: a publisher binding it
-// would take its datagrams.
+// on it for discovery probes: a multicast group, a broadcast address, or a
+// transport other than UDP. A unicast UDP address is the subscriber's: a
+// publisher binding it would take its datagrams.
 func sharedAddress(url string) bool {
 	scheme, err := transport.Scheme(url)
 	if err != nil {
 		return false
 	}
-	if scheme != "opc.udp" {
+	if scheme != udp.Scheme {
 		return true
 	}
-	rest := strings.TrimPrefix(url, "opc.udp://")
-	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
-		rest = rest[:i]
-	}
-	host, _, err := net.SplitHostPort(rest)
-	if err != nil {
-		return false
-	}
-	if i := strings.IndexByte(host, '%'); i >= 0 {
-		host = host[:i]
-	}
-	a, err := netip.ParseAddr(host)
-	return err == nil && a.IsMulticast()
+	return udp.Multicast(url) || udp.Broadcast(url)
 }
 
 // groupEncoding returns the mapping of a WriterGroup: the type of its
@@ -315,7 +302,7 @@ func Validate(cfg *ua.PubSubConfigurationDataType) error {
 		if _, dup := pdsNames[pds.Name]; dup {
 			return configErr(path, "duplicate name")
 		}
-		pdsNames[pds.Name] = isActionSource(pds.DataSetSource)
+		pdsNames[pds.Name] = sourceKind(pds.DataSetSource)
 	}
 	connNames := map[string]bool{}
 	for i, c := range cfg.Connections {
@@ -405,8 +392,26 @@ func validatePublishedDataSet(path string, pds *ua.PublishedDataSetDataType) err
 }
 
 // dataSets are the names of the PublishedDataSets of a configuration, each
-// with whether it is a PublishedAction.
-type dataSets map[string]bool
+// with the kind of its DataSetSource.
+type dataSets map[string]dataSetKind
+
+type dataSetKind uint8
+
+const (
+	dataSetItems dataSetKind = iota
+	dataSetEvents
+	dataSetAction
+)
+
+func sourceKind(src *ua.ExtensionObject) dataSetKind {
+	if isActionSource(src) {
+		return dataSetAction
+	}
+	if _, ok := eoValue(src).(*ua.PublishedEventsDataType); ok {
+		return dataSetEvents
+	}
+	return dataSetItems
+}
 
 // isActionSource reports whether a DataSetSource is a PublishedAction (or a
 // PublishedActionMethod).
@@ -420,7 +425,7 @@ func isActionSource(src *ua.ExtensionObject) bool {
 
 func hasActionWriter(ws []*ua.DataSetWriterDataType, pds dataSets) bool {
 	for _, w := range ws {
-		if w != nil && pds[w.DataSetName] {
+		if w != nil && pds[w.DataSetName] == dataSetAction {
 			return true
 		}
 	}
@@ -548,6 +553,9 @@ func validateConnection(path string, c *ua.PubSubConnectionDataType, pds dataSet
 		if err := validateWriterGroup(wpath, c.TransportProfileURI, broker, c.PublisherID, wg, pds); err != nil {
 			return err
 		}
+		if err := checkGroupAddress(wpath, url, wg); err != nil {
+			return err
+		}
 		if wgNames[wg.Name] {
 			return configErr(wpath, "duplicate name")
 		}
@@ -607,7 +615,7 @@ func validateWriterGroup(path, profile string, broker bool, pub *ua.Variant, wg 
 	// requests.
 	actions := len(wg.DataSetWriters) > 0
 	for _, w := range wg.DataSetWriters {
-		if w == nil || !pds[w.DataSetName] {
+		if w == nil || pds[w.DataSetName] != dataSetAction {
 			actions = false
 		}
 	}

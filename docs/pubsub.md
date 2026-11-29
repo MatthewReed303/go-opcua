@@ -11,7 +11,7 @@ to variables.
 | Area | Supported |
 |------|-----------|
 | Message mappings | UADP (binary) and JSON (`ua-data`, `ua-metadata`, `ua-status`) |
-| Transports | UDP unicast and multicast (`opc.udp://`), Ethernet with UADP (`opc.eth://`, Linux, macOS, FreeBSD), MQTT 3.1.1 and 5.0 (`mqtt://`, `mqtts://`) with UADP or JSON, QoS 0, 1 and 2, AMQP 1.0 (`amqp://`, `amqps://`) with UADP or JSON |
+| Transports | UDP unicast, multicast and broadcast (`opc.udp://`), Ethernet with UADP (`opc.eth://`, Linux, macOS, FreeBSD), MQTT 3.1.1 and 5.0 (`mqtt://`, `mqtts://`) with UADP or JSON, QoS 0, 1 and 2, AMQP 1.0 (`amqp://`, `amqps://`) with UADP or JSON |
 | UADP field encodings | Variant, DataValue, RawData |
 | DataSetMessages | key frames, delta frames, keep-alive, events (PublishedEvents) |
 | Message security | Sign and SignAndEncrypt with PubSub-Aes128-CTR and PubSub-Aes256-CTR (UADP) |
@@ -188,6 +188,34 @@ message cannot start like one). A subscriber decompresses at most
 `DefaultJSONDecompressionLimit` (16 MiB) of a message, or what
 `WithJSONDecompressionLimit` sets; a larger, truncated or corrupt message
 is a decode error. No other OPC UA stack compresses PubSub messages yet.
+
+## UDP addresses
+
+The URL of a connection is `opc.udp://host[:port]`, with the port 4840 if it has
+none (Part 14 §7.3.2.2, §7.3.2.3).
+
+| Address of the connection | Publisher | Subscriber |
+|---|---|---|
+| Multicast (§7.3.2.2) | Sends to the group | Joins the group |
+| Broadcast: 255.255.255.255, or the broadcast address of an IPv4 network of this host (§7.3.2.2) | Sends to it, with a NetworkInterface from its IPv4 address | Receives the port on every address |
+| Unicast, `localhost` or no host (§7.3.2.3) | Sends to the Address of the WriterGroup | Receives on every address, with a NetworkInterface on its address only |
+| Unicast, another host | Sends to it, or to the Address of the WriterGroup | Receives on that address |
+
+The Address of a WriterGroup is that of its
+`DatagramWriterGroupTransport2DataType` (§6.4.1.3.4), a
+`NetworkAddressUrlDataType` with a URL of the transport of the connection; its
+NetworkInterface is ignored. The announcements of the DataSetMetaData and the
+configuration of the group go there too. A WriterGroup with an Address on a
+multicast or broadcast connection is in the Error state (§7.3.2.2), and so is
+one without an Address on a connection to `localhost` or without a host
+(§7.3.2.3). An Address that cannot be opened is the Error of the group, which
+tries again at the `WithRetryInterval`.
+
+A connection with the unicast address of another host as the destination is an
+extension, which other stacks have as well: §7.3.2.3 has `localhost` there and
+the destination in the WriterGroup only. The Address and Topic of a DataSetReader
+are refused. Part 14 makes the Address unique among the UDP connections of an
+application (§7.3.2.1), which is not checked.
 
 ## Ethernet
 
@@ -555,17 +583,21 @@ keys, need a signed channel, §8.4.2 to §8.5.3) and accepts pushed keys with
 `srv.EnableSecurityKeyPush` ([Pushed keys](#pushed-keys));
 [Push model](#push-model) is the SKS side of that.
 The past, current and future keys of a SecurityGroup fit the Keys array of
-one GetSecurityKeys result (65535): `AddSecurityGroup` refuses a
-`MaxPastKeyCount` + `MaxFutureKeyCount` above 65534 with `Bad_InvalidArgument`.
+one GetSecurityKeys result (65535): the Method AddSecurityGroup adjusts a
+`MaxPastKeyCount` + `MaxFutureKeyCount` above 65534 to the limit ("If the
+requested value exceeds the limits defined by the SKS, the value is
+adjusted", §8.5.2), and `KeyService.AddSecurityGroup` refuses it. A KeyLifetime
+of 0 is 1 hour and a null or empty SecurityPolicyUri that of
+PubSub-Aes256-CTR, the defaults of the SKS; another SecurityPolicyUri the SKS
+does not support is `Bad_InvalidArgument`.
 An `AddSecurityGroup` of a SecurityGroup the SKS has with the same
 parameters (SecurityPolicyUri, KeyLifetime, MaxFutureKeyCount,
 MaxPastKeyCount, folder) returns its SecurityGroupId and NodeId with
 `Good_DataIgnored`; with other parameters it is `Bad_NodeIdExists` (Part 14
-§8.5.2). Deviations: `GetSecurityGroup` of an unknown SecurityGroupId is
-`Bad_NotFound` (§8.3.3 says `Bad_NoMatch`), and `AddSecurityGroup` refuses
-a KeyLifetime of 0 and an empty SecurityPolicyUri instead of taking the
-defaults of the SKS, and an unknown SecurityPolicyUri with
-`Bad_SecurityPolicyRejected` instead of `Bad_InvalidArgument` (§8.5.2).
+§8.5.2). GetSecurityGroup of an unknown SecurityGroupId is `Bad_NoMatch`
+(§8.3.3). Deviations (§8.5.2): a MaxFutureKeyCount of 0 is 0 and not the
+default of the SKS, and a KeyLifetime outside the range of the SKS is refused
+and not adjusted.
 
 SecurityGroups are in SecurityGroupFolders (`SecurityGroupFolder` of the
 `SecurityGroupConfig`, or AddSecurityGroupFolder), which their parent folder
@@ -847,6 +879,10 @@ Versions before v1.43.0 ignored, and v1.43.0 refuses:
   the layout;
 - a SamplingOffset or PublishingOffset that is not finite.
 
+They sent, and v1.43.0 does not send, the messages of a WriterGroup without an
+Address on a connection to `opc.udp://localhost:port`: it is in the Error state
+([UDP addresses](#udp-addresses)).
+
 They sent, and v1.43.0 sends as not valid, a RawData DataSet with a string
 without MaxStringLength or an array without ArrayDimensions (see
 [RawData](#rawdata)).
@@ -981,6 +1017,14 @@ the DataSetMetaData says all of it:
 With the Variant encoding an Uncertain field is a DataValue with its status,
 a Bad one its StatusCode (Table 34).
 
+In the JSON mapping RawData is not an encoding of its own: it leaves the UaType
+out, of a Variant as of a DataValue (§6.2.4.2 Tables 32 and 35). Events are
+encoded as Variant when DataValue bits are set (§7.2.5.4.1). With the Variant
+encoding a Bad field is its StatusCode there too, and the status of an Uncertain
+one is not sent: the Status of the DataSetMessage is Uncertain (Table 35), and a
+reader gives it to the fields that are not Bad. It needs the Status in the
+JsonDataSetMessageContentMask, which the default one has.
+
 A DataSetMessage that cannot be decoded, in a NetworkMessage with PayloadHeader
 or at its DataSetOffset, fails for the readers that take it; the others and those
 nobody reads do not matter. A NetworkMessage with a reserved bit in its flags is
@@ -1113,7 +1157,7 @@ Datagram connections (UDP) exchange discovery probes and announcements
 stack (`message.DiscoveryLayoutDotNet`).
 
 - **Publisher.** It listens for probes on its connection address when that is
-  a multicast group (a unicast address belongs to the subscriber), and on the
+  a multicast group or a broadcast address (a unicast address belongs to the subscriber), and on the
   `DiscoveryAddress` of the connection's `DatagramConnectionTransportDataType`
   or `DatagramConnectionTransport2DataType`. It answers PublisherEndpoints
   (with `DiscoveryOptions.Endpoints`, Bad_NotSupported without),
@@ -1121,13 +1165,25 @@ stack (`message.DiscoveryLayoutDotNet`).
   PubSubConnection and FindApplications probes (with
   `DiscoveryOptions.Application`, the state of the runtime without). The
   DataSetMetaData and writer configuration announcements go to the connection
-  address, where the subscribers listen, secured like the writer group they
+  address or the Address of the writer group, where the subscribers listen,
+  secured like the writer group they
   describe; the others go to the DiscoveryAddress. Announcements larger than
-  the `DiscoveryMaxMessageSize` are chunked. With a `DiscoveryAnnounceRate`
+  the `DiscoveryMaxMessageSize` (4096 bytes for UDP if 0, §7.3.2.1) are chunked. With a `DiscoveryAnnounceRate`
   (`DatagramWriterGroupTransport2DataType`, or the connection's
-  `DatagramConnectionTransport2DataType`) the DataSetMetaData of the writers is
-  also announced at that interval (seconds), as before for MQTT on the
+  `DatagramConnectionTransport2DataType`) the DataSetMetaData of the writers and
+  the DataSetWriter configuration of the group are also announced at that
+  interval (seconds), the DataSetMetaData as before for MQTT on the
   MetaDataQueueName.
+- **Changes.** What is added to or removed from a running runtime is announced
+  without a probe, in the next PublishingInterval and before its data: the
+  DataSetMetaData of an added DataSetWriter (§7.2.4.6.4), the DataSetWriter
+  configuration of those added and removed, the latter with the status
+  Bad_NotFound (§7.2.4.6.9), and the ActionMetaData of an added Action writer
+  (§7.2.4.6.11). "shall" there has precedence over the DiscoveryAnnounceRate of
+  0, by which announcements "are only sent as response to discovery probe
+  messages" (§6.4.1.3.7): the rate is for the cyclic ones. A group with the
+  PublishingInterval 0 (Actions only) announces no configuration.
+  `DiscoveryOptions.Disabled` turns all of it off.
 - **Rate limits.** A probe cannot make a publisher flood the network: the same
   announcement (kind and writer or group) is sent at most once every
   `MinInterval` (default 500 ms, §7.2.4.6.12.2), and all announcements in
@@ -1137,7 +1193,10 @@ stack (`message.DiscoveryLayoutDotNet`).
 - **Subscriber.** A UADP reader with a PublisherId and DataSetWriterId but no
   DataSetMetaData, or whose DataSetMetaData has another MajorVersion than the
   messages it receives, probes for it after a random delay of 100 to 500 ms,
-  on the DiscoveryAddress or a multicast connection address. It does not probe
+  on the DiscoveryAddress or a multicast connection address, once it receives
+  messages. A DataSetMetaData with fields and no ConfigurationVersion is for every
+  version: announced DataSetMetaData replace it if they have other fields. The
+  reader does not use the DataSetWriter configuration announcements. It does not probe
   while another subscriber's probe for the same writer is recent, and repeats
   the probe at an interval doubling from 500 ms to `MaxProbeInterval`
   (default 8 s) until the announcement arrives.

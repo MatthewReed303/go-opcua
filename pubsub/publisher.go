@@ -35,6 +35,13 @@ func (p *PubSub) runWriterGroup(ctx context.Context, g *writerGroup, gen uint64,
 		return
 	case <-ready:
 	}
+	if g.url != "" {
+		tc := p.openGroup(ctx, g, gen)
+		if tc == nil {
+			return
+		}
+		defer func() { _ = tc.Close() }()
+	}
 	if g.interval <= 0 {
 		// A group of Action writers on a reliable transport only answers
 		// requests (Part 14 Table 85 in 1.05); a secured one checks its
@@ -144,7 +151,7 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 		p.unlock()
 		return
 	}
-	tc := g.conn.tc
+	tc := groupTC(g)
 	pubID := g.conn.pubID
 	announce := p.announceRate(g)
 	var plan []planned
@@ -169,12 +176,25 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 		plan = append(plan, e)
 	}
 	anns := p.actionAnnouncementsLocked(g, actions, false, at)
+	changed := g.changed
+	config := p.configAnnouncement(g, at)
 	c, cgen := g.conn, g.conn.gen
 	p.unlock()
 	if len(anns) > 0 {
 		p.sendActionAnnouncements(ctx, c, cgen, anns)
 	}
+	st := &sendStats{dsm: map[*dataSetWriter]uint64{}, ka: map[*dataSetWriter]uint64{}, meta: map[*dataSetWriter]bool{}, lost: map[*dataSetWriter]bool{}, failed: map[*dataSetWriter]uint64{}}
+	enc := &encoder{p: p, g: g, tc: tc, pubID: pubID, ks: ks, mode: mode, st: st, start: start, begin: begin}
+	if config != nil && !enc.announce(ctx, config) {
+		// Announced in a later interval.
+		p.lock()
+		for id := range changed {
+			p.writerChanged(g, id)
+		}
+		p.unlock()
+	}
 	if len(plan) == 0 {
+		p.countSent(g, st, at)
 		return
 	}
 
@@ -188,7 +208,7 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 	now := time.Now()
 	var outs []*outDSM
 	withMessage := map[*dataSetWriter]bool{}
-	var metas []*dataSetWriter
+	var metas, first []*dataSetWriter
 	p.lock()
 	if g.gen != gen {
 		p.unlock()
@@ -210,9 +230,12 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 			if w.metaPending || (upd > 0 && now.Sub(w.metaSentAt) >= upd) {
 				metas = append(metas, w)
 			}
-		} else if announce > 0 && w.pds != nil && w.pds.md != nil && (w.metaPending || now.Sub(w.metaSentAt) >= announce) {
+		} else if w.pds != nil && w.pds.md != nil && w.metaPending {
+			// Before the first messages that have it.
+			first = append(first, w)
+		} else if announce > 0 && w.pds != nil && w.pds.md != nil && now.Sub(w.metaSentAt) >= announce {
 			// The cyclic DataSetMetaData announcement of the
-			// DiscoveryAnnounceRate (Part 14 §6.4.1.2.3, §6.4.1.3.4).
+			// DiscoveryAnnounceRate (Part 14 §6.4.1.2.3, §6.4.1.3.7).
 			metas = append(metas, w)
 		}
 	}
@@ -232,8 +255,7 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 	}
 	p.unlock()
 
-	st := &sendStats{dsm: map[*dataSetWriter]uint64{}, ka: map[*dataSetWriter]uint64{}, meta: map[*dataSetWriter]bool{}, lost: map[*dataSetWriter]bool{}, failed: map[*dataSetWriter]uint64{}}
-	lookup := func(_ message.PublisherID, _ uint16, dswID uint16) *ua.DataSetMetaDataType {
+	enc.lookup = func(_ message.PublisherID, _ uint16, dswID uint16) *ua.DataSetMetaDataType {
 		if md := mds[dswID]; md != nil {
 			return md
 		}
@@ -244,15 +266,24 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 		}
 		return nil
 	}
-	enc := &encoder{p: p, g: g, tc: tc, pubID: pubID, ks: ks, mode: mode, lookup: lookup, now: now, st: st, start: start, begin: begin}
+	enc.now = now
+	for _, w := range first {
+		enc.sendMetaData(ctx, w)
+	}
 	if len(outs) > 0 {
 		enc.sendData(ctx, outs)
 	}
 	for _, w := range metas {
 		enc.sendMetaData(ctx, w)
 	}
+	p.countSent(g, st, now)
+}
 
+// countSent counts what a publish cycle of a writer group sent and failed to
+// send.
+func (p *PubSub) countSent(g *writerGroup, st *sendStats, now time.Time) {
 	p.lock()
+	defer p.unlock()
 	g.ctr.NetworkMessagesSent += st.nm
 	g.ctr.BytesSent += st.bytes
 	g.ctr.EncodeErrors += st.encErr
@@ -285,7 +316,6 @@ func (p *PubSub) publishCycle(ctx context.Context, g *writerGroup, gen uint64, b
 	for w := range st.lost {
 		w.needKey = true
 	}
-	p.unlock()
 }
 
 // groupKeys returns the security mode of a writer group and, for a secured
@@ -303,7 +333,7 @@ func (p *PubSub) groupKeys(g *writerGroup, gen uint64) (ks security.KeySource, m
 	if mode <= ua.MessageSecurityModeNone {
 		return nil, mode, true
 	}
-	ks = p.KeySource(groupID)
+	ks = p.source(groupID)
 	ok = ks != nil
 	if ok {
 		_, err := ks.CurrentKeys()
@@ -398,6 +428,12 @@ func (p *PubSub) buildMessages(w *dataSetWriter, vals []*ua.DataValue, now time.
 				// "The fields of Event DataSetMessages shall be encoded
 				// as Variant" (Part 14 §7.2.4.5.7).
 				dsm.FieldEncoding = message.FieldEncodingVariant
+			} else if dsm.FieldEncoding == message.FieldEncodingDataValue {
+				// "For MessageType "ua-event", only Variant or RawData
+				// encoding shall be allowed. If bits for DataValue
+				// encoding are set, the Variant encoding shall be used"
+				// (§7.2.5.4.1).
+				dsm.FieldEncoding, dsm.FieldContentMask = message.FieldEncodingVariant, 0
 			}
 			for i, v := range ev {
 				dsm.Fields = append(dsm.Fields, p.field(w, dsm.FieldEncoding, i, &ua.DataValue{EncodingMask: ua.DataValueValue, Value: v}))
@@ -423,6 +459,7 @@ func (p *PubSub) buildMessages(w *dataSetWriter, vals []*ua.DataValue, now time.
 		} else {
 			w.sinceKey++
 			var dsm *message.DataSetMessage
+			var changed []*ua.DataValue
 			for i, v := range vals {
 				if sameValue(w.last[i], v) {
 					continue
@@ -431,9 +468,11 @@ func (p *PubSub) buildMessages(w *dataSetWriter, vals []*ua.DataValue, now time.
 					dsm = p.newDSM(w, message.DataSetMessageDeltaFrame, now)
 				}
 				dsm.Fields = append(dsm.Fields, p.field(w, dsm.FieldEncoding, i, v))
+				changed = append(changed, v)
 				w.last[i] = v
 			}
 			if dsm != nil {
+				w.setJSONStatus(dsm, changed)
 				out = append(out, dsm)
 			}
 		}
@@ -471,6 +510,7 @@ func (p *PubSub) keyFrame(w *dataSetWriter, vals []*ua.DataValue, now time.Time)
 	if w.rawData() {
 		dsm.Status = rawDataStatus(vals)
 	}
+	w.setJSONStatus(dsm, vals)
 	w.last = vals
 	w.sinceKey = 0
 	w.needKey = false
@@ -481,7 +521,7 @@ func (p *PubSub) keyFrame(w *dataSetWriter, vals []*ua.DataValue, now time.Time)
 // encoding of UADP; for JSON the bit of the DataSetFieldContentMask is
 // another option (Part 14 §6.2.4.2 Table 32).
 func (w *dataSetWriter) rawData() bool {
-	return w.group.enc == encUADP && fieldEncoding(w.cfg.DataSetFieldContentMask) == message.FieldEncodingRawData
+	return fieldEncoding(w.group.enc, w.cfg.DataSetFieldContentMask) == message.FieldEncodingRawData
 }
 
 // noRawValue reports whether a field has no value RawData can carry.
@@ -507,6 +547,22 @@ func rawDataStatus(vals []*ua.DataValue) ua.StatusCode {
 		return ua.StatusBad
 	default:
 		return ua.StatusUncertainSubNormal
+	}
+}
+
+// setJSONStatus sets the header Status of a JSON DataSetMessage with the
+// fields vals in the Variant representation: "A uncertain status is ignored on
+// the field level and results in a header status of Uncertain" (Part 14
+// §6.2.4.2 Table 35, note b).
+func (w *dataSetWriter) setJSONStatus(dsm *message.DataSetMessage, vals []*ua.DataValue) {
+	if w.group.enc != encJSON || dsm.FieldEncoding != message.FieldEncodingVariant {
+		return
+	}
+	for _, v := range vals {
+		if !isGood(v.Status) && !isBad(v.Status) {
+			dsm.Status = ua.StatusUncertain
+			return
+		}
 	}
 }
 
@@ -546,7 +602,7 @@ func (p *PubSub) newDSM(w *dataSetWriter, t message.DataSetMessageType, now time
 		UADPMask:          w.uadpMask,
 		JSONMask:          w.jsonMask,
 		FieldContentMask:  mask,
-		FieldEncoding:     fieldEncoding(mask),
+		FieldEncoding:     fieldEncoding(g.enc, mask),
 		Timestamp:         now,
 		Status:            ua.StatusGood,
 		DataSetWriterName: w.name,
@@ -566,10 +622,13 @@ func (p *PubSub) newDSM(w *dataSetWriter, t message.DataSetMessageType, now time
 	return dsm
 }
 
-// fieldEncoding returns the UADP field encoding of a DataSetFieldContentMask.
-func fieldEncoding(mask ua.DataSetFieldContentMask) message.FieldEncoding {
+// fieldEncoding returns the field representation of a DataSetFieldContentMask.
+// "If this bit is set for JSON message mapping, it is used as an option in
+// VerboseEncoding and it can be combined with the other bits" (Part 14 §6.2.4.2
+// Table 32): RawData is a representation for UADP only.
+func fieldEncoding(enc encoding, mask ua.DataSetFieldContentMask) message.FieldEncoding {
 	switch {
-	case mask&ua.DataSetFieldContentMaskRawData != 0:
+	case enc == encUADP && mask&ua.DataSetFieldContentMaskRawData != 0:
 		return message.FieldEncodingRawData
 	case mask&(ua.DataSetFieldContentMaskStatusCode|ua.DataSetFieldContentMaskSourceTimestamp|
 		ua.DataSetFieldContentMaskServerTimestamp|ua.DataSetFieldContentMaskSourcePicoSeconds|
@@ -1055,22 +1114,30 @@ func (e *encoder) sendChunks(ctx context.Context, o *outDSM, maxSize int) {
 	e.sent(o)
 }
 
-// announceMetaData sends the cyclic DataSetMetaData announcement of a
-// writer of a datagram group, chunked above the DiscoveryMaxMessageSize.
+// announceMetaData sends the DataSetMetaData announcement of a writer of a
+// datagram group.
 func (e *encoder) announceMetaData(ctx context.Context, w *dataSetWriter) {
+	if e.announce(ctx, &message.Discovery{
+		Type:            message.DiscoveryDataSetMetaData,
+		DataSetWriterID: w.cfg.DataSetWriterID,
+		MetaData:        w.pds.md,
+		StatusCode:      ua.StatusGood,
+	}) {
+		e.st.meta[w] = true
+	}
+}
+
+// announce sends an announcement of a datagram group without a probe, chunked
+// above the DiscoveryMaxMessageSize. It reports whether it was sent.
+func (e *encoder) announce(ctx context.Context, d *message.Discovery) bool {
 	g := e.g
+	d.SequenceNumber = uint16(g.conn.annSeq.Add(1))
+	d.Layout = e.p.opts.discovery.Layout
 	nm := &message.NetworkMessage{
 		Type:        message.NetworkMessageDiscoveryResponse,
 		UADPMask:    ua.UADPNetworkMessageContentMaskPublisherID,
 		PublisherID: e.pubID,
-		Discovery: &message.Discovery{
-			Type:            message.DiscoveryDataSetMetaData,
-			SequenceNumber:  uint16(g.conn.annSeq.Add(1)),
-			DataSetWriterID: w.cfg.DataSetWriterID,
-			MetaData:        w.pds.md,
-			StatusCode:      ua.StatusGood,
-			Layout:          e.p.opts.discovery.Layout,
-		},
+		Discovery:   d,
 	}
 	cd := e.p.codecs(g.enc)
 	opts := e.options()
@@ -1081,18 +1148,18 @@ func (e *encoder) announceMetaData(ctx context.Context, w *dataSetWriter) {
 	}
 	if err != nil {
 		e.fail(err, true)
-		return
+		return false
 	}
 	for _, b := range parts {
 		if !e.send(ctx, b, transport.PublishOptions{}) {
-			return
+			return false
 		}
 		if len(parts) > 1 {
 			e.st.chunks++
 		}
 	}
-	e.st.meta[w] = true
 	e.st.announced++
+	return true
 }
 
 // dataMessage builds the NetworkMessage of DataSetMessages, which has the

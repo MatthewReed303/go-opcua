@@ -185,6 +185,21 @@ func TestShelvingAndLimitNames(t *testing.T) {
 			require.Equal(t, a == b, shelvingTransitionID(a, b) == 0, "%v -> %v", a, b)
 		}
 	}
+	// The generated Transitions: those of Part 9 §5.8.17, and none more.
+	require.Equal(t, map[[2]uint32]uint32{
+		{id.ShelvedStateMachineTypeUnshelved, id.ShelvedStateMachineTypeTimedShelved}:      id.ShelvedStateMachineTypeUnshelvedToTimedShelved,
+		{id.ShelvedStateMachineTypeUnshelved, id.ShelvedStateMachineTypeOneShotShelved}:    id.ShelvedStateMachineTypeUnshelvedToOneShotShelved,
+		{id.ShelvedStateMachineTypeTimedShelved, id.ShelvedStateMachineTypeUnshelved}:      id.ShelvedStateMachineTypeTimedShelvedToUnshelved,
+		{id.ShelvedStateMachineTypeTimedShelved, id.ShelvedStateMachineTypeOneShotShelved}: id.ShelvedStateMachineTypeTimedShelvedToOneShotShelved,
+		{id.ShelvedStateMachineTypeOneShotShelved, id.ShelvedStateMachineTypeUnshelved}:    id.ShelvedStateMachineTypeOneShotShelvedToUnshelved,
+		{id.ShelvedStateMachineTypeOneShotShelved, id.ShelvedStateMachineTypeTimedShelved}: id.ShelvedStateMachineTypeOneShotShelvedToTimedShelved,
+	}, shelvedTransitions)
+	require.Equal(t, map[[2]uint32]uint32{
+		{id.ExclusiveLimitStateMachineTypeLowLow, id.ExclusiveLimitStateMachineTypeLow}:    id.ExclusiveLimitStateMachineTypeLowLowToLow,
+		{id.ExclusiveLimitStateMachineTypeLow, id.ExclusiveLimitStateMachineTypeLowLow}:    id.ExclusiveLimitStateMachineTypeLowToLowLow,
+		{id.ExclusiveLimitStateMachineTypeHighHigh, id.ExclusiveLimitStateMachineTypeHigh}: id.ExclusiveLimitStateMachineTypeHighHighToHigh,
+		{id.ExclusiveLimitStateMachineTypeHigh, id.ExclusiveLimitStateMachineTypeHighHigh}: id.ExclusiveLimitStateMachineTypeHighToHighHigh,
+	}, exclusiveLimitTransitions)
 	require.Zero(t, exclusiveLimitTransitionID(LimitNone, LimitHigh))
 	require.NotZero(t, exclusiveLimitTransitionID(LimitLow, LimitLowLow))
 	require.NotZero(t, exclusiveLimitTransitionID(LimitHighHigh, LimitHigh))
@@ -204,7 +219,7 @@ func TestClientUserID(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, "", clientUserID(context.Background()))
-	require.Equal(t, "Anonymous", clientUserID(callerCtx(&ua.AnonymousIdentityToken{})))
+	require.Empty(t, clientUserID(callerCtx(&ua.AnonymousIdentityToken{})), "null (OPC 10000-5 §6.4.3)")
 	require.Equal(t, "bob", clientUserID(callerCtx(&ua.UserNameIdentityToken{UserName: "bob"})))
 	require.Equal(t, "CN=operator", clientUserID(callerCtx(&ua.X509IdentityToken{CertificateData: der})))
 	// A certificate chain (leaf | issuer) names the subject of its leaf.

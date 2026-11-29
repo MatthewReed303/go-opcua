@@ -274,9 +274,9 @@ behaviour you may notice, and the deviations of peers are in
   a request waits for (docs/server-guide.md, Sessions in Parallel). Application
   code it still calls with the lock holds up every session when it is slow: a
   Method of `RegisterSerialMethod`, the AccessController in services other than
-  Read, Call, HistoryRead, HistoryUpdate and CreateMonitoredItems, the value
-  function of a Variable that is written, queried or monitored with a deadband
-  or an AggregateFilter, the methods of an application's `NameSpace` other than
+  Read, Call, HistoryRead, HistoryUpdate, the MonitoredItem services and
+  Publish, the value function of a Variable that is written, queried or
+  monitored with a deadband, the methods of an application's `NameSpace` other than
   reading a Value, and the SessionObserver. The Methods of this module (push
   management, GDS, PubSub, RoleSet, files, alarms, UAFX) are serial Methods:
   a slow store or the generation of a key in one of them holds up every
@@ -319,14 +319,13 @@ behaviour you may notice, and the deviations of peers are in
   lists). Nothing is certified by the OPC Foundation.
 
   The Part 14 Profiles UDP UADP Periodic Fixed 2022 are not fully evidenced:
-  9 of 14 mandatory ConformanceUnits of the Publisher and 8 of 15 of the
+  13 of 14 mandatory ConformanceUnits of the Publisher and 10 of 15 of the
   Subscriber are, the others are partial. The main gaps: the PublishingInterval,
   ReceiveOffset and ProcessingOffset of a reader are not applied; the
   GroupVersion does not follow a DataSetWriter added or removed at run time,
   and a reader that meets another GroupVersion needs a new configuration; an
-  Address of a WriterGroup or DataSetReader is refused;
-  changed DataSetMetaData and configurations are not announced unsolicited;
-  a reader without DataSetMetaData probes before it received a message.
+  Address of a DataSetReader is refused;
+  a reader does not use the DataSetWriter configuration announcements.
 
 ## Verification
 

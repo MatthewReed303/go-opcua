@@ -152,8 +152,8 @@ type Counters struct {
 	StateChanges uint64
 	// Panics counts panics the runtime recovered from: in an application
 	// callback (DataSetHandler, DataSource, TargetWriter, event handler,
-	// WithTransportConfig hook, ...), in its log handler or while decoding a
-	// received message. All but those of the log handler are logged with
+	// WithTransportConfig hook, ...), its KeySource, its transport or its log
+	// handler, or while encoding or decoding a message. All but those of the log handler are logged with
 	// their stack.
 	Panics uint64
 
@@ -178,7 +178,7 @@ type Counters struct {
 	// counts received probes that were not answered: not for this
 	// publisher, duplicates, or beyond the rate limit.
 	// DiscoveryResponsesSent counts the announcements sent in answer to
-	// probes or cyclically, DiscoveryResponsesReceived the announcements
+	// probes, cyclically or of a change, DiscoveryResponsesReceived the announcements
 	// received.
 	DiscoveryRequestsSent      uint64
 	DiscoveryRequestsReceived  uint64

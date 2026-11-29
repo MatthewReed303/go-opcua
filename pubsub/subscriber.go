@@ -234,10 +234,6 @@ func (s *readerSnap) matches(nm *message.NetworkMessage, dsm *message.DataSetMes
 	return true
 }
 
-// errDecodePanic is the decode error of a message whose decoding panicked
-// (recovered and logged by protect).
-var errDecodePanic = errors.New("pubsub: decoding the message panicked")
-
 // receive handles a message received on a connection.
 func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 	var enc encoding
@@ -311,8 +307,10 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 		snap = snap[:n]
 	}
 	cd := p.codecs(enc)
-	// keyGroup is the SecurityGroup whose keys verified the message.
+	// keyGroup is the SecurityGroup whose keys verified the message, tried are
+	// those whose keys did not.
 	var keyGroup string
+	var tried []string
 	// hdr are the readers whose filter the header of the message matched,
 	// for the diagnostics.
 	var hdr []*readerSnap
@@ -354,8 +352,8 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 				if rm := max(s.mode, ua.MessageSecurityModeNone); mode == ua.MessageSecurityModeInvalid || rm < mode {
 					mode = rm
 				}
-				if s.mode > ua.MessageSecurityModeNone && ks == nil {
-					ks = p.KeySource(s.groupID)
+				if s.mode > ua.MessageSecurityModeNone && ks == nil && !slices.Contains(tried, s.groupID) {
+					ks = p.source(s.groupID)
 					keyGroup = s.groupID
 				}
 			}
@@ -400,11 +398,7 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 		}
 	}
 	if enc == encJSON && (isMeta || isJSONMetaData(m.Payload)) {
-		var md *jsonmsg.MetaDataMessage
-		var err error
-		if p.protect("decode", func() { md, err = cd.DecodeMetaData(m.Payload, opts) }) {
-			err = errDecodePanic
-		}
+		md, err := cd.DecodeMetaData(m.Payload, opts)
 		if err == nil {
 			err = checkNetworkMetaData(md.MetaData)
 		}
@@ -433,10 +427,22 @@ func (p *PubSub) receive(c *connection, gen uint64, m *transport.Message) {
 			}
 		}
 	}
-	var nm *message.NetworkMessage
-	var err error
-	if p.protect("decode", func() { nm, err = cd.Decode(m.Payload, opts) }) {
-		err = errDecodePanic
+	nm, err := cd.Decode(m.Payload, opts)
+	// A secured announcement does not name the group it is for before it is
+	// decrypted: it matches the readers of its publisher whatever their group
+	// (readerSnap.matches). The keys of each are tried, and one for a group
+	// without reader here is not a failure.
+	announcement := head != nil && head.Type == message.NetworkMessageDiscoveryResponse
+	for announcement && isSecurityError(err) && keyGroup != "" {
+		tried, keyGroup = append(tried, keyGroup), ""
+		nm, err = cd.Decode(m.Payload, opts)
+	}
+	if announcement && isSecurityError(err) && securityOf(head) != ua.MessageSecurityModeNone {
+		p.log.Debug("pubsub: announcement secured with other keys ignored", "connection", c.name, "error", err)
+		return
+	}
+	if head != nil && head.Type == message.NetworkMessageDataSet && !isSecurityError(err) {
+		p.heard(c, gen, hdr)
 	}
 	if err != nil {
 		if errors.Is(err, uadp.ErrFiltered) {
@@ -619,11 +625,7 @@ func (p *PubSub) reassemble(c *connection, gen uint64, cd codec, chunk *message.
 	if payload == nil {
 		return nil, nil
 	}
-	var nm *message.NetworkMessage
-	var err error
-	if p.protect("decode", func() { nm, err = cd.DecodeReassembled(chunk, payload, opts) }) {
-		err = errDecodePanic
-	}
+	nm, err := cd.DecodeReassembled(chunk, payload, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -825,6 +827,14 @@ func (p *PubSub) applyMetaData(c *connection, gen uint64, enc encoding, pub mess
 			if r.md != nil && len(r.md.Fields) > 0 && sameVersion(r.md.ConfigurationVersion, md.ConfigurationVersion) {
 				continue
 			}
+			if !c.broker && unversioned(r.md) && sameFields(r.md, md) {
+				// The DataSetMetaData of the configuration is for
+				// every version with these fields. A reader that took
+				// the version of the announcement would refuse the
+				// messages of a publisher that restarts with another
+				// one, which it does not announce.
+				continue
+			}
 			r.probeWait = 0
 			cp, err := clone(md)
 			if err != nil {
@@ -840,6 +850,20 @@ func (p *PubSub) applyMetaData(c *connection, gen uint64, enc encoding, pub mess
 			p.log.Info("pubsub: reader metadata updated", "reader", r.name, "fields", len(cp.Fields))
 		}
 	}
+}
+
+// unversioned reports whether a DataSetMetaData is for every version.
+func unversioned(md *ua.DataSetMetaDataType) bool {
+	return md.ConfigurationVersion == nil || md.ConfigurationVersion.MajorVersion == 0
+}
+
+// sameFields reports whether the messages of two DataSetMetaData are the same:
+// the names and the types of their fields.
+func sameFields(a, b *ua.DataSetMetaDataType) bool {
+	return slices.EqualFunc(a.Fields, b.Fields, func(x, y *ua.FieldMetaData) bool {
+		return x != nil && y != nil && x.Name == y.Name && x.BuiltInType == y.BuiltInType && x.DataType.Equal(y.DataType) && x.ValueRank == y.ValueRank &&
+			slices.Equal(x.ArrayDimensions, y.ArrayDimensions) && x.MaxStringLength == y.MaxStringLength
+	})
 }
 
 func sameVersion(a, b *ua.ConfigurationVersionDataType) bool {
@@ -1072,11 +1096,7 @@ func (p *PubSub) processDSM(r *dataSetReader, nm *message.NetworkMessage, dsm *m
 		fields = st.fields
 	}
 	for j, f := range msgFields {
-		v := normalizeValue(f.Value, mdFields, idxs[j])
-		if enc == encUADP {
-			v = headerStatus(v, dsm)
-		}
-		fields[idxs[j]] = v
+		fields[idxs[j]] = headerStatus(normalizeValue(f.Value, mdFields, idxs[j]), dsm, enc)
 	}
 
 	ds := &ReceivedDataSet{
@@ -1177,14 +1197,23 @@ func sameFieldName(a, b string) bool {
 	return a == b
 }
 
-// headerStatus applies the Status of a UADP DataSetMessage header to a field
-// (Part 14 §6.2.4.2 Table 34): a Bad one leaves no value, an Uncertain one is
-// that of the RawData fields, which have none of their own.
-func headerStatus(dv *ua.DataValue, dsm *message.DataSetMessage) *ua.DataValue {
+// jsonDataValueBits select the DataValue representation of JSON fields.
+const jsonDataValueBits = ua.DataSetFieldContentMaskStatusCode | ua.DataSetFieldContentMaskSourceTimestamp |
+	ua.DataSetFieldContentMaskServerTimestamp | ua.DataSetFieldContentMaskSourcePicoSeconds | ua.DataSetFieldContentMaskServerPicoSeconds
+
+// headerStatus applies the Status of a DataSetMessage header to a field (Part
+// 14 §6.2.4.2 Tables 34 and 35): a Bad one leaves no value, an Uncertain one is
+// that of the fields which have none of their own, RawData fields of UADP and
+// those of JSON in the Variant representation with a value.
+func headerStatus(dv *ua.DataValue, dsm *message.DataSetMessage, enc encoding) *ua.DataValue {
+	own := dsm.FieldEncoding != message.FieldEncodingRawData
+	if enc == encJSON {
+		own = dsm.FieldContentMask&jsonDataValueBits != 0 || isBad(dv.Status)
+	}
 	switch {
 	case isBad(dsm.Status):
 		return &ua.DataValue{EncodingMask: ua.DataValueStatusCode, Status: dsm.Status}
-	case !isGood(dsm.Status) && dsm.FieldEncoding == message.FieldEncodingRawData:
+	case !isGood(dsm.Status) && !own:
 		cp := *dv
 		cp.Status = dsm.Status
 		cp.EncodingMask |= ua.DataValueStatusCode

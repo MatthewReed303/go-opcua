@@ -121,7 +121,17 @@ type writerGroup struct {
 	dgramTS  *ua.DatagramWriterGroupTransportDataType
 	// announce is the DiscoveryAnnounceRate of the group
 	// (DatagramWriterGroupTransport2DataType), 0 if it has none.
-	announce  time.Duration
+	announce time.Duration
+	// changed are the DataSetWriterIds of the writers added or removed
+	// since the last configuration announcement, cfgSentAt is when the
+	// last cyclic one was sent.
+	changed   map[uint16]bool
+	cfgSentAt time.Time
+	// url is the Address of the group, "" without; tc is its open transport
+	// (groupTC) and openErr why it is not open yet.
+	url       string
+	tc        transport.Connection
+	openErr   error
 	interval  time.Duration
 	keepAlive time.Duration
 	// schedule is the timing inside the PublishingInterval, nil if it is
@@ -181,9 +191,12 @@ type dataSetWriter struct {
 	lastSent    time.Time
 	metaPending bool
 	metaSentAt  time.Time
-	evGen       uint64
-	evCancel    func()
-	events      [][]*ua.Variant
+	// changed is set until the writer runs, if it was added while the
+	// runtime runs.
+	changed  bool
+	evGen    uint64
+	evCancel func()
+	events   [][]*ua.Variant
 }
 
 // placed reports whether the DataSetMessages of the writer have a static
@@ -242,11 +255,13 @@ type dataSetReader struct {
 	streams  map[streamKey]*stream
 	// lastGood is the last usable value per target variable.
 	lastGood []*ua.DataValue
-	// Discovery (Part 14 §7.2.4.6.12): needMeta is set by a
-	// DataSetMessage of another MajorVersion; probe is the timer of the
+	// Discovery (Part 14 §7.2.4.6.12): heard is set by a NetworkMessage
+	// the header of which matches, needMeta by a DataSetMessage of
+	// another MajorVersion; probe is the timer of the
 	// next probe, probeWait the current interval between probes,
 	// probeSent and probeSeen when this reader and another subscriber
 	// last asked for the DataSetMetaData.
+	heard     bool
 	needMeta  bool
 	probe     *timerRef
 	probeWait time.Duration
@@ -499,7 +514,7 @@ func (p *PubSub) pdsByName(name string) *publishedDataSet {
 func (p *PubSub) pdsNames() dataSets {
 	m := make(dataSets, len(p.pdss))
 	for _, d := range p.pdss {
-		m[d.name] = d.action != nil
+		m[d.name] = sourceKind(d.cfg.DataSetSource)
 	}
 	return m
 }
@@ -642,6 +657,9 @@ func (p *PubSub) addWriterGroupLocked(c *connection, in *ua.WriterGroupDataType)
 	if err := validateWriterGroup(path, c.cfg.TransportProfileURI, c.broker, c.cfg.PublisherID, in, p.pdsNames()); err != nil {
 		return 0, err
 	}
+	if err := checkGroupAddress(path, c.url, in); err != nil {
+		return 0, err
+	}
 	for _, g := range c.wgs {
 		if g.name == in.Name {
 			return 0, fmt.Errorf("pubsub: %s: duplicate name: %w", path, ua.StatusBadBrowseNameDuplicated)
@@ -694,6 +712,7 @@ func (p *PubSub) addWriterGroupLocked(c *connection, in *ua.WriterGroupDataType)
 	case *ua.DatagramWriterGroupTransport2DataType:
 		g.dgramTS = &ua.DatagramWriterGroupTransportDataType{MessageRepeatCount: ts.MessageRepeatCount, MessageRepeatDelay: ts.MessageRepeatDelay}
 		g.announce = time.Duration(ts.DiscoveryAnnounceRate) * time.Second
+		g.url, _ = groupAddressOf("", ts)
 	}
 	c.wgs = append(c.wgs, g)
 	p.comps[g.id] = g
@@ -786,7 +805,7 @@ func (p *PubSub) addWriterLocked(g *writerGroup, in *ua.DataSetWriterDataType) (
 			return 0, configErr(path, "DataSetWriterId %d is used by writer %q", in.DataSetWriterID, w.name)
 		}
 	}
-	action := in.DataSetName != "" && p.pdsNames()[in.DataSetName]
+	action := in.DataSetName != "" && p.pdsNames()[in.DataSetName] == dataSetAction
 	switch {
 	case action && g.conn.broker && (g.brokerTS == nil || g.brokerTS.QueueName == ""):
 		return 0, configErr(path, "an Action writer needs the QueueName of its group (the request queue)")
@@ -828,6 +847,8 @@ func (p *PubSub) addWriterLocked(g *writerGroup, in *ua.DataSetWriterDataType) (
 	if ts, ok := eoValue(cfg.TransportSettings).(*ua.BrokerDataSetWriterTransportDataType); ok {
 		w.brokerTS = ts
 	}
+	w.changed = p.running
+	p.writerChanged(g, cfg.DataSetWriterID)
 	g.writers = append(g.writers, w)
 	p.comps[w.id] = w
 	p.emit(Event{Type: EventAdded, Component: w.info()})
@@ -850,6 +871,7 @@ func (p *PubSub) RemoveDataSetWriter(id ComponentID) error {
 func (p *PubSub) removeWriterLocked(w *dataSetWriter) {
 	p.stopWriter(w)
 	g := w.group
+	p.writerChanged(g, w.cfg.DataSetWriterID)
 	for i, x := range g.writers {
 		if x == w {
 			g.writers = append(g.writers[:i], g.writers[i+1:]...)
