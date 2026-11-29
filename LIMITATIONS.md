@@ -58,13 +58,13 @@ behaviour you may notice, and the deviations of peers are in
   The ConnectionManager (`uafx/fxcm`, served by
   `fxserver.EnableConnectionManager`) keeps its sets and the records of its
   endpoints in memory, and with a Store also durably; its ConnectionManagerLog and the
-  AutomationComponentLogs keep their records in memory only (no LogObject Persistent
-  Storage, see docs/uafx.md#logs); it lists no
-  GlobalDiscoveryServers, reflects no Qos or ReceiveQos of an edited flow
-  onto the PubSub configuration; it configures the SecurityKeyServer of a
-  set with the pull model only (no PubSubKeyPushTargets, no RolePermissions,
-  GroupProperties or SecurityGroupFolder of a SecurityGroup), does not keep
-  secured endpoints in place after its restart (they are closed and
+  AutomationComponentLogs keep their records in memory, and with `LogOptions.Store` also
+  durably, written after the call that made them (docs/uafx.md#logs); it lists no
+  GlobalDiscoveryServers; it configures the SecurityKeyServer of a
+  set without RolePermissions, GroupProperties or a SecurityGroupFolder of a
+  SecurityGroup and without a PushTargetFolder or PushTargetProperties of a
+  PubSubKeyPushTarget (docs/uafx.md#the-push-model-of-a-set), does not keep
+  endpoints with SecurityKeyServices in place after its restart (they are closed and
   established again), asks no GDS, resolves no AliasNames, generates no PubSub configuration
   from the flows, and cannot adapt subscribers to the PublisherId of a
   matched PubSubConnection on AutomationComponents with
@@ -222,12 +222,14 @@ behaviour you may notice, and the deviations of peers are in
   Property Bad_ViewVersionInvalid. The application provides and changes that
   Property. A View provides the events that the application and the References
   to it report there, not those of its content (Part 3 §5.4).
-- AddNodes (`server`): the client chooses the NodeId (a null one is
-  Bad_NodeIdInvalid) and adds the mandatory children of a type itself; a Node
-  without a parent or a TypeDefinition is accepted, also where Part 4 §5.8.2.2
-  requires one. RolePermissions and AccessRestrictions are no NodeAttributes it
-  takes: they are written with Write. A BrowseName that a sibling has is not
-  refused.
+- AddNodes (`server`): RolePermissions and AccessRestrictions are no
+  NodeAttributes it takes: they are written with Write. Of the children of a type
+  it adds those with the ModellingRule Mandatory only, at most 1000, and only in a
+  `NodeNameSpace` other than namespace 0; their values are those of the
+  InstanceDeclarations, but for one with a value function. A VariableType from a
+  NodeSet has no DataType, ValueRank, Value and IsAbstract: its Variables get
+  the defaults of the server for what the client does not specify, and one that
+  is abstract is not refused.
 - References to Nodes of other servers (`server`, AddReferences): the server does
   not connect to the other server. It neither checks the Node nor adds the other
   end there, and the BrowseName and the TypeDefinition of the Reference are empty.
@@ -474,6 +476,11 @@ behaviour you may notice, and the deviations of peers are in
 - PubSub over AMQP has no ExactlyOnce: a WriterGroup, DataSetWriter or
   DataSetReader that asks for it is refused (docs/pubsub.md, OPC 10000-14
   Annex B.3.5).
+- PubSub NamespaceIndexes (Part 14 §6.2.3.2.2): those in JSON messages are mapped
+  by URI (`pubsub.WithNamespaceArray`). Those in UADP messages are not: they are
+  delivered, and written to TargetVariables, as the Publisher sent them, indexes of
+  the Namespaces of its DataSetMetaData. The runtime does not fill in the Namespaces
+  of a DataSetMetaData that has none.
 - PubSub datagram QoS (UDP, Ethernet) is not delivered: best effort only. A
   WriterGroup, DataSetReader or PubSubConnection with a QosCategory is
   refused, as the runtime has no PriorityMappingTable (OPC 10000-22) to
