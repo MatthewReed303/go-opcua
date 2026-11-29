@@ -14,9 +14,14 @@ import (
 )
 
 // nodeIDKey returns a string key for deduplication. Returns "" if id is nil.
+// A node of another server or of a namespace the client does not know is not
+// the one of this server with the same NodeId.
 func nodeIDKey(id *ua.ExpandedNodeID) string {
 	if id == nil {
 		return ""
+	}
+	if id.ServerIndex != 0 || id.NamespaceURI != "" {
+		return fmt.Sprintf("svr=%d;nsu=%s;%s", id.ServerIndex, id.NamespaceURI, id)
 	}
 	return id.String()
 }
@@ -149,11 +154,13 @@ func (n *Node) browseWithDepthRec(ctx context.Context, depth, maxDepth int, refT
 }
 
 // remoteRef reports whether a reference targets a node of another server
-// (ExpandedNodeId ServerIndex != 0, Part 6 §5.2.2.10). Such a node cannot be
-// browsed on this session, so the recursive helpers yield it without
-// descending: browsing it here would fail with Bad_NodeIdUnknown.
+// (ExpandedNodeId ServerIndex != 0, Part 6 §5.2.2.10), or of a namespace the
+// client does not know: Browse resolves the NamespaceURI of the others. Such a
+// node cannot be browsed on this session, so the recursive helpers yield it
+// without descending: browsing it here would fail with Bad_NodeIdUnknown or
+// give another node.
 func remoteRef(ref *ua.ReferenceDescription) bool {
-	return ref.NodeID != nil && ref.NodeID.ServerIndex != 0
+	return ref.NodeID != nil && (ref.NodeID.ServerIndex != 0 || ref.NodeID.NamespaceURI != "")
 }
 
 func (n *Node) walkRecursive(ctx context.Context, depth int, maxDepth int, visited map[string]struct{}, yield func(WalkResult, error) bool) bool {
@@ -656,7 +663,8 @@ func (n *Node) BrowseAll(ctx context.Context, refType uint32, dir ua.BrowseDirec
 // Start node: the receiver node n (StartingNode in the request).
 // Namespace: each segment can specify its own namespace via pathNames[i].NamespaceIndex.
 // Path format: slice of QualifiedName; traversal uses HierarchicalReferences.
-// Error behavior: returns (nil, err) if the path does not resolve (no targets or non-OK status), the service fails, or the client is not connected. err may be a ua.StatusCode (e.g. StatusBadNotFound).
+// Several targets: the first one is returned, which the type definition of n declares if one does (OPC 10000-4 §5.9.4).
+// Error behavior: returns (nil, err) if the path does not resolve (no targets in the server or a Bad status), the service fails, or the client is not connected. err may be a ua.StatusCode (e.g. StatusBadNoMatch).
 // For a dot-separated path string with one namespace for all segments, use TranslateBrowsePathInNamespaceToNodeID.
 func (n *Node) TranslateBrowsePathsToNodeIDs(ctx context.Context, pathNames []*ua.QualifiedName) (*ua.NodeID, error) {
 	req := ua.TranslateBrowsePathsToNodeIDsRequest{
@@ -686,19 +694,36 @@ func (n *Node) TranslateBrowsePathsToNodeIDs(ctx context.Context, pathNames []*u
 				return ua.StatusBadUnexpectedError
 			}
 
-			if resp.Results[0].StatusCode != ua.StatusOK {
-				return resp.Results[0].StatusCode
-			}
-
-			if len(resp.Results[0].Targets) == 0 {
-				return ua.StatusBadUnexpectedError
-			}
-			nodeID = resp.Results[0].Targets[0].TargetID.NodeID
-			return nil
+			n.c.localizeTargets(resp.Results)
+			var err error
+			nodeID, err = pathTarget(resp.Results[0])
+			return err
 		}
 		return ua.StatusBadUnexpectedError
 	})
 	return nodeID, err
+}
+
+// pathTarget returns the NodeID of the first target of a browse path. Beside
+// those in other Servers (Uncertain_ReferenceOutOfServer) it is the first one in
+// this Server that the whole path leads to (OPC 10000-4 §5.9.4).
+func pathTarget(res *ua.BrowsePathResult) (*ua.NodeID, error) {
+	switch res.StatusCode {
+	case ua.StatusOK:
+		if len(res.Targets) == 0 {
+			return nil, ua.StatusBadUnexpectedError
+		}
+		return res.Targets[0].TargetID.NodeID, nil
+	case ua.StatusUncertainReferenceOutOfServer:
+		for _, t := range res.Targets {
+			if t.TargetID.ServerIndex == 0 && t.RemainingPathIndex == math.MaxUint32 {
+				return t.TargetID.NodeID, nil
+			}
+		}
+		return nil, res.StatusCode
+	default:
+		return nil, res.StatusCode
+	}
 }
 
 // TranslateBrowsePathInNamespaceToNodeID resolves a dot-separated browse path to a NodeID, with all segments in one namespace.

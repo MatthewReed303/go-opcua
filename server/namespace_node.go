@@ -142,7 +142,8 @@ func (as *NodeNameSpace) addNode(n *Node) *Node {
 // DeleteNode removes the node nid and the references it is the source of,
 // also from the targets that hold their inverse direction (Part 4 §5.8.4:
 // deleting a Node deletes its References; AddRef records both ends). The
-// references of which it is the target stay with their source nodes.
+// references of which it is the target stay with their source nodes, as with
+// DeleteNodes and deleteTargetReferences FALSE.
 //
 // The node, and the targets whose references go, report the change when
 // they have a NodeVersion Property (see [WithModelChangeEvents]).
@@ -251,6 +252,12 @@ func (as *NodeNameSpace) Attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataV
 			// Default to EventNotifier=0 (no events) if not set.
 			a = &AttrValue{Value: DataValueFromValue(byte(0))}
 			err = nil
+		} else if bits := eventNotifierBits(a.Value); bits&^eventNotifierMask != 0 {
+			// The reserved bits "Shall always be zero" (Part 3 §8.59); the
+			// others are those of the application.
+			cp := *a.Value
+			cp.Value = ua.MustVariant(bits & eventNotifierMask)
+			a = &AttrValue{Value: &cp}
 		}
 	case ua.AttributeIDNodeClass:
 		a, err = n.Attribute(attr)

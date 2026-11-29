@@ -169,9 +169,13 @@ behaviour you may notice, and the deviations of peers are in
   EventIds of the inserted events in the Message. A Write or HistoryUpdate
   the service refuses as a whole reports one event, with the Server object as
   SourceNode.
-- Certificate management audit events (Part 12 §7.8.2.12, §7.10.26): a call
-  that the Call service refuses before the Method runs (a wrong number of
-  arguments, AccessRestrictions, the AccessController) reports none.
+- Certificate management audit events (Part 4 §6.5.9, Part 12 §7.8.2.12,
+  §7.10.26): a call that the Call service refuses before the Method runs (a
+  wrong number of arguments, AccessRestrictions, the AccessController) reports
+  none. CreateSigningRequest reports none: its Nonce is entropy of a private
+  key. The FileType Methods of a TrustList (Open, Write, Close) report none.
+- ResetToServerDefaults (Part 12 §7.10.13) publishes SHUTDOWN_4 but does not
+  restart the server: the application does (`PushManagement.OnReset`).
 - Part 13 Aggregates: the AggregateFilter of a monitored item (Part 4
   §7.22.4) reads no history, and refuses AnnotationCount, which "applies to
   Historical Aggregates only" (Part 13 Table 5). A startTime in the past
@@ -203,11 +207,15 @@ behaviour you may notice, and the deviations of peers are in
   treated differently); see
   [docs/client-guide.md](docs/client-guide.md#session-keep-alive).
 - Model change events (`server`): only nodes with a NodeVersion Property are
-  reported (Part 3 §9.32.2); the server has no View other than the default,
-  so the events go to the Server Object only. `ImportNodeSetXML` reports
+  reported (Part 3 §9.32.2), and the events go to the Server Object only, not
+  to the Views of an imported NodeSet. `ImportNodeSetXML` reports
   nothing. A change of a Property with the SemanticChange bit by a
   `SetValueFunc` or another data source is seen when the application
   announces it with `Server.ChangeNotification`; the server does not poll.
+- Views (`server`): the Views of a NodeSet are nodes that can be browsed and
+  read. Browse and BrowseNext do not evaluate the view of a request (Part 4 §5.9.2.2),
+  and a View provides the events that the application and the References to it
+  report there, not those of its content (Part 3 §5.4).
 - NamespaceMetadata (`server`): a `MapNamespace` has none; NamespaceFile and
   ConfigurationVersion are not provided; StaticNodeIdTypes,
   StaticNumericNodeIdRange and StaticStringNodeIdPattern promise no static
@@ -460,6 +468,9 @@ behaviour you may notice, and the deviations of peers are in
   credentials) of the broker types are not looked up: the credentials are those
   of `WithTransportConfig`, one set for a connection
   (docs/pubsub.md#credentials-of-a-broker).
+- PubSub Actions over UDP: a host name in the ResponseAddress of a request
+  (OPC 10000-14 §7.3.2.3) is refused, so that a request does not have the
+  Responder look up names (docs/pubsub.md#actions).
 - PubSub DataSetReaders: an Address or a Topic in a
   DatagramDataSetReaderTransportDataType (OPC 10000-14 §6.4.1.6) is refused.
 - A server whose PubSub configuration has a datagram QoS, or TransportSettings

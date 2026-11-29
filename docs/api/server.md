@@ -228,6 +228,8 @@ CheckBrowse is asked for the Node of a Browse, BrowseNext, Query or TranslateBro
 
 The [Session](#type-session) parameter is the session of the request (nil without one): its SessionId, user identity and roles, for role-based or user-based access control.
 
+CheckRead and CheckWrite are asked for every Attribute, unless the controller is an [AttributeAccessController](#type-attributeaccesscontroller).
+
 Provide a custom implementation via [WithAccessController](#func-withaccesscontroller). The default is [DefaultAccessController](#type-defaultaccesscontroller) which allows all operations.
 
 ### type AggregateConfigProvider
@@ -521,6 +523,17 @@ type AttrValue struct {
 func NewAttrValue(v *ua.DataValue) *AttrValue
 ```
 
+### type AttributeAccessController
+
+```go
+type AttributeAccessController interface {
+	CheckReadAttribute(ctx context.Context, session *Session, nodeID *ua.NodeID, attributeID ua.AttributeID) ua.StatusCode
+	CheckWriteAttribute(ctx context.Context, session *Session, nodeID *ua.NodeID, attributeID ua.AttributeID) ua.StatusCode
+}
+```
+
+AttributeAccessController is an optional interface of an [AccessController](#type-accesscontroller) that tells the Attributes apart. The Read, Write and Query services and the MonitoredItems ask it instead of CheckRead and CheckWrite for the Attributes other than the Value, for which a permission of their own decides (Part 3 §8.55); CheckRead and CheckWrite are asked for the Value, the history of a node and the changes that are no Write. [RBACAccessController.Attributes](#func-rbacaccesscontroller-attributes) is one that a controller with an RBACAccessController can ask.
+
 ### type AttributeService
 
 ```go
@@ -614,7 +627,7 @@ type BaseEvent struct {
 
 BaseEvent contains fields for a BaseEventType event. Set Fields to include user-defined properties that clients can select via custom BrowsePath names in their EventFilter SelectClauses.
 
-The server provides what an event always has (Part 5 §6.4.2) and the application leaves unset, without changing the BaseEvent: the EventId, the EventType (BaseEventType), the Time and the ReceiveTime (the time of the report), and the Message (the BrowseName of the SourceNode, or of the node the event is reported on). An application that receives an event from another server sets its EventID and Time, and ReceiveTime, when it is not the time of the report, in Fields.
+The server provides what an event always has (Part 5 §6.4.2) and the application leaves unset, without changing the BaseEvent: the EventId, the EventType (BaseEventType), the Time and the ReceiveTime (the time of the report), the Message (the BrowseName of the SourceNode, or of the node the event is reported on) and the Severity (1, the lowest; one above 1000, the highest, is reported as 1000). An application that receives an event from another server sets its EventID and Time, and ReceiveTime, when it is not the time of the report, in Fields.
 
 ### type BaseSessionObserver
 
@@ -1521,7 +1534,7 @@ type EventAccessController interface {
 }
 ```
 
-EventAccessController is an [AccessController](#type-accesscontroller) that also decides which sessions receive the events of a type. The server asks it for audit events; without it every session that monitors the notifier receives them.
+EventAccessController is an [AccessController](#type-accesscontroller) that also decides which sessions receive the events of a type. The server asks it for audit events; without it every session that monitors the notifier receives them. An [EventSourceAccessController](#type-eventsourceaccesscontroller) decides about every event.
 
 ### type EventEmitter
 
@@ -1615,6 +1628,16 @@ type EventMonitoredItem struct {
 ```
 
 EventMonitoredItem extends MonitoredItem with event-specific state: the validated SelectClauses, the OfType filter (if any), and the full WhereClause stored for runtime evaluation during emission.
+
+### type EventSourceAccessController
+
+```go
+type EventSourceAccessController interface {
+	CheckReceiveEventsFrom(ctx context.Context, session *Session, eventType, sourceNode *ua.NodeID) ua.StatusCode
+}
+```
+
+EventSourceAccessController is an [AccessController](#type-accesscontroller) that decides which sessions receive an event by its EventType and its SourceNode, as the ReceiveEvents permission does (Part 3 §8.55). The server asks it for every event of a Subscription, audit events included: when the event occurs, when it is put into a Publish response and when that is sent again. It is called outside of a request and concurrently; sourceNode is nil for an event that is not specific to a Node (Part 5 §6.4.2). An audit event needs what an [EventAccessController](#type-eventaccesscontroller) tells, too.
 
 ### type FileBackend
 
@@ -2741,6 +2764,10 @@ type MonitoredItem struct {
 	// The event queue of an event item, its revised QueueSize and its
 	// DiscardOldest, guarded by Sub.evMu (event_queue.go).
 
+	// What becomes of the events, and whether an item that triggers this one
+	// did: events queued in Sampling mode are then for the next Publish
+	// response. Guarded by Sub.evMu.
+
 	// Data-change sampling state, see monitored_item_filter.go.
 
 	// 0 = exception based
@@ -2759,8 +2786,11 @@ type MonitoredItem struct {
 	// other item; see monitored_item_aggregate.go.
 
 	// triggers are the ids of the items this item triggers (SetTriggering,
-	// Part 4 §5.13.1.6): when this item's notifications are reported, the
-	// queued notifications of those in Sampling mode are reported with them.
+	// Part 4 §5.13.1.6): when a notification is queued for this item, those
+	// in Sampling mode are triggered.
+
+	// triggered: what a data item has queued in Sampling mode is for the next
+	// Publish response (trigger).
 
 	// semanticsPending: the next data change Notification carries the
 	// SemanticsChanged bit (model_change.go). Guarded by
@@ -2845,7 +2875,7 @@ DeleteSub deletes all monitored items associated with a specific subscription ID
 func (s *MonitoredItemService) DrainQueuedNotifications(subID uint32, max uint32) (out []*ua.MonitoredItemNotification, more bool)
 ```
 
-DrainQueuedNotifications removes and returns queued notifications for Reporting-mode items of the subscription, in monitored-item registration order. Same ClientHandle may appear multiple times when QueueSize > 1.
+DrainQueuedNotifications removes and returns queued notifications for the items of the subscription in Reporting mode and for the triggered ones in Sampling mode (Part 4 §5.13.1.6), in monitored-item registration order. Same ClientHandle may appear multiple times when QueueSize > 1.
 
 max limits how many notifications are returned in this Publish (0 = unlimited). more is true when Reporting queues still hold samples after this drain. The notifications of an item whose access rights are gone are replaced by one that tells so; the AccessController is asked.
 
@@ -2877,7 +2907,7 @@ PendingQueuedNotifications reports whether any monitored item for subID currentl
 func (s *MonitoredItemService) PendingReportableNotifications(subID uint32) bool
 ```
 
-PendingReportableNotifications reports whether any Reporting-mode item for subID currently has queued notifications ready for Publish.
+PendingReportableNotifications reports whether any item for subID, in Reporting mode or triggered, currently has queued notifications ready for Publish.
 
 #### func (MonitoredItemService) SetMonitoringMode
 
@@ -3338,7 +3368,7 @@ AddReferences implements the OPC UA AddReferences service. [https://reference.op
 func (s *NodeManagementService) DeleteNodes(ctx context.Context, sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error)
 ```
 
-DeleteNodes implements the OPC UA DeleteNodes service. [https://reference.opcfoundation.org/Core/Part4/v105/docs/5.8.4](https://reference.opcfoundation.org/Core/Part4/v105/docs/5.8.4)
+DeleteNodes implements the OPC UA DeleteNodes service. With deleteTargetReferences it deletes the references from the nodes of this server that the deleted node holds the inverse end of; "the Server cannot guarantee that it is able to delete all References from TargetNodes", and a reference from another server is Uncertain\_ReferenceNotDeleted. [https://reference.opcfoundation.org/Core/Part4/v105/docs/5.8.4](https://reference.opcfoundation.org/Core/Part4/v105/docs/5.8.4)
 
 #### func (NodeManagementService) DeleteReferences
 
@@ -3429,7 +3459,7 @@ ChangeNotification notifies OPC UA subscribers if a node was changed without usi
 func (as *NodeNameSpace) DeleteNode(nid *ua.NodeID) ua.StatusCode
 ```
 
-DeleteNode removes the node nid and the references it is the source of, also from the targets that hold their inverse direction (Part 4 §5.8.4: deleting a Node deletes its References; AddRef records both ends). The references of which it is the target stay with their source nodes.
+DeleteNode removes the node nid and the references it is the source of, also from the targets that hold their inverse direction (Part 4 §5.8.4: deleting a Node deletes its References; AddRef records both ends). The references of which it is the target stay with their source nodes, as with DeleteNodes and deleteTargetReferences FALSE.
 
 The node, and the targets whose references go, report the change when they have a NodeVersion Property (see [WithModelChangeEvents](#func-withmodelchangeevents)).
 
@@ -4264,7 +4294,7 @@ func WithPubSubStore(st PubSubConfigurationStore) Option
 
 WithPubSubStore persists the PubSub configuration of [WithPubSub](#func-withpubsub) in st (OPC 10000-14 §9.1.2). Once st holds a configuration it is the configuration of the server: the server restores it before it builds the PubSub information model ([Server.BuildPubSubModel](#func-server-buildpubsubmodel) or Start, or the first [Server.ChangePubSubConfiguration](#func-server-changepubsubconfiguration) before them), in place of the configuration given to WithPubSub, which is the configuration of an empty store only. A store that cannot be loaded, or a configuration that is not valid, fails the restore: BuildPubSubModel and Start return the error and the server does not start (fail closed). Register the namespaces the configuration uses before.
 
-Every change of the configuration made in the PubSub transaction is written in one call of st before the Method or function that made it returns; a write that fails undoes the change and fails it with Bad\_InternalError. A change made on the runtime directly ([Server.PubSub](#func-server-pubsub)) is outside the transaction: it is written with the next change made in it, or by [Server.PersistPubSubConfiguration](#func-server-persistpubsubconfiguration).
+Every change of the configuration made in the PubSub transaction is written in one call of st before the Method or function that made it returns; a write that fails undoes the change and fails it with Bad\_InternalError, Bad\_ConfigurationError for a NodeId the server has no namespace of. A change made on the runtime directly ([Server.PubSub](#func-server-pubsub)) is outside the transaction: it is written with the next change made in it, or by [Server.PersistPubSubConfiguration](#func-server-persistpubsubconfiguration).
 
 A restored WriterGroup, ReaderGroup or DataSetReader with a SecurityMode above None gates its SecurityGroup in the runtime ([pubsub.PubSub.GateSecurityGroup](https://pkg.go.dev/github.com/otfabric/go-opcua/pubsub#PubSub.GateSecurityGroup)): it neither secures nor accepts messages under a key that may have been in use before the restart (Part 14 §7.2.3, §7.2.4.4.3).
 
@@ -4550,7 +4580,8 @@ type PubSubConfigurationStore interface {
 	// server, or nil when the store holds no configuration. An error, a
 	// NodeId in a namespace the server does not have included, fails the
 	// restore: the server does not start with a configuration other than
-	// the latest one.
+	// the latest one. A store may return what it can load beside the error,
+	// for the application; the server does not use it.
 	//
 	// The SecurityGroups and PubSubKeyPushTargets of a configuration are kept
 	// by the stores of the Security Key Service (package pubsub/sksstore).
@@ -4559,7 +4590,8 @@ type PubSubConfigurationStore interface {
 	// namespaces of namespaces, the stored configuration, all or nothing.
 	// It returns nil when cfg is durable. On an error the server does not
 	// apply the change: it undoes it and fails it with
-	// Bad_InternalError. After an error the store must hold the
+	// Bad_InternalError, or with Bad_ConfigurationError if the error wraps
+	// that: the configuration could not be restored. After an error the store must hold the
 	// configuration it held before, or refuse later writes until it does,
 	// so that a restarted server never starts with a change it did not
 	// apply. cfg leaves out the components with 0:NotPersisted TRUE and
@@ -4737,6 +4769,16 @@ type PushManagement struct {
 	// itself: the application reads them with Server.GroupCertificate and
 	// validates against their trust lists with Server.VerifyGroupCertificate.
 	CertificateGroups []CertificateGroup
+
+	// OnReset, if set, is called in a goroutine of its own after a
+	// ResetToServerDefaults. The server has the configuration it was started
+	// with again and announces SHUTDOWN_4 ("after this Method completes the
+	// Server shall set the ServerState to SHUTDOWN", Part 12 §7.10.13), with
+	// ten seconds in SecondsTillShutdown for the client to receive the
+	// response. It does not stop by itself: the application restarts it after
+	// that time, or calls Server.SetServerState with RUNNING_0 when it goes
+	// on without.
+	OnReset func()
 }
 ```
 
@@ -4795,6 +4837,8 @@ RBACAccessController enforces OPC UA role-based access control by checking the n
 
 For each operation, it looks up the target node, retrieves its rolePermissions, and verifies that at least one of the session's roles has the required permission. A node without RolePermissions is checked against the DefaultRolePermissions of its namespace (Part 3 §4.9.3, §5.2.9; see [Server.SetNamespaceDefaults](#func-server-setnamespacedefaults)). If neither is defined, the operation is allowed.
 
+The Value needs the Read and Write permissions, the other Attributes those of [RBACAccessController.Attributes](#func-rbacaccesscontroller-attributes). A type that embeds an RBACAccessController is asked CheckRead and CheckWrite, which it may override, for all Attributes; it has Attributes as its own with the methods of an [AttributeAccessController](#type-attributeaccesscontroller).
+
 #### func NewRBACAccessController
 
 ```go
@@ -4802,6 +4846,14 @@ func NewRBACAccessController(srv *Server) *RBACAccessController
 ```
 
 NewRBACAccessController creates an RBAC access controller bound to the given server.
+
+#### func (RBACAccessController) Attributes
+
+```go
+func (ac *RBACAccessController) Attributes() AttributeAccessController
+```
+
+Attributes returns the checks of the Attributes by their permissions (Part 3 §8.55). A Client reads the RolePermissions with the ReadRolePermissions permission, the Value with Read and the others with Browse. It writes the RolePermissions with WriteRolePermissions, Historizing with WriteHistorizing, the Value with Write and the others with WriteAttribute.
 
 #### func (RBACAccessController) CheckAddNodes
 
@@ -4860,6 +4912,14 @@ func (ac *RBACAccessController) CheckReceiveEvents(_ context.Context, sess *Sess
 ```
 
 CheckReceiveEvents grants the events of eventType to the sessions with the ReceiveEvents permission of the event type node.
+
+#### func (RBACAccessController) CheckReceiveEventsFrom
+
+```go
+func (ac *RBACAccessController) CheckReceiveEventsFrom(_ context.Context, sess *Session, eventType, sourceNode *ua.NodeID) ua.StatusCode
+```
+
+CheckReceiveEventsFrom grants an event to the sessions with the ReceiveEvents permission of both its EventType and its SourceNode: "A Client only receives an Event if this bit is set on the Node identified by the EventTypeId field and on the Node identified by the SourceNode field" (Part 3 §8.55). A node without RolePermissions, also by the defaults of its namespace, grants it, as does one that is not in the address space.
 
 #### func (RBACAccessController) CheckWrite
 
@@ -6799,6 +6859,14 @@ type TrustListConfig struct {
 	// nil makes the object read-only: the writing methods return
 	// Bad_NotWritable.
 	Update func(ctx context.Context, caller *MethodCaller, tl *ua.TrustListDataType) ua.StatusCode
+
+	// Purpose is the Purpose of the certificate group of the TrustList (Part
+	// 12 §7.8.3.1), for which CloseAndUpdate and AddCertificate validate the
+	// certificates: with ApplicationCertificateType they have to pass the
+	// validation of Part 4 §6.1.3 with the certificates and CRLs of the list,
+	// "all suppressible errors shall be ignored" (§7.8.2.5, §7.8.2.6). The
+	// rules of other Purposes, and of none (nil), are not defined.
+	Purpose *ua.NodeID
 
 	// MaxSize is the most bytes the encoded trust list may have. Zero
 	// selects 1 MiB.

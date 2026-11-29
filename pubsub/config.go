@@ -790,7 +790,7 @@ func validateReaderGroup(path, profile string, broker bool, rg *ua.ReaderGroupDa
 	if _, err := messageSettingsOf(path, KindReaderGroup, rg.MessageSettings); err != nil {
 		return err
 	}
-	if err := validateSecurity(path, rg.SecurityMode, rg.SecurityGroupID, encUADP); err != nil {
+	if err := validateSecurity(path, rg.SecurityMode, rg.SecurityGroupID, readerEncoding(profile, nil)); err != nil {
 		return err
 	}
 	names := map[string]bool{}
