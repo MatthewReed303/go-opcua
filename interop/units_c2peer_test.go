@@ -181,8 +181,21 @@ func assertSessionKeepAlive(t *testing.T, endpoint string) {
 	}
 }
 
-// checkServerStatus checks a ServerStatusDataType of a running server.
-func checkServerStatus(t *testing.T, v *ua.Variant) {
+// peerAnswer is told of an answer that the specification does not have before the
+// test fails for it: it skips for exactly the answer that the ledger has for the
+// peer. nil has none.
+type peerAnswer func(t *testing.T, answer any)
+
+func (known peerAnswer) check(t *testing.T, answer any) {
+	t.Helper()
+	if known != nil {
+		known(t, answer)
+	}
+}
+
+// checkServerStatus checks a ServerStatusDataType of a running server, whose
+// CurrentTime may be the slack before its StartTime.
+func checkServerStatus(t *testing.T, v *ua.Variant, slack time.Duration) {
 	t.Helper()
 	if v == nil {
 		t.Fatal("no ServerStatus")
@@ -195,7 +208,7 @@ func checkServerStatus(t *testing.T, v *ua.Variant) {
 	if !ok {
 		t.Fatalf("ServerStatus is a %T (%v)", eo.Value, eo.TypeID)
 	}
-	if st.State != ua.ServerStateRunning || st.StartTime.IsZero() || st.CurrentTime.Before(st.StartTime) || st.BuildInfo == nil {
+	if st.State != ua.ServerStateRunning || st.StartTime.IsZero() || st.CurrentTime.Before(st.StartTime.Add(-slack)) || st.BuildInfo == nil {
 		t.Errorf("ServerStatus %+v", st)
 	}
 }
@@ -204,12 +217,17 @@ func checkServerStatus(t *testing.T, v *ua.Variant) {
 // nested BuildInfo (ConformanceUnit Attribute Client Read Complex).
 func assertReadStructure(t *testing.T, endpoint string) {
 	t.Helper()
+	readStructure(t, endpoint, 0)
+}
+
+func readStructure(t *testing.T, endpoint string, slack time.Duration) {
+	t.Helper()
 	c := dialClient(t, endpoint)
 	dv, err := c.ReadValue(shortTestCtx(t), ua.NewNumericNodeID(0, id.ServerServerStatus))
 	if err != nil || dv.Status != ua.StatusOK {
 		t.Fatalf("Read ServerStatus: %v %+v", err, dv)
 	}
-	checkServerStatus(t, dv.Value)
+	checkServerStatus(t, dv.Value, slack)
 }
 
 // monitorNode monitors the Value of node in a new subscription.
@@ -238,16 +256,26 @@ func monitorNode(t *testing.T, c *opcua.Client, node *ua.NodeID, indexRange stri
 // Monitor Client Complex Value).
 func assertMonitorStructure(t *testing.T, endpoint string) {
 	t.Helper()
+	monitorStructure(t, endpoint, 0)
+}
+
+func monitorStructure(t *testing.T, endpoint string, slack time.Duration) {
+	t.Helper()
 	c := dialClient(t, endpoint)
 	_, ch := monitorNode(t, c, ua.NewNumericNodeID(0, id.ServerServerStatus), "", 200*time.Millisecond)
 	dcn := collectDataChange(t, ch, 1, 20*time.Second)
-	checkServerStatus(t, dcn.MonitoredItems[0].Value.Value)
+	checkServerStatus(t, dcn.MonitoredItems[0].Value.Value, slack)
 }
 
 // assertMonitorIndexRange: a MonitoredItem with an IndexRange reports the
 // elements it selects, after a Write of the array too (ConformanceUnit Monitor
 // Client by Index; Part 4 §7.27).
 func assertMonitorIndexRange(t *testing.T, endpoint string) {
+	t.Helper()
+	monitorIndexRange(t, endpoint, nil)
+}
+
+func monitorIndexRange(t *testing.T, endpoint string, known peerAnswer) {
 	t.Helper()
 	c := dialClient(t, endpoint)
 	ctx, nsIdx := findNS(t, c)
@@ -261,6 +289,7 @@ func assertMonitorIndexRange(t *testing.T, endpoint string) {
 			t.Fatalf("notification without a value: %v", v.Status)
 		}
 		if got, ok := v.Value.Value().([]int32); !ok || !slices.Equal(got, want) {
+			known.check(t, v.Value.Value())
 			t.Fatalf("notification of [1:2]: %v, want %v", v.Value.Value(), want)
 		}
 	}
@@ -331,6 +360,11 @@ func assertMultipleSubscriptions(t *testing.T, endpoint string) {
 // handles of the items of a subscription (Part 5 §9.1).
 func assertGetMonitoredItems(t *testing.T, endpoint string) {
 	t.Helper()
+	getMonitoredItems(t, endpoint, nil)
+}
+
+func getMonitoredItems(t *testing.T, endpoint string, known peerAnswer) {
+	t.Helper()
 	c := dialClient(t, endpoint)
 	_, nsIdx := findNS(t, c)
 	ctx := shortTestCtx(t)
@@ -353,6 +387,7 @@ func assertGetMonitoredItems(t *testing.T, endpoint string) {
 	}
 	out, err := sub.GetMonitoredItems(ctx)
 	if err != nil {
+		known.check(t, err)
 		t.Fatalf("GetMonitoredItems: %v", err)
 	}
 	if len(out.ServerHandles) != 2 || len(out.ClientHandles) != 2 {
@@ -368,6 +403,11 @@ func assertGetMonitoredItems(t *testing.T, endpoint string) {
 // assertResendData: after ResendData the server sends the value of a
 // MonitoredItem again although it did not change (Part 5 §9.2).
 func assertResendData(t *testing.T, endpoint string) {
+	t.Helper()
+	resendData(t, endpoint, nil)
+}
+
+func resendData(t *testing.T, endpoint string, known peerAnswer) {
 	t.Helper()
 	c := dialClient(t, endpoint)
 	_, nsIdx := findNS(t, c)
@@ -388,6 +428,7 @@ func assertResendData(t *testing.T, endpoint string) {
 	case <-time.After(time.Second):
 	}
 	if err := sub.ResendData(shortTestCtx(t)); err != nil {
+		known.check(t, err)
 		t.Fatalf("ResendData: %v", err)
 	}
 	if v := value(); v != int32(-123456789) {
@@ -469,8 +510,12 @@ func TestMiloServer_Units(t *testing.T) {
 	h := startMiloServer(t)
 	t.Run("coverage/discovery.find-servers-uri/go-client-to-milo-server", func(t *testing.T) { assertFindServersURI(t, h.endpoint) })
 	t.Run("coverage/session.client.keep-alive/go-client-to-milo-server", func(t *testing.T) { assertSessionKeepAlive(t, h.endpoint) })
+	t.Run("coverage/read.structure/go-client-to-milo-server", func(t *testing.T) { assertReadStructure(t, h.endpoint) })
+	t.Run("coverage/subscription.client.structure/go-client-to-milo-server", func(t *testing.T) { assertMonitorStructure(t, h.endpoint) })
 	t.Run("coverage/subscription.client.index-range/go-client-to-milo-server", func(t *testing.T) { assertMonitorIndexRange(t, h.endpoint) })
 	t.Run("coverage/subscription.client.multiple/go-client-to-milo-server", func(t *testing.T) { assertMultipleSubscriptions(t, h.endpoint) })
+	t.Run("coverage/subscription.client.get-monitored-items/go-client-to-milo-server", func(t *testing.T) { assertGetMonitoredItems(t, h.endpoint) })
+	t.Run("coverage/subscription.client.resend-data/go-client-to-milo-server", func(t *testing.T) { assertResendData(t, h.endpoint) })
 }
 
 // TestMiloServer_GetEndpoints: GetEndpoints of the secured Eclipse Milo server.
@@ -488,6 +533,62 @@ func TestMiloServer_ClientDefaultCertificate(t *testing.T) {
 	})
 }
 
+// assertWatchServers: WatchServers at the DiscoveryEndpoint endpoint reports the
+// go-opcua server uri that registers there after the first FindServers response
+// (Part 4 §5.5.2, ConformanceUnit Discovery Client Find Servers Dynamic). opts
+// are the addresses, identity and registration of that server.
+func assertWatchServers(t *testing.T, endpoint, uri string, opts ...server.Option) {
+	t.Helper()
+	srv, err := server.New(append(opts,
+		server.InsecureNoSecurity(),
+		server.EnableAuthMode(ua.UserTokenTypeAnonymous),
+		server.ApplicationURI(uri),
+		server.ServerName("go-opcua registrant"),
+	)...)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	cleanup.Register(t, func() { _ = srv.Close() })
+	uris := func(servers []*ua.ApplicationDescription) []string {
+		var out []string
+		for _, s := range servers {
+			out = append(out, s.ApplicationURI)
+		}
+		return out
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), discoveryWait)
+	defer cancel()
+	first := true
+	for change, err := range opcua.WatchServers(ctx, endpoint, 500*time.Millisecond) {
+		if err != nil {
+			if ctx.Err() != nil {
+				t.Fatalf("%v passed without the server in a change", discoveryWait)
+			}
+			t.Logf("FindServers: %v", err)
+			continue
+		}
+		if first {
+			first = false
+			if slices.Contains(uris(change.Servers), uri) {
+				t.Fatalf("the server is known before it registers: %v", uris(change.Servers))
+			}
+			if len(change.Servers) == 0 {
+				t.Fatal("the server does not list itself")
+			}
+			if err := srv.Start(context.Background()); err != nil {
+				t.Fatalf("server.Start: %v", err)
+			}
+			continue
+		}
+		if !slices.Equal(uris(change.New), []string{uri}) || !slices.Contains(uris(change.Servers), uri) {
+			t.Fatalf("new servers %v of %v, want %s", uris(change.New), uris(change.Servers), uri)
+		}
+		return
+	}
+	t.Fatal("the watch ended")
+}
+
 // TestOpen62541LDS_GoClientWatchesServers: WatchServers at the open62541 LDS
 // reports a go-opcua server that registers after the first FindServers
 // response (ConformanceUnit Discovery Client Find Servers Dynamic). The
@@ -501,63 +602,14 @@ func TestOpen62541LDS_GoClientWatchesServers(t *testing.T) {
 		}
 		lds := startSecureAdapterServerIn(t, open62541Env, defaultOpen62541Image, "open62541-server", fixtureDir, "--lds")
 
-		const uri = "urn:otfabric:opcua-interop:server:go-opcua" // the URI of the go-server certificate
-		register := func() {
-			srv, err := server.New(
-				server.ListenOn("0.0.0.0:0"),
-				server.EndPoint("host.docker.internal", 0),
-				server.Certificate(loadGoServerCert(t)),
-				server.PrivateKey(loadGoServerKey(t)),
-				server.InsecureNoSecurity(),
-				server.EnableAuthMode(ua.UserTokenTypeAnonymous),
-				server.ApplicationURI(uri),
-				server.ServerName("go-opcua registrant"),
-				server.WithDiscoveryRegistration(lds.endpoint),
-			)
-			if err != nil {
-				t.Fatalf("server.New: %v", err)
-			}
-			if err := srv.Start(context.Background()); err != nil {
-				t.Fatalf("server.Start: %v", err)
-			}
-			cleanup.Register(t, func() { _ = srv.Close() })
-		}
-		uris := func(servers []*ua.ApplicationDescription) []string {
-			var out []string
-			for _, s := range servers {
-				out = append(out, s.ApplicationURI)
-			}
-			return out
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), discoveryWait)
-		defer cancel()
-		first := true
-		for change, err := range opcua.WatchServers(ctx, lds.endpoint, 500*time.Millisecond) {
-			if err != nil {
-				if ctx.Err() != nil {
-					t.Fatalf("%v passed without the server in a change", discoveryWait)
-				}
-				t.Logf("FindServers: %v", err)
-				continue
-			}
-			if first {
-				first = false
-				if slices.Contains(uris(change.Servers), uri) {
-					t.Fatalf("the server is known before it registers: %v", uris(change.Servers))
-				}
-				if len(change.Servers) == 0 {
-					t.Fatal("the LDS does not list itself")
-				}
-				register()
-				continue
-			}
-			if !slices.Equal(uris(change.New), []string{uri}) || !slices.Contains(uris(change.Servers), uri) {
-				t.Fatalf("new servers %v of %v, want %s", uris(change.New), uris(change.Servers), uri)
-			}
-			return
-		}
-		t.Fatal("the watch ended")
+		// The URI is that of the go-server certificate.
+		assertWatchServers(t, lds.endpoint, "urn:otfabric:opcua-interop:server:go-opcua",
+			server.ListenOn("0.0.0.0:0"),
+			server.EndPoint("host.docker.internal", 0),
+			server.Certificate(loadGoServerCert(t)),
+			server.PrivateKey(loadGoServerKey(t)),
+			server.WithDiscoveryRegistration(lds.endpoint),
+		)
 	})
 }
 

@@ -9,23 +9,13 @@ Pinned opcua-interop version: **v0.20.0**
 - `deferred`: 52
 - `not-applicable`: 94
 - `unsupported`: 285
-- `unverified`: 7
-- `verified`: 566
+- `verified`: 573
 
 ## Unverified by reason
 
-- `peer-capability-unknown`: 5
-- `test-not-run`: 2
 
 ## Unverified rows
 
 | Capability | Dir | Reason | Next action |
 |---|:---:|---|---|
-| `read.structure` | C→M | `peer-capability-unknown` | the value of the ServerStatus Variable itself (i=2256) of the adapter server |
-| `subscription.client.get-monitored-items` | C→M | `peer-capability-unknown` | whether the server of the stack implements GetMonitoredItems |
-| `subscription.client.resend-data` | C→M | `peer-capability-unknown` | whether the server of the stack implements ResendData |
-| `subscription.client.structure` | C→M | `peer-capability-unknown` | the value of the ServerStatus Variable itself (i=2256) of the adapter server |
-| `subscription.server.publish-queue` | M→S | `peer-capability-unknown` | how many Publish requests the client of the stack keeps outstanding for one subscription is not set by the adapter |
-| `security.default-certificate` | M→S | `test-not-run` | runs on the next Interop workflow; verified once it passed |
-| `security.default-certificate` | O→S | `test-not-run` | runs on the next Interop workflow; verified once it passed |
 

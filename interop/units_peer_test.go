@@ -368,6 +368,11 @@ func (p unitPeer) assertFullArrayOnly(t *testing.T) {
 // that keeps two of them, or more, outstanding (ConformanceUnit Subscription
 // Publish Basic), and answers them.
 func (p unitPeer) assertPublishQueue(t *testing.T) {
+	p.publishQueue(t, nil)
+}
+
+func (p unitPeer) publishQueue(t *testing.T, known peerAnswer) {
+	t.Helper()
 	requireAdapterOp(t, p.env, p.image, "subscribe")
 	endpoint, srv := startGoServerWithOptions(t)
 	ns := unitsNamespace(t, srv)
@@ -409,6 +414,7 @@ func (p unitPeer) assertPublishQueue(t *testing.T) {
 		t.Fatalf("subscribe: serviceResult=%s error=%s: %s", result.ServiceResult, result.Error, result.Results)
 	}
 	if queued < 2 {
+		known.check(t, queued)
 		t.Errorf("%d Publish requests of the peer were queued at most, want 2 or more", queued)
 	}
 	t.Logf("%d Publish requests queued at most", queued)
@@ -503,6 +509,7 @@ func TestGoServer_MiloClient_Units(t *testing.T) {
 	t.Run("coverage/session.parallel/milo-client-to-go-server", p.assertParallelSessions)
 	t.Run("coverage/subscription.semantics-changed/milo-client-to-go-server", p.assertSemanticsChanged)
 	t.Run("coverage/write.full-array-only/milo-client-to-go-server", p.assertFullArrayOnly)
+	t.Run("coverage/subscription.server.publish-queue/milo-client-to-go-server", p.assertPublishQueue)
 	t.Run("coverage/security.role-permissions/milo-client-to-go-server", p.assertRolePermissions)
 	t.Run("coverage/info.views-folder/milo-client-to-go-server", p.assertViewsFolder)
 	t.Run("coverage/info.locations/milo-client-to-go-server", p.assertLocations)

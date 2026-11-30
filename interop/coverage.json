@@ -10540,15 +10540,15 @@
     {
       "capability": "subscription.server.publish-queue",
       "direction": "milo-client-to-go-server",
-      "status": "unverified",
+      "status": "verified",
+      "test": "TestGoServer_MiloClient_Units",
+      "case": "coverage/subscription.server.publish-queue/milo-client-to-go-server",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
         "stack": "eclipse-milo",
         "version": "1.1.8"
-      },
-      "reason": "peer-capability-unknown",
-      "nextAction": "how many Publish requests the client of the stack keeps outstanding for one subscription is not set by the adapter"
+      }
     },
     {
       "capability": "security.role-permissions",
@@ -10599,11 +10599,9 @@
     {
       "capability": "security.default-certificate",
       "direction": "open62541-client-to-go-server",
-      "status": "unverified",
+      "status": "verified",
       "test": "TestGoServer_Open62541Client_DefaultCertificate",
       "case": "coverage/security.default-certificate/open62541-client-to-go-server",
-      "reason": "test-not-run",
-      "nextAction": "runs on the next Interop workflow; verified once it passed",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
@@ -10614,11 +10612,9 @@
     {
       "capability": "security.default-certificate",
       "direction": "milo-client-to-go-server",
-      "status": "unverified",
+      "status": "verified",
       "test": "TestGoServer_MiloClient_DefaultCertificate",
       "case": "coverage/security.default-certificate/milo-client-to-go-server",
-      "reason": "test-not-run",
-      "nextAction": "runs on the next Interop workflow; verified once it passed",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
@@ -10785,15 +10781,15 @@
     {
       "capability": "read.structure",
       "direction": "go-client-to-milo-server",
-      "status": "unverified",
+      "status": "verified",
+      "test": "TestMiloServer_Units",
+      "case": "coverage/read.structure/go-client-to-milo-server",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
         "stack": "eclipse-milo",
         "version": "1.1.8"
-      },
-      "reason": "peer-capability-unknown",
-      "nextAction": "the value of the ServerStatus Variable itself (i=2256) of the adapter server"
+      }
     },
     {
       "capability": "read.structure",
@@ -10821,15 +10817,15 @@
     {
       "capability": "subscription.client.structure",
       "direction": "go-client-to-milo-server",
-      "status": "unverified",
+      "status": "verified",
+      "test": "TestMiloServer_Units",
+      "case": "coverage/subscription.client.structure/go-client-to-milo-server",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
         "stack": "eclipse-milo",
         "version": "1.1.8"
-      },
-      "reason": "peer-capability-unknown",
-      "nextAction": "the value of the ServerStatus Variable itself (i=2256) of the adapter server"
+      }
     },
     {
       "capability": "subscription.client.structure",
@@ -10929,15 +10925,15 @@
     {
       "capability": "subscription.client.get-monitored-items",
       "direction": "go-client-to-milo-server",
-      "status": "unverified",
+      "status": "verified",
+      "test": "TestMiloServer_Units",
+      "case": "coverage/subscription.client.get-monitored-items/go-client-to-milo-server",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
         "stack": "eclipse-milo",
         "version": "1.1.8"
-      },
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether the server of the stack implements GetMonitoredItems"
+      }
     },
     {
       "capability": "subscription.client.get-monitored-items",
@@ -10965,15 +10961,15 @@
     {
       "capability": "subscription.client.resend-data",
       "direction": "go-client-to-milo-server",
-      "status": "unverified",
+      "status": "verified",
+      "test": "TestMiloServer_Units",
+      "case": "coverage/subscription.client.resend-data/go-client-to-milo-server",
       "fixture": "baseline",
       "interopVersion": "v0.20.0",
       "peer": {
         "stack": "eclipse-milo",
         "version": "1.1.8"
-      },
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether the server of the stack implements ResendData"
+      }
     },
     {
       "capability": "subscription.client.resend-data",

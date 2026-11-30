@@ -3389,9 +3389,9 @@
     {
       "capability": "discovery.find-servers-uri",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether FindServers of the stack filters by serverUris",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/discovery.find-servers-uri/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
@@ -3416,9 +3416,9 @@
     {
       "capability": "session.client.keep-alive",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether the server of the stack grants a session timeout of 10 s",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/session.client.keep-alive/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
@@ -3430,9 +3430,9 @@
     {
       "capability": "read.structure",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "the value of the ServerStatus Variable itself (i=2256) of the adapter server",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/read.structure/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
@@ -3444,9 +3444,9 @@
     {
       "capability": "subscription.client.structure",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "the value of the ServerStatus Variable itself (i=2256) of the adapter server",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/subscription.client.structure/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
@@ -3458,9 +3458,9 @@
     {
       "capability": "subscription.client.index-range",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether the MonitoredItems of the server apply an IndexRange",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/subscription.client.index-range/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
@@ -3486,9 +3486,9 @@
     {
       "capability": "subscription.client.get-monitored-items",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether the server of the stack implements GetMonitoredItems",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/subscription.client.get-monitored-items/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
@@ -3500,9 +3500,9 @@
     {
       "capability": "subscription.client.resend-data",
       "direction": "go-client-to-node-opcua-server",
-      "status": "unverified",
-      "reason": "peer-capability-unknown",
-      "nextAction": "whether the server of the stack implements ResendData",
+      "status": "verified",
+      "test": "TestNodeOpcuaServer_Units",
+      "case": "coverage/subscription.client.resend-data/go-client-to-node-opcua-server",
       "fixture": "baseline"
     },
     {
