@@ -350,7 +350,8 @@ behaviour you may notice, and the deviations of peers are in
   NodeSet.
 - The Methods of the Server Object (GetMonitoredItems, ResendData,
   SetSubscriptionDurable, RequestServerStateChange) are tested against
-  go-opcua only.
+  go-opcua only, but for the calls of GetMonitoredItems and ResendData by the
+  client, which open62541 and UA-.NETStandard answer.
 - AccessLevelEx (`server`, OPC 10000-3 §8.58) has the bits 8 to 13 that an
   application or a NodeSet states. The server does not persist the Value of a
   Variable: that a NonVolatile one is persisted over a restart is the
@@ -577,9 +578,16 @@ behaviour you may notice, and the deviations of peers are in
   (OPC 10000-14 §6.4.1.6.4) is refused, as no field of a datagram has it.
 - PubSub discovery of PubSubConnections (`DiscoverConnections`): UADP on a
   datagram connection only; what is announced is returned, not applied, and a
-  reader uses none of it. The PubSubConnection announcement of a Publisher
-  carries the connection the probe arrived on, not all of the application, and
-  is not secured (docs/pubsub.md#uadp-discovery).
+  reader uses none of it. The PubSubConnection announcement of a Publisher is
+  not secured, and carries the connections that run in the discovery domain it goes
+  to (transport, discovery address and network interface), not all of the
+  application, as OPC 10000-14 Table 182 has it without TransportProfileUris. That
+  is a deliberate security policy, not conformance: the connections of another
+  network are not told there. Interfaces are compared by their configured names
+  (docs/pubsub.md#uadp-discovery).
+- The default PublisherId that a PubSub runtime or a server without a globally
+  unique MAC address, ApplicationUri or port creates differs after a restart;
+  `pubsub.WithDefaultPublisherID` sets one.
 - A server whose PubSub configuration has a datagram QoS, or TransportSettings
   the runtime does not execute, does not start
   (`server.WithPubSub`, `server.WithPubSubStore`), although Part 14 prohibits

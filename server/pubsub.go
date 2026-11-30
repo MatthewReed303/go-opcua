@@ -7,12 +7,17 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"net"
+	"net/url"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-opcua/id"
+	"github.com/otfabric/go-opcua/internal/publisherid"
 	"github.com/otfabric/go-opcua/pubsub"
 	"github.com/otfabric/go-opcua/ua"
 )
@@ -28,6 +33,10 @@ type pubsubState struct {
 	once sync.Once
 	rt   *pubsub.PubSub
 	err  error
+
+	// defaultPub is the default PublisherId, of the configuration the server
+	// is created with: Start changes the ports of the endpoints.
+	defaultPub uint64
 
 	// mu guards the information model below.
 	mu    sync.Mutex
@@ -138,6 +147,44 @@ func WithPubSubAuthorizer(a PubSubAuthorizer) Option {
 	}
 }
 
+func netInterfaces() []net.Interface {
+	ifs, _ := net.Interfaces()
+	return ifs
+}
+
+// defaultPublisherID is the default PublisherId of the PubSub runtime of the
+// server, as Part 14 §6.2.7.1 recommends: the MAC address of one of the network
+// interfaces ifs and the port of the server. Without a globally unique MAC address
+// or a fixed port it is derived from the ApplicationUri, and is 0, which leaves it
+// to the runtime, without an ApplicationUri.
+func (s *serverConfig) defaultPublisherID(ifs []net.Interface) uint64 {
+	for _, e := range slices.Concat(s.endpoints, s.wss.endpoints, s.https.endpoints) {
+		u, err := url.Parse(e)
+		if err != nil {
+			continue
+		}
+		if port, _ := strconv.ParseUint(u.Port(), 10, 16); port != 0 {
+			if id, ok := publisherid.FromInterfaces(ifs, uint16(port)); ok {
+				return id
+			}
+		}
+	}
+	if s.applicationURI == "" {
+		return 0
+	}
+	h := fnv.New64a()
+	h.Write([]byte(s.applicationURI))
+	return h.Sum64() | 1
+}
+
+// pubsubPublisherID is defaultPublisherID on this host, of a server with PubSub.
+func (s *serverConfig) pubsubPublisherID() uint64 {
+	if s.pubsub == nil {
+		return 0
+	}
+	return s.defaultPublisherID(netInterfaces())
+}
+
 // PubSub returns the PubSub runtime of the server, nil if the server was
 // created without [WithPubSub]. Components added to it, before or after
 // Start, appear in the information model.
@@ -157,6 +204,7 @@ func (s *Server) PubSub() *pubsub.PubSub {
 	s.ps.once.Do(func() {
 		opts := []pubsub.Option{
 			pubsub.WithLogger(s.cfg.logger),
+			pubsub.WithDefaultPublisherID(s.ps.defaultPub),
 			pubsub.WithDataSource(serverDataSource{s}),
 			pubsub.WithTargetWriter(serverTargetWriter{s}),
 			pubsub.WithEventSource(serverEventSource{s}),
