@@ -3942,6 +3942,18 @@ InsecureNoSecurity offers endpoints without message security: security policy No
 
 [Server.Start](#func-server-start) refuses a server that offers None without this option, and a server with no security configured at all (errors.ErrInsecureNotAllowed). A secure-only server still answers the discovery services, which the specification defines without security.
 
+#### func IssuerCertificates
+
+```go
+func IssuerCertificates(certs ...[]byte) Option
+```
+
+IssuerCertificates sends the issuers of an application instance certificate of the server after it, in GetEndpoints, OpenSecureChannel and CreateSession: "applications have the option of including a partial or complete chain whenever they pass a Certificate. This includes GetEndpoints, SecureChannel negotiation and during the CreateSession / ActivateSession handshake" (OPC 10000-6 §6.2.6). A client can then validate the certificate when its own lists have only one CA of the chain (OPC 10000-4 §6.1.3).
+
+Each argument is a DER encoded CA certificate, or several, in any order. For each of its certificates the server sends those of the chain that starts at it; a root CA is sent when it is given. OpenSecureChannel carries as many of them as fit its chunk (OPC 10000-6 §6.7.2.3). With [WithPushManagement](#func-withpushmanagement) the CA certificates of the trust list of the DefaultApplicationGroup are looked at after certs, which may be empty: the issuers of a certificate that UpdateCertificate brings "are already required to be in the associated TrustList" (OPC 10000-12 §7.10.5).
+
+Without this option, the default, only the certificate is sent. "All OPC UA applications shall accept partial or complete chains" (OPC 10000-6 §6.2.6), but not all do (docs/interop-gaps.md).
+
 #### func ListenHTTPSOn
 
 ```go
@@ -4222,11 +4234,13 @@ WithLocaleIDs sets the LocaleIdArray of the ServerCapabilities (OPC 10000-5 §6.
 func WithManagedKeyCredentials(save func(ctx context.Context, creds []KeyCredential) error, creds ...KeyCredential) Option
 ```
 
-WithManagedKeyCredentials is [WithKeyCredentials](#func-withkeycredentials) with the Methods of the push model (OPC 10000-12 §8.6): CreateCredential of the KeyCredentialConfiguration folder (§8.6.3), and UpdateCredential (§8.6.7) and DeleteCredential (§8.6.8) of each KeyCredential.
+WithManagedKeyCredentials is [WithKeyCredentials](#func-withkeycredentials) with the Methods of the push model (OPC 10000-12 §8.6): CreateCredential of the KeyCredentialConfiguration folder (§8.6.3), and GetEncryptingKey (§8.6.6), UpdateCredential (§8.6.7) and DeleteCredential (§8.6.8) of each KeyCredential.
 
 They are for the SecurityAdmin role over an encrypted channel, else Bad\_UserAccessDenied and Bad\_SecurityModeInsufficient, whatever the AccessController. save is called with all KeyCredentials, their secrets included, before a change takes effect, one call at a time; it keeps them, as the server has them in memory only, and the application gives them to the option again when it restarts. For an error of save there is no change and the result is its StatusCode, Bad\_InternalError without one; the server does not log it. save does not call [Server.SetKeyCredential](#func-server-setkeycredential).
 
-A KeyCredential that CreateCredential added has no CredentialId and is not used before UpdateCredential; one given to the option may have none either. The secret is plain inside the encrypted channel: GetEncryptingKey (§8.6.6), which is optional, is not served, and UpdateCredential with a SecurityPolicyUri is Bad\_SecurityPolicyRejected. The CredentialId and the secret are UTF-8 without NUL, as the protocols need them.
+A KeyCredential that CreateCredential added has no CredentialId and is not used before UpdateCredential; one given to the option may have none either. The CredentialId and the secret are UTF-8 without NUL, as the protocols need them.
+
+The secret of UpdateCredential is plain inside the encrypted channel, or encrypted with the key of GetEncryptingKey: an RsaEncryptedSecret for an application instance certificate of the server, or an EccEncryptedSecret for an ephemeral key (OPC 10000-4 §7.40.2.4, §7.40.2.5). The SecurityPolicies are those of [EnableSecurity](#func-enablesecurity); the ECC ones need a trust list or a validator of client certificates, by which the signing certificate of the secret is checked. The server has the last ephemeral key of a KeyCredential in memory, for one UpdateCredential.
 
 A connection that is open stays so after UpdateCredential and DeleteCredential, also when its transport reconnects; it needs the new KeyCredential when the PubSubConnection is opened the next time.
 
@@ -5707,6 +5721,11 @@ type SecurityKeyService struct {
 
 	// nil without SKSKeyPusher
 
+	// closing: Close was called. calls are the Methods that change the service
+	// and are in progress: the last one ends what Close began. Under life.
+
+	// of a closed service, see Close
+
 	// SecurityGroupId -> SecurityGroup node
 	// escaped folder path -> SecurityGroupFolder node
 
@@ -5721,7 +5740,7 @@ SecurityKeyService is a KeyService published in the address space of a server by
 func (h *SecurityKeyService) Close()
 ```
 
-Close detaches the server from the KeyService and the KeyPusher: groups and push targets added or removed later no longer change the address space, and CloseAndUpdate does not change them. The methods stay registered, and the KeyPusher stays open.
+Close detaches the server from the KeyService and the KeyPusher: groups and push targets added or removed later no longer change the address space, and CloseAndUpdate does not change them. The PubSubConfiguration file keeps those it has, with its ConfigurationVersion, "the time of the last configuration change" (Part 14 §9.1.3.2). The Methods that change SecurityGroups, push targets or their folders are Bad\_NotSupported from then on, and change nothing; those in progress end as before. GetSecurityKeys, GetSecurityGroup, InvalidateKeys, ForceKeyRotation and TriggerKeyUpdate go on, and the KeyPusher stays open.
 
 #### func (SecurityKeyService) KeyService
 

@@ -119,9 +119,7 @@ func newVirtualChannels(s *Server, modes map[string]ua.MessageSecurityMode) *vir
 	for policy, mode := range modes {
 		cfg := &uasc.Config{SecurityPolicyURI: policy, SecurityMode: mode, Logger: s.cfg.logger}
 		if cert, key, ok := s.cfg.identityFor(policy); ok {
-			cfg.Certificate, cfg.LocalPrivateKey = cert, key
-		} else if policy == ua.SecurityPolicyURINone {
-			cfg.Certificate = s.cfg.certificate
+			cfg.Certificate, cfg.LocalPrivateKey = s.cfg.withIssuers(cert), key
 		}
 		sc := uasc.NewCryptoChannel(cfg)
 		w := newChannelWriter(sc, nil, s.cfg.logger, s.cfg.responseWriteTimeout, s.cfg.maxPendingResponses)
@@ -497,6 +495,12 @@ func (h *httpsServer) handle(ctx context.Context, policy string, body []byte, is
 	return h.vc.serve(ctx, policy, req)
 }
 
+// jsonCodec is the codec of the JSON messages, with the DataTypes and encodings
+// of the address space.
+func (s *Server) jsonCodec() *uasc.JSONCodec {
+	return &uasc.JSONCodec{Namespaces: s.namespaceURIs(), Encodings: dataTypeEncodings{s}}
+}
+
 // decodeDirectRequest decodes the request of a transport without secure
 // conversation, in UA Binary or as a JSON message. A body that is not a
 // request is answered with the ServiceFault it returns instead.
@@ -506,7 +510,7 @@ func (s *Server) decodeDirectRequest(body []byte, isJSON bool) (ua.Request, ua.R
 		err error
 	)
 	if isJSON {
-		v, err = uasc.DecodeServiceMessageJSON(body, s.namespaceURIs())
+		v, err = s.jsonCodec().Decode(body)
 	} else {
 		_, v, err = ua.DecodeService(body)
 	}
@@ -555,7 +559,7 @@ func jsonRequestHandle(body []byte) uint32 {
 func (s *Server) encodeDirectResponse(resp ua.Response, isJSON bool) ([]byte, error) {
 	encode := func(v ua.Response) ([]byte, error) {
 		if isJSON {
-			return uasc.EncodeServiceMessageJSON(v, s.namespaceURIs())
+			return s.jsonCodec().Encode(v)
 		}
 		return uasc.EncodeServiceMessage(v)
 	}

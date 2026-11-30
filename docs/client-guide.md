@@ -476,6 +476,7 @@ if _, err := c.Read(ctx, req); err != nil {
 | `SecurityMode(mode)` | Message security mode |
 | `Certificate(cert)` | Client certificate (DER bytes) |
 | `PrivateKey(key)` | Client private key (RSA) |
+| `IssuerCertificates(certs...)` | Sends the issuers of the client certificate after it ([security.md](security.md#sending-issuer-certificates)) |
 | `PrivateKeySigner(key)`, `PrivateKeyFile(path)` | Client private key of any supported type: RSA, ECDSA (NIST or Brainpool), Ed25519, Ed448 (a `crypto.Signer`, e.g. an HSM) |
 | `AuthAnonymous()` | Anonymous authentication |
 | `AuthUsername(user, pass)` | Username/password authentication |
@@ -709,8 +710,15 @@ _, err = c.WriteNodeValue(ctx, nodeID, ua.NewExtensionObject(v))
 ```
 
 Without the option nothing is decoded; `c.DecodeExtensionObjects(ctx, dv)`
-decodes a value on request. A DataTypeDictionary (the 1.03 mechanism) and
-JSON-encoded bodies are not supported; see LIMITATIONS.md.
+decodes a value on request. Over the UA JSON mappings of HTTPS and WebSockets
+the option also decodes the JSON bodies a server sends (OPC 10000-6 §5.4.2.16,
+§5.4.6 to §5.4.8), whose UaTypeId is the DataType; without it a response with a
+JSON body of a type without a Go type is refused (`Bad_DecodingError`), as it
+is with a DataType the client cannot resolve. A body in UA Binary or XML stays,
+with the DataType as TypeID if the client has not loaded it;
+`c.DecodeExtensionObjects` decodes a binary one. A program that decodes JSON
+itself gives `ua.DecodeJSON` the option `ua.WithDynamicTypes`. A
+DataTypeDictionary (the 1.03 mechanism) is not supported; see LIMITATIONS.md.
 
 ---
 
@@ -1819,6 +1827,19 @@ _, _ = g.UpdateCertificate(ctx, &gds.CertificateUpdate{
     CertificateType: gds.RsaSha256ApplicationCertificateType,
     Certificate:     issued, PrivateKeyFormat: "PFX", PrivateKey: pfx,
 })
+```
+
+The KeyCredentials a server uses for brokers and authorization services (Part 12
+§8.6) are in its KeyCredentialConfiguration folder:
+
+```go
+cred, _ := g.CreateKeyCredential(ctx, "broker", "urn:plant:broker",
+    pubsub.ProfileMQTTUserName, []string{"mqtts://broker.example.com"})
+_ = g.UpdateKeyCredential(ctx, cred, &gds.KeyCredentialUpdate{
+    CredentialID: "line1", Secret: secret,
+    Encrypt: true, // with the key of GetEncryptingKey, in addition to the channel
+})
+_ = g.DeleteKeyCredential(ctx, cred)
 ```
 
 A method that fails returns a `*gds.Error` with the method name and the

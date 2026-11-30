@@ -3,6 +3,7 @@
 package uasc
 
 import (
+	"context"
 	"crypto"
 	"crypto/rsa"
 	"fmt"
@@ -37,6 +38,10 @@ type Config struct {
 	// the Certificate is too large for the buffer size supported by the
 	// transport layer.
 	// This field shall be null if the Message is not signed.
+	//
+	// The issuers of the certificate may follow it, in the order of Part 6
+	// §6.2.6 (uapolicy.CertificateChain). An OpenSecureChannel message
+	// carries as many of them as fit its chunk (§6.7.2.3).
 	Certificate []byte
 
 	// LocalKey is a RSA Private Key which will be used to encrypt the OpenSecureChannel
@@ -140,6 +145,21 @@ type Config struct {
 	// (§6.1.3), and reports the error. Nil means no check. The opening of
 	// the channel is not checked here.
 	RenewalCertificateValidator func(certDER []byte) error
+
+	// JSONTypes, when set on a client SecureChannel, returns the DataTypes to
+	// decode the JSON body of an ExtensionObject of the DataType dataTypeID
+	// with, which has no registered Go type (see [ua.WithDynamicTypes]): the
+	// UA JSON message mappings of opc.https and opc.wss. Without it, and when
+	// it returns nil, such a response is refused, as its body cannot be kept.
+	// It may send requests on the channel; ctx ends with the request whose
+	// response is decoded.
+	JSONTypes func(ctx context.Context, dataTypeID *ua.NodeID) *ua.DynamicTypes
+
+	// JSONEncodings, when set on a client SecureChannel, maps the DataTypes
+	// and encodings of the ExtensionObjects without a Go type in JSON messages
+	// (see [ua.WithDataTypeEncodings]). It is called while requests are
+	// encoded and must not send any.
+	JSONEncodings ua.DataTypeEncodings
 
 	// OpenSecureChannelHook, when set on a server SecureChannel, is called
 	// for every OpenSecureChannel request the channel handled, issue or

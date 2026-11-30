@@ -290,6 +290,9 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	if err := cfg.applyDefaultCertificate(); err != nil {
 		return nil, err
 	}
+	if err := cfg.applyIssuers(); err != nil {
+		return nil, err
+	}
 	if err := cfg.checkMessageSecurity(endpoint); err != nil {
 		return nil, err
 	}
@@ -322,6 +325,10 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	// The certificate of the server is validated again whenever the
 	// SecurityToken is renewed (OPC 10000-4 §6.1.7).
 	cfg.sechan.RenewalCertificateValidator = c.recheckPeer
+	cfg.sechan.JSONEncodings = jsonEncodings{&c}
+	if cfg.dynamicTypes {
+		cfg.sechan.JSONTypes = c.jsonTypes
+	}
 	c.pauseSubscriptions(context.Background())
 	c.setPublishTimeout(uasc.MaxTimeout)
 	// cannot use setState here since it would trigger the stateCh
