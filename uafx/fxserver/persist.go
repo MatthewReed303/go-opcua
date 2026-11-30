@@ -50,6 +50,8 @@ type persistence struct {
 	// own: the PubSub transaction running is one of this package's own
 	// (Connections.change), set and cleared in it.
 	own bool
+	// retrying is the identity of the record RetryRestore restores.
+	retrying *epIdentity
 
 	// diverged counts the required writes the store refused for good.
 	diverged int
@@ -226,6 +228,8 @@ type staged struct {
 	comps map[string]*compRecord
 	put   map[string]bool
 	del   map[string]bool
+	// undo: what is staged is of a change that undoes another one, or stands.
+	undo bool
 }
 
 func (p *persistence) begin() *staged {

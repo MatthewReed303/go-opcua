@@ -4,9 +4,10 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 
 	"github.com/otfabric/go-opcua/pubsub"
 	"github.com/otfabric/go-opcua/ua"
@@ -28,7 +29,8 @@ import (
 type PubSubConfigurationStore interface {
 	// LoadPubSubConfiguration returns the stored configuration with its
 	// NodeIds in the namespaces of namespaces, the NamespaceArray of the
-	// server, or nil when the store holds no configuration. An error, a
+	// server, or nil when the store never held one: an empty configuration
+	// that was stored is not nil, and is restored as it is. An error, a
 	// NodeId in a namespace the server does not have included, fails the
 	// restore: the server does not start with a configuration other than
 	// the latest one. A store may return what it can load beside the error,
@@ -46,13 +48,17 @@ type PubSubConfigurationStore interface {
 	// configuration it held before, or refuse later writes until it does,
 	// so that a restarted server never starts with a change it did not
 	// apply. An error that wraps [ErrPubSubOutcomeUnknown] says that it may
-	// hold cfg: if the change is one of WriterGroups the server then stores
-	// the configuration before again, and these do not publish until it did.
+	// hold cfg: the server then stores the configuration before again, until
+	// that succeeds, and the WriterGroups of the change do not publish until it
+	// did. That of a change the Security Key Service refused after it was
+	// stored is stored again as well.
 	// cfg leaves out the components with 0:NotPersisted TRUE and
 	// those a [PubSubComponentOwner] keeps; the store does not keep it. It has
 	// the PublishedDataSets, the Connections, Enabled, the
 	// DefaultSecurityKeyServices, the ConfigurationProperties and the
-	// ConfigurationVersion.
+	// ConfigurationVersion. The ConfigurationProperties and the
+	// GroupProperties have properties of the server, with names that begin
+	// with "go-opcua." in namespace 0, which a store keeps as the others.
 	StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfiguration2DataType, namespaces []string) error
 }
 
@@ -61,19 +67,28 @@ type PubSubConfigurationStore interface {
 // configuration of the server: the server restores it before it builds
 // the PubSub information model ([Server.BuildPubSubModel] or Start, or the
 // first [Server.ChangePubSubConfiguration] before them), in place of the
-// configuration given to WithPubSub, which is the configuration of an
-// empty store only. A store that cannot be loaded, or a configuration that
-// is not valid, fails the restore: BuildPubSubModel and Start return the
-// error and the server does not start (fail closed). Register the
-// namespaces the configuration uses before.
+// configuration given to WithPubSub, which is the configuration of a store
+// that never held one only. A store that cannot be loaded, or a configuration
+// that is not valid, fails the restore: BuildPubSubModel and Start return the
+// error, the server does not start (fail closed) and does not write the store.
+// Register the namespaces the configuration uses before.
+//
+// What the runtime publishes is stored before: Start stores the configuration
+// given to WithPubSub in a store that never held one, and one that is not the
+// stored one with a greater ConfigurationVersion. If that fails, Start returns the
+// error and the server does not start; the next Start does it. An unchanged
+// configuration is not written, and keeps its ConfigurationVersion and
+// GroupVersions.
 //
 // Every change of the configuration made in the PubSub transaction is
 // written in one call of st before the Method or function that made it
 // returns; a write that fails undoes the change and fails it with
 // Bad_InternalError, Bad_ConfigurationError for a NodeId the server has no
 // namespace of. A change made on the runtime directly
-// ([Server.PubSub]) is outside the transaction: it is written with the
-// next change made in it, or by [Server.PersistPubSubConfiguration].
+// ([Server.PubSub]) is outside the transaction: it is written soon after,
+// again and again if that fails, or by [Server.PersistPubSubConfiguration], and
+// has a ConfigurationVersion when it is. So are those of SecurityGroups and push
+// targets, which are not in the store and have a ConfigurationVersion that is.
 //
 // A restored WriterGroup, ReaderGroup or DataSetReader with a
 // SecurityMode above None gates its SecurityGroup in the runtime
@@ -140,7 +155,8 @@ func (s *Server) pubsubOwner() PubSubComponentOwner {
 // the store first when that has not happened yet. It does nothing without
 // a store, and returns ua.StatusBadNotSupported without PubSub. An error
 // changes nothing in the runtime: the store follows it with the next
-// write.
+// write, which the server tries for what it has not shown a
+// ConfigurationVersion of.
 func (s *Server) PersistPubSubConfiguration(ctx context.Context) error {
 	rt := s.PubSub()
 	if rt == nil {
@@ -155,10 +171,11 @@ func (s *Server) PersistPubSubConfiguration(ctx context.Context) error {
 		return err
 	}
 	defer s.beginPubSubChange()()
-	cfg := rt.Configuration()
-	err := s.storePubSubLocked(&PubSubChange{Context: ctx, Before: cfg, After: cfg, version: s.ps.version.Load()})
-	if err == nil {
-		s.ps.unsettled, s.ps.broken = false, false
+	broken := s.ps.broken
+	s.ps.broken = false // it is the configuration then
+	err := s.writePubSubLocked(ctx)
+	if err != nil {
+		s.ps.broken = broken
 	}
 	return err
 }
@@ -195,6 +212,11 @@ func (s *Server) restorePubSubLocked() error {
 		if err := pubsub.Validate(cfg); err != nil {
 			return fmt.Errorf("server: pubsub: the stored configuration: %w", err)
 		}
+		state, err := decodePubSubState(stored.ConfigurationProperties)
+		if err != nil {
+			return fmt.Errorf("server: pubsub: the stored configuration: %w", err)
+		}
+		rt.RestoreGroupVersionMark(state.mark)
 		rt.RestoreGroupVersions(cfg)
 		versions := storedVersions(cfg)
 		// Without what the store adds to the WriterGroups.
@@ -222,13 +244,7 @@ func (s *Server) restorePubSubLocked() error {
 		s.ps.top.Store((&pubsubTop{}).merge(stored))
 		s.ps.version.Store(stored.ConfigurationVersion)
 		s.ps.reserved = versions
-		cfg = mapWriterGroups(rt.Configuration(), func(conn string, g *ua.WriterGroupDataType) *ua.WriterGroupDataType {
-			gg, _ := s.persistedGroup(conn, g, g.DataSetWriters) // with all of them it does not fail
-			return gg
-		})
-		out := &ua.PubSubConfiguration2DataType{PublishedDataSets: cfg.PublishedDataSets, Connections: cfg.Connections, Enabled: cfg.Enabled}
-		s.pubsubTop().fill(out)
-		s.ps.stored = storedPubSub{digest: digestOf(out), version: stored.ConfigurationVersion}
+		s.ps.initialized, s.ps.stored, s.ps.storedVersion = true, state, stored.ConfigurationVersion
 	}
 	s.ps.restored = true
 	return nil
@@ -264,10 +280,10 @@ func gateRestored(rt *pubsub.PubSub, cfg *ua.PubSubConfigurationDataType) {
 // failed. The caller holds the PubSub transaction.
 func (s *Server) storePubSubLocked(ch *PubSubChange) error {
 	cfg, err := s.persistedConfig(ch)
-	if err != nil {
-		return fmt.Errorf("%w: server: pubsub: the configuration to persist: %w", ua.StatusBadConfigurationError, err)
+	if err == nil {
+		err = pubsub.Validate(cfg)
 	}
-	if err := pubsub.Validate(cfg); err != nil {
+	if err != nil {
 		// A component may need one that is not persisted (an Action
 		// WriterGroup without a PublishingInterval its writers): the
 		// configuration a restart would bring back must be valid (library
@@ -276,14 +292,17 @@ func (s *Server) storePubSubLocked(ch *PubSubChange) error {
 		return fmt.Errorf("%w: server: pubsub: the configuration to persist: %w", ua.StatusBadConfigurationError, err)
 	}
 	out := &ua.PubSubConfiguration2DataType{PublishedDataSets: cfg.PublishedDataSets, Connections: cfg.Connections, Enabled: cfg.Enabled}
-	s.pubsubTop().fill(out)
-	now := storedPubSub{digest: digestOf(out), version: ch.version}
-	if now.digest == s.ps.stored.digest && !ch.top {
-		// Components that are not persisted changed: the configuration of
-		// a restart is the one that was stored, and of that version.
-		now.version = s.ps.stored.version
+	top := s.pubsubTop()
+	top.fill(out)
+	// The version is that of the configuration, also of what is not persisted.
+	// Before Start the store keeps the last one that was shown.
+	now, version := pubsubStored{digest: s.ps.stored.digest}, s.ps.storedVersion
+	if s.hasPubSubVersions() {
+		now.digest, version = ch.digest, ch.version
 	}
-	out.ConfigurationVersion = now.version
+	now.mark = s.PubSub().GroupVersionMark()
+	out.ConfigurationVersion = version
+	out.ConfigurationProperties = append(slices.Clone(out.ConfigurationProperties), now.encode())
 	if err := s.cfg.pubsubStore.StorePubSubConfiguration(ch.Context, out, s.namespaceURIs()); err != nil {
 		s.cfg.logger.Warn("pubsub: storing the configuration failed", "error", err)
 		if errors.Is(err, ua.StatusBadConfigurationError) {
@@ -291,20 +310,8 @@ func (s *Server) storePubSubLocked(ch *PubSubChange) error {
 		}
 		return fmt.Errorf("%w: server: pubsub: store the configuration: %w", ua.StatusBadInternalError, err)
 	}
-	s.ps.stored = now
+	s.ps.initialized, s.ps.stored, s.ps.storedVersion = true, now, version
 	return nil
-}
-
-// storedPubSub is what the store of WithPubSubStore holds: the digest of the
-// configuration without its ConfigurationVersion, and that.
-type storedPubSub struct {
-	digest  [sha256.Size]byte
-	version uint32
-}
-
-func digestOf(cfg *ua.PubSubConfiguration2DataType) [sha256.Size]byte {
-	b, _ := ua.Encode(cfg) // the store tells what does not encode
-	return sha256.Sum256(b)
 }
 
 // persistedConfig returns the part of ch.After that is persisted: without
@@ -317,6 +324,10 @@ func (s *Server) persistedConfig(ch *PubSubChange) (*ua.PubSubConfigurationDataT
 	o := s.pubsubOwner()
 	skip := func(props []*ua.KeyValuePair, kind pubsub.ComponentKind, path ...string) bool {
 		return notPersisted(props) || o != nil && o.OwnsPubSubComponent(ch, kind, path)
+	}
+	limit := uint32(pubsub.LastGroupVersion)
+	if ch.undo || ch.Revert {
+		limit = math.MaxUint32
 	}
 	in := ch.After
 	out := &ua.PubSubConfigurationDataType{Enabled: in.Enabled}
@@ -345,7 +356,7 @@ func (s *Server) persistedConfig(ch *PubSubChange) (*ua.PubSubConfigurationDataT
 				}
 				writers = append(writers, w)
 			}
-			gg, err := s.persistedGroup(c.Name, g, writers)
+			gg, err := s.persistedGroup(c.Name, g, writers, limit)
 			if err != nil {
 				return nil, err
 			}

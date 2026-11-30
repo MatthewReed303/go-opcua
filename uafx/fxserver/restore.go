@@ -390,11 +390,10 @@ func (c *Connections) restoreOne(r *epRecord, comps map[string]*compRecord) (e *
 
 	// From here on the restore changes the server: undo rolls it back.
 	rt := c.srv.PubSub()
-	var added []pubsub.ComponentID
-	var enabled []pubsub.ComponentID
+	var added, enabled []string // paths
 	undo := func() {
 		for i := len(enabled) - 1; i >= 0; i-- {
-			if err := c.change(func(rt *pubsub.PubSub) error { return rt.Disable(enabled[i]) }); err != nil {
+			if _, err := c.undoAt(enabled[i], (*pubsub.PubSub).Disable); err != nil {
 				c.log.Warn("uafx: restore: undo: disable", "component", enabled[i], "error", err)
 			}
 		}
@@ -418,11 +417,11 @@ func (c *Connections) restoreOne(r *epRecord, comps map[string]*compRecord) (e *
 			}
 		}
 		for i := len(added) - 1; i >= 0; i-- {
-			id := added[i]
 			// What is not removed stays created by the endpoints, so
 			// that a later removal of what uses it removes it too.
-			if err := c.change(func(rt *pubsub.PubSub) error { return removeComponent(rt, id) }); err != nil {
-				c.log.Warn("uafx: restore: undo: remove", "component", id, "error", err)
+			id, err := c.undoAt(added[i], removeComponent)
+			if err != nil {
+				c.log.Warn("uafx: restore: undo: remove", "component", added[i], "error", err)
 				continue
 			}
 			c.mu.Lock()
@@ -448,7 +447,7 @@ func (c *Connections) restoreOne(r *epRecord, comps map[string]*compRecord) (e *
 			return 0, fmt.Errorf("the %v %s, which the endpoint did not create, is not configured", kind, strings.Join(cr.Path, "/"))
 		}
 		var cid pubsub.ComponentID
-		err := c.change(func(rt *pubsub.PubSub) error {
+		err := c.undo(func(rt *pubsub.PubSub) error {
 			var err error
 			cid, err = addComponent(rt, kind, parent, restoredConfig(cr))
 			return err
@@ -456,7 +455,7 @@ func (c *Connections) restoreOne(r *epRecord, comps map[string]*compRecord) (e *
 		if err != nil {
 			return 0, fmt.Errorf("the %v %s cannot be added: %w", kind, strings.Join(cr.Path, "/"), err)
 		}
-		added = append(added, cid)
+		added = append(added, componentPath(kind, cr.Path...))
 		if kind != pubsub.KindDataSetReader && kind != pubsub.KindDataSetWriter {
 			c.mu.Lock()
 			c.created[cid] = true
@@ -604,11 +603,11 @@ func (c *Connections) restoreOne(r *epRecord, comps map[string]*compRecord) (e *
 					return nil, true, err
 				}
 				if !info.Enabled {
-					if err := c.change(func(rt *pubsub.PubSub) error { return rt.Enable(id) }); err != nil {
+					if err := c.undo(func(rt *pubsub.PubSub) error { return rt.Enable(id) }); err != nil {
 						undo()
 						return nil, true, fmt.Errorf("the %v %s cannot be enabled: %w", info.Kind, info.Name, err)
 					}
-					enabled = append(enabled, id)
+					enabled = append(enabled, pathOf(rt, id))
 				}
 				id = info.Parent
 			}
@@ -786,10 +785,14 @@ func (c *Connections) RetryRestore(ctx context.Context, id string) error {
 	r := &epRecord{key: key, id: idn, body: body}
 	// The record's own reservations do not stand in its way.
 	delete(p.quar, id)
+	p.retrying = idn
 	comps := p.comps
 	p.mu.Unlock()
 	p.restoreVersions()
 	e, retry, err := c.restoreOne(r, comps)
+	p.mu.Lock()
+	p.retrying = nil
+	p.mu.Unlock()
 	if err != nil {
 		p.mu.Lock()
 		q.reason, q.retryable = err.Error(), retry
@@ -808,6 +811,8 @@ func (c *Connections) RetryRestore(ctx context.Context, id string) error {
 	cancel()
 	if o != fxstore.Committed {
 		p.quar[id] = q
+		// Of the state before it: the store may be settled meanwhile.
+		undo := p.undo(b)
 		p.mu.Unlock()
 		c.undoRestore(e)
 		p.mu.Lock()
@@ -815,8 +820,9 @@ func (c *Connections) RetryRestore(ctx context.Context, id string) error {
 			// The record goes back to quarantine once the outcome is
 			// known; until then the store is fenced.
 			rctx, cancel := context.WithTimeout(context.Background(), p.timeout)
-			p.requireLocked(rctx, p.undo(b), "uafx: RetryRestore: the outcome of the restored record is unknown; the store is fenced until it is settled", "record", id)
+			p.requireLocked(rctx, undo, "uafx: RetryRestore: the outcome of the restored record is unknown; the store is fenced until it is settled", "record", id)
 			cancel()
+			p.reload()
 		}
 		return fmt.Errorf("%w: the restored record was not committed: %w", ErrQuarantine, err)
 	}

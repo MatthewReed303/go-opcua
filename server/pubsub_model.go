@@ -231,6 +231,9 @@ func (s *Server) onPubSubEvent(ev pubsub.Event) {
 	if m == nil {
 		return
 	}
+	if ev.Type != pubsub.EventStateChanged || ev.OldState == ua.PubSubStateDisabled || ev.Component.State == ua.PubSubStateDisabled {
+		s.notePubSubSoon() // if it was not changed in the PubSub transaction
+	}
 	switch ev.Type {
 	case pubsub.EventAdded:
 		m.add(ev.Component)
@@ -833,6 +836,9 @@ func (m *pubsubModel) change(name string, f pubsubHandler) MethodHandler {
 	return m.method(name, func(ctx context.Context, obj *ua.NodeID, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
 		m.s.ps.txn.Lock()
 		defer m.s.ps.txn.Unlock()
+		if err := m.s.checkPubSubVersion(lastPubSubVersion); err != nil {
+			return nil, statusOf(err)
+		}
 		defer m.s.beginPubSubChange()()
 		h := m.s.pubsubHook()
 		before, ids := m.rt.Configuration(), m.s.restorerSnapshot(h)

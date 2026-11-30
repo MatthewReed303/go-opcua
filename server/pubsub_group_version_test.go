@@ -579,7 +579,7 @@ func TestGroupVersionRestoredInParts(t *testing.T) {
 		return err
 	}))
 	require.Equal(t, before, storedGroup(t, p))
-	require.Greater(t, p.storedVersion(t), version)
+	require.Equal(t, version, p.storedVersion(t), "that of what was published")
 	p = open()
 	require.NoError(t, p.srv.ChangePubSubConfiguration(add))
 	require.NoError(t, p.srv.Start(ctx))
@@ -625,17 +625,23 @@ func TestGroupVersionStoredAtStart(t *testing.T) {
 			g.DataSetWriters[1].DataSetWriterProperties = []*ua.KeyValuePair{{Key: &ua.QualifiedName{Name: "NotPersisted"}, Value: ua.MustVariant(true)}}
 			gvSetUp(t, p.srv, w.url, g)
 			w.wait(t, 10, 1, 2)
-			f.FailApply(storetest.FailNotCommitted, storetest.FailNotCommitted)
-			p = p.restart(t, f, nil)
-			w.quiet(t)
-			require.Equal(t, uint32(10), versionIn(p.stored(t)))
-			require.Equal(t, uint32(10), gvOf(t, p.rt), "the last one that was published")
+			require.NoError(t, p.srv.Close())
+			require.NoError(t, p.st.Close())
+			fault := storetest.FailNotCommitted
 			if crash {
-				f.FailApply()
-				p = p.restart(t, mem, nil)
+				fault = storetest.FailLost
 			}
-			require.Eventually(t, func() bool { return gvOf(t, p.rt) > 10 }, 20*time.Second, 5*time.Millisecond)
+			f.FailApply(fault)
+			p = newPSStore(t, f, nil)
+			require.ErrorIs(t, p.srv.Start(context.Background()), ua.StatusBadInternalError)
+			w.quiet(t)
+			require.Equal(t, uint32(10), gvOf(t, p.rt), "the last one that was published")
+			if !crash {
+				require.Equal(t, uint32(10), versionIn(p.stored(t)))
+			}
+			p = p.restart(t, mem, nil)
 			v := gvOf(t, p.rt)
+			require.Greater(t, v, uint32(10))
 			w.wait(t, v, 1)
 			require.Equal(t, v, versionIn(p.stored(t)))
 			w.oneLayout(t)
@@ -733,15 +739,30 @@ type gvStore struct {
 	cfg   *ua.PubSubConfiguration2DataType
 	fail  []error // of the next writes
 	tries atomic.Int32
-	// noLoad: the store cannot be loaded.
-	noLoad bool
+	// noLoad: the store cannot be loaded; keeps: it returns what was stored.
+	noLoad, keeps bool
 }
 
 func (s *gvStore) LoadPubSubConfiguration(context.Context, []string) (*ua.PubSubConfiguration2DataType, error) {
 	if s.noLoad {
 		return nil, storetest.ErrInjected
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keeps {
+		return s.cfg, nil
+	}
 	return nil, nil
+}
+
+// stored returns the configuration and its ConfigurationVersion.
+func (s *gvStore) stored() (*ua.PubSubConfigurationDataType, uint32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg == nil {
+		return nil, 0
+	}
+	return configuration1(s.cfg), s.cfg.ConfigurationVersion
 }
 
 func (s *gvStore) StorePubSubConfiguration(_ context.Context, cfg *ua.PubSubConfiguration2DataType, _ []string) error {
@@ -826,14 +847,18 @@ func TestGroupVersionUnknownOutcome(t *testing.T) {
 			st.mu.Lock()
 			require.Equal(t, uint32(10), versionIn(configuration1(st.cfg)))
 			st.mu.Unlock()
-			// A change of what does not publish is not settled at once.
-			st.failWith(unknown)
-			require.ErrorIs(t, srv.ChangePubSubConfiguration(func(rt *pubsub.PubSub) error {
-				_, err := rt.AddConnection(psConn("X", 9))
-				return err
-			}), server.ErrPubSubOutcomeUnknown)
-			require.Equal(t, int32(1), st.tries.Load())
-			w.resumes(t)
+			// A change of what does not publish is settled too.
+			for tries, fail := range map[int32][]error{2: {unknown}, 3: {unknown, errors.New("still")}} {
+				st.failWith(fail...)
+				require.ErrorIs(t, srv.ChangePubSubConfiguration(func(rt *pubsub.PubSub) error {
+					_, err := rt.AddConnection(psConn("X", 9))
+					return err
+				}), server.ErrPubSubOutcomeUnknown)
+				w.resumes(t)
+				require.Eventually(t, func() bool { return st.tries.Load() == tries }, 10*time.Second, 5*time.Millisecond)
+				cfg, _ := st.stored()
+				requireConfig(t, srv.PubSub().Configuration(), cfg)
+			}
 		})
 	}
 }

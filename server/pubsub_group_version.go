@@ -42,17 +42,18 @@ const (
 func (s *Server) beginPubSubChange() func() {
 	ps := &s.ps
 	c := s.PubSub().BeginChange()
-	ps.change = c
 	return func() {
 		ps.owed = slices.DeleteFunc(ps.owed, func(settled func() bool) bool { return settled() })
 		publish := !ps.unsettled && !ps.broken && len(ps.owed) == 0 && ps.holds == 0 && ps.reserved == nil
 		holds := c.Holds()
 		c.End(publish)
-		switch {
-		case publish || !holds:
-			ps.unsettled, ps.owed, ps.wait = false, nil, 0
-		case ps.unsettled || len(ps.owed) > 0:
+		if !holds {
+			ps.owed = nil // nothing waits for it
+		}
+		if ps.unsettled || ps.unnoted || len(ps.owed) > 0 || ps.settleSKS != nil {
 			s.settlePubSubLater()
+		} else {
+			ps.wait = 0
 		}
 	}
 }
@@ -143,9 +144,9 @@ func mapWriterGroups(cfg *ua.PubSubConfigurationDataType, f func(conn string, g 
 // with the persisted ones of its DataSetWriters. Without all of them it has
 // another layout after a restart than now: its GroupVersion is stored with the
 // layout it is of, and the restart gets a greater one (§6.3.1.1.2, Part 4
-// §7.43). Until the runtime starts, the GroupVersion a restored group has got is
+// §7.43), which there must be: the GroupVersion is below limit. Until the runtime starts, the GroupVersion a restored group has got is
 // not published, and it is stored with the one before.
-func (s *Server) persistedGroup(conn string, g *ua.WriterGroupDataType, writers []*ua.DataSetWriterDataType) (*ua.WriterGroupDataType, error) {
+func (s *Server) persistedGroup(conn string, g *ua.WriterGroupDataType, writers []*ua.DataSetWriterDataType, limit uint32) (*ua.WriterGroupDataType, error) {
 	gg := *g
 	if pubsub.StoredGroupLayout(g) != nil {
 		gg = *pubsub.WithGroupLayout(g, nil) // a property of the store
@@ -163,7 +164,7 @@ func (s *Server) persistedGroup(conn string, g *ua.WriterGroupDataType, writers 
 	if v == 0 || len(writers) == len(g.DataSetWriters) {
 		return &gg, nil
 	}
-	if v == math.MaxUint32 {
+	if v >= limit {
 		return nil, fmt.Errorf("the writer group %q of the connection %q without its DataSetWriters that are not persisted: %w", g.Name, conn, pubsub.ErrGroupVersionExhausted)
 	}
 	rt := s.PubSub()
@@ -173,24 +174,49 @@ func (s *Server) persistedGroup(conn string, g *ua.WriterGroupDataType, writers 
 	return pubsub.WithGroupLayout(&gg, layout), err
 }
 
-// publishRestored ends the restore when the runtime starts: the GroupVersions
-// of the restored WriterGroups that have another one than the store are stored
-// before they are published.
-func (s *Server) publishRestored(ctx context.Context) {
-	s.ps.txn.Lock()
-	defer s.ps.txn.Unlock()
-	reserved := s.ps.reserved
-	if reserved == nil {
-		return
+// publishRestored ends the restore before the runtime starts. What the store does
+// not hold of what the runtime then publishes is stored before: the
+// configuration of an empty store (Part 14 §9.1.2: "The latest configuration shall
+// be persisted"), and that of a restored one which is not the one it holds, with
+// another GroupVersion of a WriterGroup for instance, with a greater
+// ConfigurationVersion. The configuration is valid (storePubSubLocked, WithPubSub).
+// If it cannot be stored the runtime does not start: no one has seen it.
+func (s *Server) publishRestored(ctx context.Context) error {
+	ps := &s.ps
+	ps.txn.Lock()
+	defer ps.txn.Unlock()
+	if ps.started {
+		return nil
 	}
 	defer s.beginPubSubChange()()
-	s.ps.reserved = nil
-	for k, v := range storedVersions(s.PubSub().Configuration()) {
-		if r, ok := reserved[k]; ok && r.version != v.version {
-			s.settlePubSubLocked(ctx)
-			return
-		}
+	rt := s.PubSub()
+	rt.FillNamespaces() // they are part of what is stored
+	cfg := rt.Configuration()
+	digest := s.pubsubDigest(cfg, nil)
+	if s.cfg.pubsubStore == nil {
+		ps.started, ps.shown = true, digest
+		return nil
 	}
+	last := ps.storedVersion
+	if last == 0 || digest != ps.stored.digest {
+		version := max(versionTime(time.Now()), ps.version.Load())
+		switch {
+		case last == math.MaxUint32:
+			return fmt.Errorf("server: pubsub: the configuration is not the stored one: %w: %w", ErrPubSubVersionExhausted, ua.StatusBadConfigurationError)
+		case last != 0:
+			version = nextPubSubVersion(last)
+		}
+		reserved := ps.reserved
+		ps.reserved, ps.started = nil, true
+		if err := s.storePubSubLocked(&PubSubChange{Context: ctx, Before: cfg, After: cfg, undo: true, version: version, digest: digest}); err != nil {
+			ps.reserved, ps.started = reserved, false
+			return err
+		}
+		last = version
+	}
+	ps.reserved, ps.started, ps.unsettled = nil, true, false
+	s.setPubSubVersion(last, digest)
+	return nil
 }
 
 // undoPubSub brings the runtime back to the configuration cfg, the one what
@@ -204,20 +230,19 @@ func (s *Server) undoPubSub(what string, cfg *ua.PubSubConfigurationDataType) {
 }
 
 // settlePubSubLocked makes the configuration of the runtime the one the store
-// holds after a write with an unknown outcome, by writing it. Until that
-// succeeds the WriterGroups of the change, which the runtime undid, do not
-// publish: a restart could find the change in the store, with its
-// GroupVersion. The caller holds the PubSub transaction.
+// holds, by writing it (writePubSubLocked), after a change that the runtime undid
+// and the store may have: one that was not committed, or a write with an unknown
+// outcome. Until that succeeds the WriterGroups of the change do not publish: a
+// restart could find the change in the store, with its GroupVersion. The caller
+// holds the PubSub transaction.
 func (s *Server) settlePubSubLocked(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
-	cfg := s.PubSub().Configuration()
-	err := s.storePubSubLocked(&PubSubChange{Context: ctx, Before: cfg, After: cfg, version: s.ps.version.Load()})
-	s.ps.unsettled = err != nil
+	_ = s.writePubSubLocked(ctx) // logged, and tried again
 }
 
-// settlePubSubLater tries after a while to end what holds WriterGroups back,
-// again and again until it succeeds. The caller holds the PubSub transaction.
+// settlePubSubLater tries after a while to settle what is not, again and again
+// until it succeeds. The caller holds the PubSub transaction.
 func (s *Server) settlePubSubLater() {
 	ps := &s.ps
 	if ps.closed.Load() {
@@ -227,12 +252,17 @@ func (s *Server) settlePubSubLater() {
 	t := time.AfterFunc(ps.wait, func() {
 		ps.txn.Lock()
 		defer ps.txn.Unlock()
+		ps.background.Lock()
+		defer ps.background.Unlock()
 		if ps.closed.Load() {
 			return
 		}
 		defer s.beginPubSubChange()()
-		if ps.unsettled {
+		if ps.unsettled || ps.unnoted {
 			s.settlePubSubLocked(context.Background())
+		}
+		if ps.settleSKS != nil && ps.settleSKS() == nil {
+			ps.settleSKS = nil
 		}
 	})
 	if old := ps.settling.Swap(t); old != nil {

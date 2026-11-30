@@ -687,7 +687,8 @@ the store no longer has is gone with its reservations. A record
 whose identity still reads reserves its Name in its FunctionalEntity
 (`Bad_BrowseNameDuplicated`), its NodeIds and its WriterGroupIds and
 DataSetWriterIds (ReserveIds and CloseAndUpdate do not hand them out, on
-the whole server). A record whose identity does not read fences
+the whole server). `RetryRestore` of a record may add the components that it
+shares with another quarantined one. A record whose identity does not read fences
 EstablishConnections of its AC (the Method status `Bad_InvalidState`,
 Table 9; also while a write of the store is unresolved) and the PubSub id
 allocation of the server (`Bad_ResourceUnavailable`), and a key that is none of the records fences
@@ -887,7 +888,19 @@ Each component has one store that restores it:
   and the next change writes it).
 - A store write that fails fails the change of the call that needs it, as
   any change of the server's configuration (`Bad_InternalError`); what a
-  call adds is not written to the server's store while the call runs.
+  call adds is not written to the server's store while the call runs, only
+  that the configuration and its ConfigurationVersion changed.
+
+An EstablishConnections or CloseConnections that changes the PubSub configuration
+needs a ConfigurationVersion for each change and for its roll back (Part 14 §9.1.3.2).
+Where there are none the call changes nothing: its results are
+`Bad_ConfigurationError`, and the Connections that are there go on
+([pubsub.md](pubsub.md#the-pubsubconfiguration-file)). A GroupVersion that is not there
+fails the change that needs it, and the roll back has those kept for it. With `WithPubSubStore` the changes
+of the components of the endpoints write the ConfigurationVersion to the server's
+store too, so a write of it that fails rolls the call back. The GroupVersions of the
+WriterGroups of the endpoints are covered after their removal only with
+`WithPubSubStore`, which has the greatest one ever given out.
 
 The GroupVersion of a WriterGroup (Part 14 §6.3.1.1.2), with the layout it is of,
 is in the record of its component, or in the server's store if it is the
@@ -967,8 +980,11 @@ The JSON and XML encodings of package `ua` have the names of the NodeSets
 (Part 6 §5.3.5, §5.4.6): those of the fields from the `opcua` tags of the Go
 structs, those of the structures, the elements of an XML array, from
 `structs_gen.go`. Optional fields and unions have the EncodingMask and SwitchField
-of Part 6 §5.3.6, §5.3.7, §5.4.7 and §5.4.8 ([encodings.md](encodings.md)); a field
-of an abstract DataType is not decoded (LIMITATIONS.md).
+of Part 6 §5.3.6, §5.3.7, §5.4.7 and §5.4.8 ([encodings.md](encodings.md)). A field of
+an abstract DataType, or that allows subtypes (the option `subtypes` of the tag), is an
+ExtensionObject (§5.1.7, §5.1.8) whose TypeId is written with the NamespaceUri (`nsu=`,
+§5.1.12). The decoders read it with the URI or, with `ua.WithNamespaceArray`, the index;
+the structure itself, without a TypeId, only where the field has one concrete type.
 
 Package `ua` cannot register these structures: their encoding NodeIds
 depend on the namespace indexes of each server. `EncodeStructure` and
@@ -1394,10 +1410,15 @@ RemoveConnections run of a set tries again.
 
 - A SecurityGroup of the set needs a Name, a SecurityGroupId that is empty
   or the Name (OPC 10000-14 §6.2.12.2) and a KeyLifetime above 0
-  (`Bad_ConfigurationError`); one with RolePermissions, GroupProperties or
-  a SecurityGroupFolder is `Bad_NotSupported`: AddSecurityGroup (§8.5.2)
+  (`Bad_ConfigurationError`). With a LocalSKS its RolePermissions (who gets
+  the keys, next to the Authorizer, §8.3.2), GroupProperties and
+  SecurityGroupFolder (§6.2.12.2) are those of the group of the KeyService:
+  an internal SKS may "use any internal method" (Part 81 E.5). With a
+  RemoteSKS, and with a SecurityKeyServer that is no `SecurityGroupOptions`,
+  one that has any of them is `Bad_NotSupported`: AddSecurityGroup (§8.5.2)
   has no argument for the first two, and the folder needs the Methods of
-  §8.5.4.
+  §8.5.4. A group the KeyService has is taken if its RolePermissions and
+  GroupProperties are those of the set, or the set has none.
 - A RollbackOnError rollback and an establish that fails later keep the
   SecurityGroups: the next establish finds them, a RemoveConnections run
   removes them.
@@ -2480,8 +2501,8 @@ The test address space is `internal/testutil/fxtest`.
   What it cannot prove it reports and never closes; it does not take over
   an endpoint it did not record (no adoption of a lost record, Classify
   makes it Unresolved), and a set change is completed by Reconcile only.
-  It configures the SecurityKeyServer of a set without RolePermissions,
-  GroupProperties or a SecurityGroupFolder of a SecurityGroup and without a
+  It configures the SecurityKeyServer of a set, a remote one without RolePermissions,
+  GroupProperties or a SecurityGroupFolder of a SecurityGroup, and without a
   PushTargetFolder or PushTargetProperties of a PubSubKeyPushTarget
   ([The SecurityKeyServer of a set](#the-securitykeyserver-of-a-set)); a
   KeyService that is not persisted loses the groups at a restart of its

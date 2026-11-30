@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -50,13 +51,20 @@ type pubsubState struct {
 	version atomic.Uint32
 	// sks is the service of EnableSecurityKeyService, until it is closed.
 	sks atomic.Pointer[SecurityKeyService]
-	// restored: the configuration of WithPubSubStore was restored; under
-	// txn.
-	restored bool
-	// stored is what the store of WithPubSubStore holds; under txn.
-	stored storedPubSub
-	// change is the one in progress.
-	change *pubsub.Change
+	// restored: the configuration of WithPubSubStore was restored, initialized:
+	// the store holds one, started: the runtime starts with it (publishRestored);
+	// under txn.
+	restored, initialized, started bool
+	// stored is what the store of WithPubSubStore holds, with storedVersion as
+	// the ConfigurationVersion; under txn.
+	stored        pubsubStored
+	storedVersion uint32
+	// shown identifies the configuration that version is of, from the start on;
+	// unnoted: it is not that of the runtime, and could not be stored. Under txn.
+	// noting: there is one to be noticed.
+	shown   [sha256.Size]byte
+	unnoted bool
+	noting  atomic.Bool
 	// unsettled: the store may hold a configuration that the runtime undid.
 	// broken: a change could not be undone. Under txn, as owed and wait.
 	// settling settles later, wait after the last time, until the server is
@@ -65,13 +73,18 @@ type pubsubState struct {
 	// owed tell whether the durable records of a hook are settled.
 	owed []func() bool
 	wait time.Duration
+	// settleSKS settles the stores of the Security Key Service, nil if they are.
+	settleSKS func() error
 	// holds counts those of HoldPubSubConfiguration.
 	holds int
 	// reserved are the GroupVersions of the restored WriterGroups, until the
 	// runtime starts.
 	reserved map[[2]string]storedVersion
 	settling atomic.Pointer[time.Timer]
-	closed   atomic.Bool
+	// closed: nothing is written in the background any more, which holds
+	// background.
+	closed     atomic.Bool
+	background sync.Mutex
 
 	evMu   sync.Mutex
 	evSubs map[*pubsubEventSub]struct{}
@@ -133,7 +146,9 @@ func WithPubSubAuthorizer(a PubSubAuthorizer) Option {
 // server: a change made through them while a CloseAndUpdate (Part 14
 // §9.1.3.7.6) or [Server.UpdatePubSubConfiguration] runs can be lost to it,
 // or put back by it. Code that changes the configuration while clients may
-// update it makes the change through [Server.ChangePubSubConfiguration].
+// update it makes the change through [Server.ChangePubSubConfiguration]. The
+// server notices a change made through them soon after, and then gives the
+// configuration another ConfigurationVersion (§9.1.3.2).
 // Reading the runtime needs no transaction.
 func (s *Server) PubSub() *pubsub.PubSub {
 	if s.cfg.pubsub == nil {
@@ -182,7 +197,9 @@ func (s *Server) startPubSub(ctx context.Context) error {
 	if err := s.buildPubSubModel(); err != nil {
 		return err
 	}
-	s.publishRestored(ctx)
+	if err := s.publishRestored(ctx); err != nil {
+		return err
+	}
 	return rt.Start(ctx)
 }
 
@@ -190,7 +207,9 @@ func (s *Server) closePubSub() {
 	if s.cfg.pubsub == nil || s.ps.rt == nil {
 		return
 	}
+	s.ps.background.Lock() // what is in progress ends before
 	s.ps.closed.Store(true)
+	s.ps.background.Unlock()
 	if t := s.ps.settling.Load(); t != nil {
 		t.Stop()
 	}
@@ -361,25 +380,9 @@ func (s *Server) writeTarget(t *ua.FieldTargetDataType, dv *ua.DataValue) ua.Sta
 	}
 	cp := *dv
 	if t.WriteIndexRange != "" {
-		// As by the Write service: "Bad_IndexRangeInvalid is only used for
-		// invalid syntax of the NumericRange. All other invalid requests with
-		// a valid syntax shall result in Bad_IndexRangeNoData" (Part 4 §7.27).
-		if _, err := ua.ParseNumericRanges(t.WriteIndexRange); err != nil {
-			return ua.StatusBadIndexRangeInvalid
-		}
-		if attr != ua.AttributeIDValue {
-			return ua.StatusBadWriteNotSupported // Part 4 §5.11.4.2
-		}
-		cur := ns.Attribute(t.TargetNodeID, ua.AttributeIDValue)
-		switch {
-		case cur != nil && cur.Status == ua.StatusBadNodeIDUnknown:
-			return cur.Status
-		case cur == nil || cur.Value == nil || isBad(cur.Status):
-			return ua.StatusBadIndexRangeNoData
-		}
-		merged, sc := ua.MergeVariantWrite(cur.Value, t.WriteIndexRange, cp.Value)
-		if sc != ua.StatusOK {
-			return sc
+		merged, st := mergeRange(ns, t.TargetNodeID, attr, t.WriteIndexRange, cp.Value)
+		if st != ua.StatusOK {
+			return st
 		}
 		cp.Value = merged
 	}

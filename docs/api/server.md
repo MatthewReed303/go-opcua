@@ -163,7 +163,7 @@ ErrPubSubOutcomeUnknown is wrapped by an error of a [PubSubConfigurationStore](#
 var ErrPubSubVersionExhausted = errors.New("server: no ConfigurationVersion of the PubSub configuration is left")
 ```
 
-ErrPubSubVersionExhausted reports a change of the PubSub configuration whose ConfigurationVersion is the last one of the UInt32 VersionTime: there is no greater one (Part 4 §7.43). It comes with ua.StatusBadConfigurationError, and the change is not made.
+ErrPubSubVersionExhausted reports a change of the PubSub configuration that has no ConfigurationVersion: "the new value shall be greater than the previous value" (Part 4 §7.43), and the UInt32 VersionTime is at its end. The last 65536 are kept for changes that bring an earlier configuration back. It comes with ua.StatusBadConfigurationError, and nothing was changed.
 
 ## Functions
 
@@ -1568,6 +1568,19 @@ type EventHistoryDeleter interface {
 
 EventHistoryDeleter optionally supports HistoryUpdate DeleteEventDetails (Part 11 §6.9.7): it deletes the events with the EventIds, with one OperationResult per EventId (Bad\_NoData when no event has it).
 
+### type EventHistoryFields
+
+```go
+type EventHistoryFields interface {
+	// EventHistoryFields returns the fields stored of the events of eventType
+	// in the history of notifier, as the keys of HistoricalEvent.Fields; false
+	// for all that the filter selects.
+	EventHistoryFields(notifier, eventType *ua.NodeID) ([]string, bool)
+}
+```
+
+EventHistoryFields optionally tells which fields of the events of a type the provider stores, where it does not store every field that the HistoricalEventFilter of the notifier selects: "The HistoricalEventFilter Property can be used as a guideline for what Event fields the Historian is currently storing" (Part 11 §5.4.2). An UpdateEventDetails needs the Mandatory ones of them (Bad\_ArgumentsMissing), and the values of other fields are ignored (Good\_DataIgnored, §6.9.4.2). SourceNode and SourceName are needed only if the provider names them: §6.9.4.2 recommends them otherwise, whatever the filter selects.
+
 ### type EventHistoryOptions
 
 ```go
@@ -1626,8 +1639,8 @@ EventHistoryUpdater optionally supports HistoryUpdate UpdateEventDetails (Part 1
 Semantics, per event (OperationResults):
 
   - Insert: Bad\_EntryExists when an event with the EventId exists; else insert, Good\_EntryInserted
-  - Replace: Bad\_NoEntryExists when no event has the EventId; else replace the event, Good\_EntryReplaced
-  - Update: replace when an event has the EventId (Good\_EntryReplaced), else insert (Good\_EntryInserted)
+  - Replace: Bad\_NoEntryExists when no event has the EventId; else replace the fields given in the event, the others stay ("intended to replace fields in existing Event entries", §6.9.4.3), Good\_EntryReplaced
+  - Update: when an event has the EventId "the Event will be deleted and the new Event will be inserted (retaining the EventId)" (§6.9.4.4, Good\_EntryReplaced), else insert (Good\_EntryInserted)
 
 ### type EventMonitoredItem
 
@@ -4434,9 +4447,11 @@ Each needs an ApplicationUri, the ApplicationType Server (pull) or Client (push)
 func WithPubSubStore(st PubSubConfigurationStore) Option
 ```
 
-WithPubSubStore persists the PubSub configuration of [WithPubSub](#func-withpubsub) in st (OPC 10000-14 §9.1.2). Once st holds a configuration it is the configuration of the server: the server restores it before it builds the PubSub information model ([Server.BuildPubSubModel](#func-server-buildpubsubmodel) or Start, or the first [Server.ChangePubSubConfiguration](#func-server-changepubsubconfiguration) before them), in place of the configuration given to WithPubSub, which is the configuration of an empty store only. A store that cannot be loaded, or a configuration that is not valid, fails the restore: BuildPubSubModel and Start return the error and the server does not start (fail closed). Register the namespaces the configuration uses before.
+WithPubSubStore persists the PubSub configuration of [WithPubSub](#func-withpubsub) in st (OPC 10000-14 §9.1.2). Once st holds a configuration it is the configuration of the server: the server restores it before it builds the PubSub information model ([Server.BuildPubSubModel](#func-server-buildpubsubmodel) or Start, or the first [Server.ChangePubSubConfiguration](#func-server-changepubsubconfiguration) before them), in place of the configuration given to WithPubSub, which is the configuration of a store that never held one only. A store that cannot be loaded, or a configuration that is not valid, fails the restore: BuildPubSubModel and Start return the error, the server does not start (fail closed) and does not write the store. Register the namespaces the configuration uses before.
 
-Every change of the configuration made in the PubSub transaction is written in one call of st before the Method or function that made it returns; a write that fails undoes the change and fails it with Bad\_InternalError, Bad\_ConfigurationError for a NodeId the server has no namespace of. A change made on the runtime directly ([Server.PubSub](#func-server-pubsub)) is outside the transaction: it is written with the next change made in it, or by [Server.PersistPubSubConfiguration](#func-server-persistpubsubconfiguration).
+What the runtime publishes is stored before: Start stores the configuration given to WithPubSub in a store that never held one, and one that is not the stored one with a greater ConfigurationVersion. If that fails, Start returns the error and the server does not start; the next Start does it. An unchanged configuration is not written, and keeps its ConfigurationVersion and GroupVersions.
+
+Every change of the configuration made in the PubSub transaction is written in one call of st before the Method or function that made it returns; a write that fails undoes the change and fails it with Bad\_InternalError, Bad\_ConfigurationError for a NodeId the server has no namespace of. A change made on the runtime directly ([Server.PubSub](#func-server-pubsub)) is outside the transaction: it is written soon after, again and again if that fails, or by [Server.PersistPubSubConfiguration](#func-server-persistpubsubconfiguration), and has a ConfigurationVersion when it is. So are those of SecurityGroups and push targets, which are not in the store and have a ConfigurationVersion that is.
 
 A restored WriterGroup, ReaderGroup or DataSetReader with a SecurityMode above None gates its SecurityGroup in the runtime ([pubsub.PubSub.GateSecurityGroup](https://pkg.go.dev/github.com/otfabric/go-opcua/pubsub#PubSub.GateSecurityGroup)): it neither secures nor accepts messages under a key that may have been in use before the restart (Part 14 §7.2.3, §7.2.4.4.3).
 
@@ -4665,7 +4680,15 @@ type PubSubChange struct {
 	// applied: the change is a CloseAndUpdate, which updates the
 	// ConfigurationVersion also when it changed nothing.
 
+	// undo: the change is of UndoPubSubConfiguration.
+
 	// version is the ConfigurationVersion the change gives the configuration.
+
+	// digest identifies the configuration after, with the SecurityGroups and push
+	// targets that commit makes those of the server, sks if it does.
+
+	// commit makes the rest of the change after it was stored, all or nothing:
+	// an error undoes the change.
 
 	// owe takes what Unsettled is called with.
 
@@ -4750,7 +4773,8 @@ PubSubConfigurationRestorer is a [PubSubConfigurationHook](#type-pubsubconfigura
 type PubSubConfigurationStore interface {
 	// LoadPubSubConfiguration returns the stored configuration with its
 	// NodeIds in the namespaces of namespaces, the NamespaceArray of the
-	// server, or nil when the store holds no configuration. An error, a
+	// server, or nil when the store never held one: an empty configuration
+	// that was stored is not nil, and is restored as it is. An error, a
 	// NodeId in a namespace the server does not have included, fails the
 	// restore: the server does not start with a configuration other than
 	// the latest one. A store may return what it can load beside the error,
@@ -4768,13 +4792,17 @@ type PubSubConfigurationStore interface {
 	// configuration it held before, or refuse later writes until it does,
 	// so that a restarted server never starts with a change it did not
 	// apply. An error that wraps [ErrPubSubOutcomeUnknown] says that it may
-	// hold cfg: if the change is one of WriterGroups the server then stores
-	// the configuration before again, and these do not publish until it did.
+	// hold cfg: the server then stores the configuration before again, until
+	// that succeeds, and the WriterGroups of the change do not publish until it
+	// did. That of a change the Security Key Service refused after it was
+	// stored is stored again as well.
 	// cfg leaves out the components with 0:NotPersisted TRUE and
 	// those a [PubSubComponentOwner] keeps; the store does not keep it. It has
 	// the PublishedDataSets, the Connections, Enabled, the
 	// DefaultSecurityKeyServices, the ConfigurationProperties and the
-	// ConfigurationVersion.
+	// ConfigurationVersion. The ConfigurationProperties and the
+	// GroupProperties have properties of the server, with names that begin
+	// with "go-opcua." in namespace 0, which a store keeps as the others.
 	StorePubSubConfiguration(ctx context.Context, cfg *ua.PubSubConfiguration2DataType, namespaces []string) error
 }
 ```
@@ -5993,6 +6021,14 @@ func (s *Server) ChangePubSubConfigurationThen(fn func(rt *pubsub.PubSub) error,
 
 ChangePubSubConfigurationThen is [Server.ChangePubSubConfiguration](#func-server-changepubsubconfiguration) with then, which it calls with the runtime and the result in the same transaction once the change is complete: after the [PubSubConfigurationHook](#type-pubsubconfigurationhook), and, when the hook refused the change, after the runtime was reconciled back to the configuration before it. then sees the runtime as the change left it, before any other change of the configuration; it is not called when fn is not (no PubSub). Like fn, it must not call the functions and Methods that change the configuration.
 
+#### func (Server) CheckPubSubConfigurationChange
+
+```go
+func (s *Server) CheckPubSubConfigurationChange() error
+```
+
+CheckPubSubConfigurationChange reports whether the PubSub configuration can be changed, in several steps and back again, for a caller that must know before it begins: the error wraps ErrPubSubVersionExhausted and ua.StatusBadConfigurationError. It is ua.StatusBadNotSupported without PubSub.
+
 #### func (Server) Close
 
 ```go
@@ -6226,7 +6262,7 @@ ObserveRefusedCalls makes report learn of the calls [Server.AuditRefusedCalls](#
 func (s *Server) PersistPubSubConfiguration(ctx context.Context) error
 ```
 
-PersistPubSubConfiguration writes the PubSub configuration of the runtime to the store of [WithPubSubStore](#func-withpubsubstore) now, in the PubSub transaction: for changes made on the runtime directly ([Server.PubSub](#func-server-pubsub)), and for components a [PubSubComponentOwner](#type-pubsubcomponentowner) no longer keeps. It restores the store first when that has not happened yet. It does nothing without a store, and returns ua.StatusBadNotSupported without PubSub. An error changes nothing in the runtime: the store follows it with the next write.
+PersistPubSubConfiguration writes the PubSub configuration of the runtime to the store of [WithPubSubStore](#func-withpubsubstore) now, in the PubSub transaction: for changes made on the runtime directly ([Server.PubSub](#func-server-pubsub)), and for components a [PubSubComponentOwner](#type-pubsubcomponentowner) no longer keeps. It restores the store first when that has not happened yet. It does nothing without a store, and returns ua.StatusBadNotSupported without PubSub. An error changes nothing in the runtime: the store follows it with the next write, which the server tries for what it has not shown a ConfigurationVersion of.
 
 #### func (Server) Port
 
@@ -6244,7 +6280,7 @@ func (s *Server) PubSub() *pubsub.PubSub
 
 PubSub returns the PubSub runtime of the server, nil if the server was created without [WithPubSub](#func-withpubsub). Components added to it, before or after Start, appear in the information model.
 
-Calls on the runtime itself are outside the PubSub transaction of the server: a change made through them while a CloseAndUpdate (Part 14 §9.1.3.7.6) or [Server.UpdatePubSubConfiguration](#func-server-updatepubsubconfiguration) runs can be lost to it, or put back by it. Code that changes the configuration while clients may update it makes the change through [Server.ChangePubSubConfiguration](#func-server-changepubsubconfiguration). Reading the runtime needs no transaction.
+Calls on the runtime itself are outside the PubSub transaction of the server: a change made through them while a CloseAndUpdate (Part 14 §9.1.3.7.6) or [Server.UpdatePubSubConfiguration](#func-server-updatepubsubconfiguration) runs can be lost to it, or put back by it. Code that changes the configuration while clients may update it makes the change through [Server.ChangePubSubConfiguration](#func-server-changepubsubconfiguration). The server notices a change made through them soon after, and then gives the configuration another ConfigurationVersion (§9.1.3.2). Reading the runtime needs no transaction.
 
 #### func (Server) PubSubComponentID
 
@@ -6577,6 +6613,14 @@ func (s *Server) URLs() []string
 URLs returns opc endpoint that the server is listening on.
 
 The opc.tcp endpoints come first, then the opc.wss and the opc.https ones.
+
+#### func (Server) UndoPubSubConfiguration
+
+```go
+func (s *Server) UndoPubSubConfiguration(fn func(rt *pubsub.PubSub) error, then func(rt *pubsub.PubSub, err error)) error
+```
+
+UndoPubSubConfiguration is [Server.ChangePubSubConfigurationThen](#func-server-changepubsubconfigurationthen) for fn that undoes a change made before, whose caller failed later: it is made also when the ConfigurationVersions and GroupVersions of other changes are exhausted (ErrPubSubVersionExhausted, [pubsub.PubSub.BeginUndo](https://pkg.go.dev/github.com/otfabric/go-opcua/pubsub#PubSub.BeginUndo)).
 
 #### func (Server) UpdatePubSubConfiguration
 

@@ -67,8 +67,8 @@ behaviour you may notice, and the deviations of peers are in
   AutomationComponentLogs keep their records in memory, and with `LogOptions.Store` also
   durably, written after the call that made them (docs/uafx.md#logs); it lists no
   GlobalDiscoveryServers; it configures the SecurityKeyServer of a
-  set without RolePermissions, GroupProperties or a SecurityGroupFolder of a
-  SecurityGroup and without a PushTargetFolder or PushTargetProperties of a
+  set, a remote one without RolePermissions, GroupProperties or a SecurityGroupFolder of a
+  SecurityGroup (AddSecurityGroup has no argument for them, OPC 10000-14 §8.5.2), and without a PushTargetFolder or PushTargetProperties of a
   PubSubKeyPushTarget (docs/uafx.md#the-push-model-of-a-set), asks no GDS, resolves no AliasNames, generates no PubSub configuration
   from the flows, and cannot adapt subscribers to the PublisherId of a
   matched PubSubConnection on AutomationComponents with
@@ -113,9 +113,35 @@ behaviour you may notice, and the deviations of peers are in
   implements UAFX, so it is tested against go-opcua only (see [docs/uafx.md](docs/uafx.md#limits)).
 - Time-scheduled Ethernet (TSN) and AMQP over WebSockets.
 - The PubSubConfiguration file (Part 14 §9.1.3.7): CloseAndUpdate refuses
-  SubscribedDataSets (Bad_NotSupported). The ConfigurationVersion (§9.1.3.2, §9.1.3.7.6) does
-  not follow changes made on the runtime directly (`Server.PubSub()`) and the
-  Methods of the Security Key Service.
+  SubscribedDataSets (Bad_NotSupported). The ConfigurationVersion (§9.1.3.2, §6.2.12.4)
+  follows a change made directly on the runtime (`Server.PubSub()`), the `KeyService` or
+  the `KeyPusher` soon after it, when the store has it: a client may read the new
+  configuration with the version before, and a crash may lose the change. A
+  direct change is not refused when the versions are exhausted: it keeps the last one until
+  a restart, and the same is true of one that the store refuses as not valid, until it is. A
+  Method of the Security Key Service stands when the store of the PubSub configuration
+  cannot be written: the version follows when it can. SecurityGroups that an application
+  adds after `Start` give the configuration another version at each start. A change of
+  SecurityGroups or push targets by CloseAndUpdate is
+  written to the store of the PubSub configuration and then to those of the SKS
+  (`pubsub/sksstore`): a crash between the two leaves the first one only, and a write
+  of the SKS that fails is settled in the background, when a restart may still have
+  what was refused.
+- A server with `server.WithPubSub` and without `server.WithPubSubStore` is explicitly
+  non-persistent and does not meet "The latest configuration shall be persisted by the
+  OPC UA Server and shall be available after a restart" (Part 14 §9.1.2). Its
+  ConfigurationVersion and generated GroupVersions start with the current time and are
+  not known to be greater than those before a restart (Part 4 §7.43 asks for time
+  synchronization then). See the persistence section of
+  [docs/server-guide.md](docs/server-guide.md#pubsub-configuration-persistence).
+- A GroupVersion (Part 14 §6.3.1.1.2) is not given out for two layouts, across
+  restarts with `server.WithPubSubStore` only, and not for a version that is
+  configured for a group that was removed before a restart, one after
+  `pubsub.LastGroupVersion`, or a WriterGroup that takes the PublisherId and
+  WriterGroupId of another one removed before a restart. After a crash or an undo a
+  group may have a greater GroupVersion than its layout needs, which subscribers with
+  the one before do not take until they have it
+  ([docs/pubsub.md](docs/pubsub.md#distribution-and-fixed-layout)).
 - The KeyCredentials of brokers and of the SKS (`server.WithKeyCredentials`, Part 14
   §6.4.2.2, §6.2.5.4, Part 12 §8.6.5, v1.43.0) are those of the application, or with
   `server.WithManagedKeyCredentials` those of the push model of Part 12 §8.6, without
@@ -154,8 +180,7 @@ behaviour you may notice, and the deviations of peers are in
   readers; not the SecurityGroups and PubSubKeyPushTargets
   (`pubsub/sksstore` keeps those), their keys, and not the ID reservations of ReserveIds, which end with their
   session (§9.1.3.7.5). A change made on the runtime directly
-  (`Server.PubSub()`) is written with the next change made through the
-  server, or by `Server.PersistPubSubConfiguration`. A component another
+  (`Server.PubSub()`) is written soon after it. A component another
   mechanism adds below a component a UAFX EstablishConnections call created
   is persisted by neither store (docs/uafx.md). A restored secured group
   gates its SecurityGroup until a newer key is current, so a SecurityGroup
@@ -506,10 +531,9 @@ behaviour you may notice, and the deviations of peers are in
   Structure without a registered Go type in the PubSub configuration of a set
   (OPC 10000-81 §6.16.3.2), as it is not decoded.
 - UAFX structures in JSON and XML (`ua.EncodeJSON`, `ua.EncodeXML`): a field whose
-  DataType is abstract or that allows subtypes is written as the structure, without
-  the TypeId of an ExtensionObject (OPC 10000-6 §5.1.7), which depends on the
-  namespaces of the server; one of an abstract DataType is not decoded
-  (`ConnectionConfigurationSetConf`, `AutomationComponentConfigurationConf`).
+  DataType is abstract or that allows subtypes is decoded from a JSON or XML body
+  only, not from an ExtensionObject with a binary body or, in JSON, one in XML
+  (OPC 10000-6 §5.3.1.16, §5.4.2.16), and only as a structure of package `uafx`.
 - PubSub NamespaceIndexes (Part 14 §6.2.3.2.2) are mapped by URI with
   `pubsub.WithNamespaceArray`, in UADP messages where the DataSetMetaData has
   Namespaces. Those in the body of a Structure without a registered Go type are

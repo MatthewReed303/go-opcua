@@ -141,8 +141,8 @@ them (Part 4 §7.12, §7.32): for a failed service the `ServiceDiagnostics` of
 the header, for failed operations one `DiagnosticInfo` per operation in the
 `DiagnosticInfos` of the response (an empty array when every operation
 succeeded). The strings are in the `StringTable` of the header. A
-DiagnosticInfo carries what the mask asks for: the symbolic id of the status
-in `http://opcfoundation.org/UA/`, its description (locale `en`), as
+DiagnosticInfo carries what the mask asks for: the description of the status
+(locale `en`; a StatusCode has no SymbolicId, Part 4 §7.12), as
 AdditionalInfo the operation in terms of the request (NodeId and attribute,
 subscription or monitored item id, method and object), and for a failed
 method call the first failed input argument as inner status, with a
@@ -1792,6 +1792,34 @@ _ = s.EmitBaseEvent(pumpID, &server.BaseEvent{ /* ... */ })
   §5.4.2): its WhereClause selects the events stored, its SelectClauses the fields
   (EventId, EventType, SourceNode, Time and ReceiveTime always). Clients reading a field that is
   not stored get `Bad_NoData` for it. Without a filter whole events are stored.
+- A field of an `UpdateEventDetails` that the filter does not store or the EventType
+  does not declare is ignored: `Good_DataIgnored`, with the index and the name of the
+  field in the DiagnosticInfo of the event (Part 11 §6.9.4.2), as is a field of the
+  wrong type (`Bad_InvalidArgument`).
+- An Insert or Update needs the SelectClauses EventType, Time and every Mandatory
+  field of the EventTypes of its events and their supertypes, nested ones too, that is
+  configured to be stored (Part 11 §6.9.4.2, §6.9.4.4): those of the SelectClauses of
+  `EventHistoryOptions.Filter`, every field without a filter, and only those the
+  provider names where it implements `EventHistoryFields`. Else the result is
+  `Bad_ArgumentsMissing`, and nothing is written. EventId (generated) may be left out, as
+  may SourceNode and SourceName, which §6.9.4.2 recommends: a filter that selects them
+  tells that they are stored, "a guideline" (§5.4.2), and only a provider that names them
+  with `EventHistoryFields` makes them mandatory for storage. A Replace needs the EventId
+  and replaces the fields it gives (§6.9.4.3).
+- A null value of an Insert or Update is the suitable default of the field, of an optional
+  one too, where a clause gives one: the EventId is generated (Part 11 §6.9.4.2),
+  SourceNode is null ("not specific to a Node", Part 5 §6.4.2), SourceName the DisplayName
+  of the SourceNode, Message the BrowseName of the SourceNode or of the notifier (also
+  §6.4.2), ConditionName, BranchId and InputNode as Part 9 tells (§5.5.2, §5.8.2). Every
+  other field, also EventType, Time, ReceiveTime and Severity, has none, as one of the
+  server's own would mislead about an archived event: `Bad_InvalidArgument` with the field in the DiagnosticInfo (§6.9.4.2). A ReceiveTime
+  that is left out, where the filter does not select it, reads null.
+- A SourceNode that is not in the AddressSpace is `Bad_SourceNodeIdInvalid`, as is a type
+  (ObjectType, VariableType, ReferenceType, DataType) that is not the target of a
+  HasEventSource Reference, but for the events of an AuditEventType, whose SourceNode is
+  the Node that was changed. The References to event sources "are not required to be
+  present" (Part 3 §7.17), so every Object, View, Variable and Method is accepted. A null
+  NodeId is a null value.
 - Reads follow Part 11 §6.5.2: the time range and its direction, `NumValuesPerNode`
   counting the events the WhereClause passes, session-bound continuation points that
   resume after the last event returned (events added meanwhile appear in later pages,
@@ -2055,7 +2083,7 @@ st, err := pubsubstore.OpenDir(ctx, "/var/lib/myserver/pubsub", pubsubstore.Opti
 if err != nil { /* the directory, its lock, or records that do not decode */ }
 defer st.Close() // after srv.Close
 srv, err := server.New(
-    server.WithPubSub(initial), // the configuration of an empty store
+    server.WithPubSub(initial), // the configuration of a store that never held one
     server.WithPubSubStore(st),
     // ...
 )
@@ -2063,13 +2091,16 @@ srv, err := server.New(
 
 | | Behaviour |
 |---|---|
-| Restore | Once, in the PubSub transaction, before the first change, `BuildPubSubModel` or `Start`: the stored configuration replaces that of `WithPubSub`, which only an empty store keeps. A store that does not load, a configuration that is not valid, or a NodeId or QualifiedName in a namespace the server does not have (`pubsubstore.ErrNamespace`; the namespace indexes are mapped by URI, but those of a DataSetMetaData with namespaces of its own) fail them all until the restore succeeds; nothing runs on a partial configuration. The error names every PublishedDataSet and PubSubConnection with a namespace that is missing (`Bad_ConfigurationError`), and `LoadPubSubConfiguration` returns the others beside it. A configuration that is not valid is not corrupt: see [Before an upgrade](pubsub.md#before-an-upgrade) for how to correct it |
+| Restore | Once, in the PubSub transaction, before the first change, `BuildPubSubModel` or `Start`: the stored configuration replaces that of `WithPubSub`, which only a store that never held one keeps (`LoadPubSubConfiguration` returns nil). A configuration that was stored with nothing in it is a configuration: what was removed does not come back. A store that does not load, a configuration that is not valid, or a NodeId or QualifiedName in a namespace the server does not have (`pubsubstore.ErrNamespace`; the namespace indexes are mapped by URI, but those of a DataSetMetaData with namespaces of its own) fail them all until the restore succeeds; nothing runs on a partial configuration. The error names every PublishedDataSet and PubSubConnection with a namespace that is missing (`Bad_ConfigurationError`), and `LoadPubSubConfiguration` returns the others beside it. A configuration that is not valid is not corrupt: see [Before an upgrade](pubsub.md#before-an-upgrade) for how to correct it |
+| First start | `Start` stores the initial configuration, with its ConfigurationVersion and GroupVersions, before it activates the runtime. If that fails, `Start` returns the error and the server does not start (§9.1.2: what communicates is what a restart has); nothing was published, and the next `Start` tries it again. So does a configuration that is not the stored one when the server starts, as with components a `PubSubComponentOwner` restored; an unchanged one is not written. A store that does not load, or holds records that do not decode, is never written over: the error is that of the restore, until an operator repairs the store |
 | What is written | Each change, in the transaction, after the `PubSubConfigurationHook` accepted it: the configuration Methods (§9.1.3, Enable and Disable of PublishSubscribe and of each component included), CloseAndUpdate of the PubSubConfiguration file (§9.1.3.7.6), `UpdatePubSubConfiguration` and `Revert`, `ChangePubSubConfiguration` and `ChangePubSubConfigurationThen`. One `fxstore.Domain.Apply` of the records that change, the PublishSubscribe Enabled and one record per PublishedDataSet and PubSubConnection with its groups, writers and readers, and one of the DefaultSecurityKeyServices, ConfigurationProperties and ConfigurationVersion |
-| A write that fails | The runtime goes back to the configuration before the change and the change fails with `Bad_InternalError` (none of the result codes of §9.1.3 is for a store failure), or with `Bad_ConfigurationError` if the configuration has a NodeId with a namespace index the server does not have, which no restart could map; a hook sees the undo as a Revert. A write with an unknown outcome (an error that wraps `ErrPubSubOutcomeUnknown`) fences the store: `Store.Settle`, or the next change, finds what landed and writes the configuration the server has back, so a restart never brings a change the server did not apply. If the change is one of WriterGroups, the server does that at once and, while it fails, in the background (after a second, then up to every 30 s), and these WriterGroups do not publish before it did |
-| GroupVersion | The GroupVersion of each WriterGroup, in the same write as the layout it is of (§6.3.1.1.2): a restart has the stored layout with the stored GroupVersion, and publishes nothing with a version the store does not have. A WriterGroup with a DataSetWriter that is not written is stored with its GroupVersion and the layout it is of (`Bad_ConfigurationError` for the last value of the UInt32, as the restart could need a greater one). Restored WriterGroups publish when the server starts: an application or a `PubSubComponentOwner` that has brought the rest of their DataSetWriters back before gets that GroupVersion; another layout gets a greater one, which is stored first, and if that fails the groups wait until it succeeds. Until the start the store keeps the GroupVersion that was published last ([pubsub.md](pubsub.md#distribution-and-fixed-layout)) |
+| A write that fails | The runtime goes back to the configuration before the change and the change fails with `Bad_InternalError` (none of the result codes of §9.1.3 is for a store failure), or with `Bad_ConfigurationError` if the configuration has a NodeId with a namespace index the server does not have, which no restart could map; a hook sees the undo as a Revert. A write with an unknown outcome (an error that wraps `ErrPubSubOutcomeUnknown`) fences the store: `Store.Settle`, or the next change, finds what landed and writes the configuration the server has back, so a restart never brings a change the server did not apply. The server does that at once and, while it fails, in the background (after a second, then up to every 30 s), and the WriterGroups of the change do not publish before it did |
+| GroupVersion | The GroupVersion of each WriterGroup, in the same write as the layout it is of (§6.3.1.1.2): a restart has the stored layout with the stored GroupVersion, and publishes nothing with a version the store does not have. A WriterGroup with a DataSetWriter that is not written is stored with its GroupVersion and the layout it is of (`Bad_ConfigurationError` at `pubsub.LastGroupVersion`, as the restart could need a greater one). Restored WriterGroups publish when the server starts: an application or a `PubSubComponentOwner` that has brought the rest of their DataSetWriters back before gets that GroupVersion; another layout gets a greater one, which is stored first, or `Start` fails. The store also has the greatest GroupVersion ever given out, which those of WriterGroups it does not have exceed: one that was removed and is added again after a restart has a greater one. Until the start the store keeps the GroupVersion that was published last ([pubsub.md](pubsub.md#distribution-and-fixed-layout)) |
+| ConfigurationVersion | In the same write as the configuration it is of, with the digest of the whole one, in a ConfigurationProperty of the store that the server does not show (`go-opcua.PubSubState` in namespace 0). An ordinary restart has the exact version; a start with another configuration, without the components that have NotPersisted TRUE for example, a greater one, stored first. Versions are not given out twice: a change that has none, or none for its undo, is refused before it is made ([pubsub.md](pubsub.md#the-pubsubconfiguration-file)) |
+| SecurityGroups and push targets | The SKS keeps them in its own stores (`pubsub/sksstore`), after this one is written. If that fails the runtime and this store have the original configuration and version again, see "One operation" of [pubsub.md](pubsub.md#securitygroups-and-push-targets). A crash between the two leaves the new PubSub configuration with the SecurityGroups as they were |
 | Not written | A component with 0:NotPersisted TRUE (§6.2.2 Table 4: the Boolean in namespace 0 in its ConnectionProperties, GroupProperties, DataSetWriterProperties or DataSetReaderProperties), with what is below it, and a DataSetWriter of a PublishedDataSet that is not written. A configuration that is not valid without them (an Action WriterGroup with a PublishingInterval of 0 whose writers are all NotPersisted) is refused with `Bad_ConfigurationError` |
 | Owned elsewhere | The components a `server.PubSubComponentOwner` keeps (`Server.SetPubSubComponentOwner`). `uafx/fxserver.EnableConnections` registers the `Connections`: the components EstablishConnections creates are theirs (restored from `ConnectionOptions.Store` with a persistent ConnectionEndpoint, gone with a non-persistent one) ([uafx.md](uafx.md#persistence)) |
-| Changes on the runtime | `Server.PubSub()` changes outside the transaction; the next change in it writes them, or `Server.PersistPubSubConfiguration` |
+| Changes on the runtime | `Server.PubSub()` changes outside the transaction: the server notices them soon after and writes them with a new ConfigurationVersion, in the background until that succeeds, and with the next change or `Server.PersistPubSubConfiguration` at once. The same is true of the SecurityGroups and push targets of the Security Key Service, of which this store has the version only ([pubsub.md](pubsub.md#the-pubsubconfiguration-file)). A server that is closed writes nothing any more |
 | Security | Secured WriterGroups, ReaderGroups and DataSetReaders of a restored configuration gate their SecurityGroup until a key newer than the restart is current ([security.md](security.md#pubsub-configuration-store)) |
 
 `pubsubstore.Open` takes any `fxstore.Store` (a database, an encrypting

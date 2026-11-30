@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -104,14 +105,31 @@ func (h *SecurityKeyService) newUpdate(authorize func(pubsubsec.Operation, strin
 	return x
 }
 
+// pusher is the KeyPusher of the service, nil for none.
+func (x *sksUpdate) pusher() *pubsubsec.KeyPusher {
+	if x.h.push != nil {
+		return x.h.push.p
+	}
+	return nil
+}
+
+// content is the one of the server after commit.
+func (x *sksUpdate) content() *sksContent {
+	return &sksContent{groups: shownGroups(slices.Collect(maps.Values(x.groups))), targets: shownTargets(slices.Collect(maps.Values(x.targets)))}
+}
+
+// check reports whether commit can make the operations staged, which it does
+// not.
+func (x *sksUpdate) check() error { return x.h.ks.CheckUpdate(x.pusher(), x.u) }
+
 // commit makes the operations staged; undo makes them undone.
 func (x *sksUpdate) commit() (undo func() error, err error) {
-	var p *pubsubsec.KeyPusher
-	if x.h.push != nil {
-		p = x.h.push.p
-	}
-	return x.h.ks.UpdateConfiguration(p, x.u)
+	return x.h.ks.UpdateConfiguration(x.pusher(), x.u)
 }
+
+// settle writes the SecurityGroups and push targets again after a commit, or the
+// undo of one, that failed and may be in a store.
+func (x *sksUpdate) settle() error { return x.h.ks.SettleUpdate(x.pusher()) }
 
 // all is the first of the StatusCodes that is not Good.
 func all(checks ...func() ua.StatusCode) ua.StatusCode {
@@ -414,8 +432,11 @@ func (h *SecurityKeyService) nodeOf(kind int, name string) (*ua.NodeID, bool) {
 // securityGroups returns the SecurityGroups as the configuration file has
 // them: without keys.
 func (h *SecurityKeyService) securityGroups() []*ua.SecurityGroupDataType {
-	var out []*ua.SecurityGroupDataType
-	for _, g := range h.ks.SecurityGroups() {
+	return shownGroups(h.ks.SecurityGroups())
+}
+
+func shownGroups(groups []pubsubsec.SecurityGroupConfig) (out []*ua.SecurityGroupDataType) {
+	for _, g := range groups {
 		out = append(out, &ua.SecurityGroupDataType{
 			Name:                g.SecurityGroupID,
 			SecurityGroupFolder: g.SecurityGroupFolder,
@@ -436,8 +457,15 @@ func (h *SecurityKeyService) pushTargets() []*ua.PubSubKeyPushTargetDataType {
 	if h.push == nil {
 		return nil
 	}
-	var out []*ua.PubSubKeyPushTargetDataType
+	var ts []pubsubsec.StoredTarget
 	for _, t := range h.push.p.PushTargets() {
+		ts = append(ts, pubsubsec.StoredTarget{PushTarget: t.PushTarget, SecurityGroups: t.SecurityGroups})
+	}
+	return shownTargets(ts)
+}
+
+func shownTargets(targets []pubsubsec.StoredTarget) (out []*ua.PubSubKeyPushTargetDataType) {
+	for _, t := range targets {
 		out = append(out, &ua.PubSubKeyPushTargetDataType{
 			ApplicationURI:    t.ApplicationURI,
 			PushTargetFolder:  t.Folder,
@@ -477,7 +505,8 @@ func keptProperties(in, have []*ua.KeyValuePair) []*ua.KeyValuePair {
 }
 
 // touchConfigFile notes that the content of the PubSubConfiguration file
-// changed, other than by CloseAndUpdate.
+// changed, other than by CloseAndUpdate, as with SecurityGroups or push targets
+// maybe.
 func (s *Server) touchConfigFile() {
 	s.ps.mu.Lock()
 	m := s.ps.model
@@ -487,6 +516,18 @@ func (s *Server) touchConfigFile() {
 	}
 	m.file.modified.Store(time.Now().UnixNano())
 	go m.file.changed()
+}
+
+// checkVersion reports whether there is a ConfigurationVersion for a change of the
+// SecurityGroups or push targets, which the PubSubConfiguration file has.
+func (h *SecurityKeyService) checkVersion() ua.StatusCode {
+	s := h.srv
+	if s.PubSub() == nil {
+		return ua.StatusOK
+	}
+	s.ps.txn.Lock()
+	defer s.ps.txn.Unlock()
+	return statusOf(s.checkPubSubVersion(lastPubSubVersion))
 }
 
 // revertError is the error of the undo of an update of the SKS.
