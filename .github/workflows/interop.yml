@@ -32,7 +32,7 @@ jobs:
       # opcua-interop release the suite and interop/coverage.json are written
       # against (interopVersion in interop/harness_test.go). Keep in step
       # with the image digests below.
-      OPCUA_INTEROP_REF: v0.20.0
+      OPCUA_INTEROP_REF: v0.22.1
 
     steps:
       - uses: actions/checkout@v7
@@ -69,18 +69,18 @@ jobs:
 
       - name: Run interop matrix
         env:
-          # Digest-pinned opcua-interop v0.20.0 multi-arch indexes, the same as
+          # Digest-pinned opcua-interop v0.22.1 multi-arch indexes, the same as
           # the harness defaults:
-          # https://github.com/otfabric/opcua-interop/releases/tag/v0.20.0
-          # Release run: https://github.com/otfabric/opcua-interop/actions/runs/40237547159
+          # https://github.com/otfabric/opcua-interop/releases/tag/v0.22.1
+          # Release run: https://github.com/otfabric/opcua-interop/actions/runs/46469983162
           # Set the *_IMAGE variables in the env to test local builds.
-          OPEN62541_IMAGE: ghcr.io/otfabric/opcua-interop-open62541@sha256:84a05cb272e3ebb0dda64474c4f85737f6d6851187f894cd5b9b4a617ad36967
-          MILO_IMAGE: ghcr.io/otfabric/opcua-interop-milo@sha256:18429219cf26f8d2ac096c3cfe1d38e3a4d3a4efe9a6a220e3e5fcaeea148665
-          ASYNC_OPCUA_IMAGE: ghcr.io/otfabric/opcua-interop-async-opcua@sha256:0d1a0f88170a58843967d56977af53e560a66c98ad205f9e498fd4c556c3bdfd
-          DOTNET_IMAGE: ghcr.io/otfabric/opcua-interop-dotnet@sha256:08b769572dd513122b9ce9c9093203ae346802f42cdd83478439d2c0911e5b48
-          NODE_OPCUA_IMAGE: ghcr.io/otfabric/opcua-interop-node-opcua@sha256:f3922c3681fb8ac9052e12b489762c551cf19b51fa4b03d2c64dc0fa1dccf9fc
-          ASYNCUA_IMAGE: ghcr.io/otfabric/opcua-interop-asyncua@sha256:840d7aa0f5a4ad5624243fa6d75e05b10f87e981b0087436536e273791226b0d
-          DOTNET_GDS_IMAGE: ghcr.io/otfabric/opcua-interop-dotnet-gds@sha256:e7d43c97ec301faeddbe4d55e20e8c0afe0f5e4de15f521d6e2fbc173a8bff54
+          OPEN62541_IMAGE: ghcr.io/otfabric/opcua-interop-open62541@sha256:443050ba66e5066c5521a39f80e8984887e9ab636d36876b8d232322b40f7599
+          MILO_IMAGE: ghcr.io/otfabric/opcua-interop-milo@sha256:34793dc2dcf5388ab822a37b59b74a5023c62d8db7debbc1e70d4eac112b2755
+          ASYNC_OPCUA_IMAGE: ghcr.io/otfabric/opcua-interop-async-opcua@sha256:e59119bffe95f23107e3ad2c937a96e8647e1ab2bedd6a1b33dc17447522631c
+          DOTNET_IMAGE: ghcr.io/otfabric/opcua-interop-dotnet@sha256:a21c0b76fb57b48d2c7c21820efc6e646fb05f3e443dee698bc158b9c54f66a6
+          NODE_OPCUA_IMAGE: ghcr.io/otfabric/opcua-interop-node-opcua@sha256:f22b94ca12cbdf20de6fe234d60d3df3c4ed165233551dd08acd3fabcdd8f8ed
+          ASYNCUA_IMAGE: ghcr.io/otfabric/opcua-interop-asyncua@sha256:120a9d19d5ce2ad11e213071e65ad2ff4c0f6d3c629d9bf727f971fa6aba9b4d
+          DOTNET_GDS_IMAGE: ghcr.io/otfabric/opcua-interop-dotnet-gds@sha256:e5674dbf4f5476163dfefd2617ca019f92006fcfdaf338170f6b2c335062e9fd
           OPCUA_INTEROP_REQUIRE_CAPABILITIES: "1"
         run: |
           # Pull the adapter images once, up front, instead of inside the
@@ -136,8 +136,8 @@ jobs:
       - name: Run the Ethernet tests as root
         working-directory: interop
         env:
-          # Same digest as the shards (opcua-interop v0.20.0).
-          OPEN62541_IMAGE: ghcr.io/otfabric/opcua-interop-open62541@sha256:84a05cb272e3ebb0dda64474c4f85737f6d6851187f894cd5b9b4a617ad36967
+          # Same digest as the shards (opcua-interop v0.22.1).
+          OPEN62541_IMAGE: ghcr.io/otfabric/opcua-interop-open62541@sha256:443050ba66e5066c5521a39f80e8984887e9ab636d36876b8d232322b40f7599
           OPCUA_INTEROP_REQUIRE_CAPABILITIES: "1"
           GO_OPCUA_ETH_REQUIRE: "1"
         run: |

@@ -10,8 +10,8 @@ ledger row says `unsupported` with the same reason.
 Versions: the entries were checked against go-opcua v1.31.0 (2026-11-12; the
 interop suite last passed on main on 2026-11-07, after v1.31.0) and open62541
 1.5.10, Eclipse Milo 1.1.8, async-opcua 0.19.0, UA-.NETStandard 2.0.2,
-node-opcua 2.187.32 and opcua-asyncio (`asyncua`) 2.1.0, as packaged by
-opcua-interop v0.20.0, and have not been checked again since, except: v1.42.0
+node-opcua 2.189.0 and opcua-asyncio (`asyncua`) 2.1.0, as packaged by
+opcua-interop v0.22.1, and have not been checked again since, except: v1.42.0
 (checked 2026-11-27) removed the entries on triggering links, which a
 recreated subscription now gets back, and on raw history deletes, which now
 exclude the end time as a raw read does.
@@ -82,6 +82,7 @@ on the side of the application that talks to the peer.
 ### UA-.NETStandard 2.0.2
 
 - The client refuses to send a UserName token over SecurityPolicy None: offer username on a secured endpoint or with a token policy that has its own SecurityPolicyUri.
+- The client of an https-uajson endpoint sends the CreateSession in JSON and the rest of the session in binary when the server offers https-uabinary at the same URL before it, as go-opcua does: it takes over the TransportProfileUri of the first endpoint with the scheme, port, policy and mode. go-opcua serves both, so the session works. wss-uajson is not affected.
 - The end time of a raw HistoryRead is exclusive, and releasing a continuation point answers with a null HistoryData.
 - Historical events: DeleteEventDetails answers an unknown EventId with `Bad_NoEntryExists`, as go-opcua does, a deleted one with `Good`; when every operation of a HistoryUpdate fails, the node status is that Bad status (go-opcua: `Bad_NoData`, Part 11 §6.9.7.2). The WhereClause is applied after a page was cut at NumValuesPerNode, so a filtered page can hold fewer events and still carry a continuation point; an `And` element after its operands is `Bad_EventFilterInvalid` (put the `And` first, as Part 4 §7.7.1 does). Insert and update need EventType and Time among the SelectClauses, replace needs EventId (`Bad_ArgumentsMissing`).
 - The XmlDecoder reads namespace-qualified elements only: do not use `ua.WithoutXMLNamespace` with .NET peers.
@@ -101,7 +102,7 @@ The Global Discovery Server and GDS client (Opc.Ua.Gds.Server / .Gds.Client 2.0.
 - UnregisterApplication revokes the application's certificates, and CheckRevocationStatus reads the GDS CRL (`Bad_CertificateRevoked`). The ECC CA's CRL is well formed (1.5.378 named sha256WithRSAEncryption inside the TBSCertList).
 - The client reads a TrustList with the MethodIds of FileType (Part 4 §5.12.2.2), which the go-opcua server resolves since v1.22.0.
 
-### node-opcua 2.187.32
+### node-opcua 2.189.0
 
 - After a SecureChannel renewal the server answers a request under the token the request used. The go-opcua client copes; open62541's client stalls.
 - A Read with an IndexRange on a scalar returns `Good` (want `BadIndexRangeNoData`).
