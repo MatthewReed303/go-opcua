@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-opcua/id"
+	"github.com/otfabric/go-opcua/internal/channelsec"
 	"github.com/otfabric/go-opcua/server/attrs"
 	"github.com/otfabric/go-opcua/ua"
 	"github.com/otfabric/go-opcua/uasc"
@@ -467,34 +468,39 @@ func (s *AttributeService) readEventHistory(ctx context.Context, sc *uasc.Secure
 	stored := storedFields(s.srv.storageFilter(nodeID, n))
 	where := d.Filter.WhereClause
 	match := func(e *HistoricalEvent) bool {
-		if where != nil && len(where.Elements) > 0 && !s.srv.evalEventFilter(e, where) {
+		if where != nil && len(where.Elements) > 0 && !s.srv.evalEventFilter(s.srv.seenBy(ctx, sess, e, s.srv.auditValuesOf(e)), where) {
 			return false
 		}
-		return s.srv.mayReadEvent(ctx, sess, e.EventType(), e.sourceNode())
+		return s.srv.mayReadEvent(ctx, s.srv.requestSecurity(sess, sc), sess, e.EventType(), e.sourceNode())
 	}
 	events, cp, st := p.ReadEvents(nodeID, d.StartTime, d.EndTime, d.NumValuesPerNode, match, continuationPoint)
 	if isBad(st) {
 		return &ua.HistoryReadResult{StatusCode: st}
 	}
+	lists := s.srv.eventFieldLists(events, d.Filter.SelectClauses, stored, func(e eventView, x *auditValues) eventView {
+		return s.srv.seenBy(ctx, sess, e, x)
+	})
 	return &ua.HistoryReadResult{
 		StatusCode:        st,
 		ContinuationPoint: cp,
-		HistoryData:       ua.NewExtensionObject(&ua.HistoryEvent{Events: s.srv.eventFieldLists(events, d.Filter.SelectClauses, stored)}),
+		HistoryData:       ua.NewExtensionObject(&ua.HistoryEvent{Events: lists}),
 	}
 }
 
-// eventFieldLists returns the fields of the SelectClauses of events; one the
-// history does not store (stored) is Bad_NoData.
-func (s *Server) eventFieldLists(events []*HistoricalEvent, clauses []*ua.SimpleAttributeOperand, stored map[string]bool) []*ua.HistoryEventFieldList {
+// eventFieldLists returns the fields of the SelectClauses of events, as seen returns
+// them for their auditValues; one the history does not store (stored) is
+// Bad_NoData.
+func (s *Server) eventFieldLists(events []*HistoricalEvent, clauses []*ua.SimpleAttributeOperand, stored map[string]bool, seen func(eventView, *auditValues) eventView) []*ua.HistoryEventFieldList {
 	out := make([]*ua.HistoryEventFieldList, len(events))
 	for i, e := range events {
+		view := seen(e, s.auditValuesOf(e))
 		fields := make([]*ua.Variant, len(clauses))
 		for j, c := range clauses {
 			if stored != nil && c != nil && !stored[clauseKey(c)] {
 				fields[j] = ua.MustVariant(ua.StatusBadNoData)
 				continue
 			}
-			fields[j] = s.selectField(e, c)
+			fields[j] = s.selectField(view, c)
 		}
 		out[i] = &ua.HistoryEventFieldList{EventFields: fields}
 	}
@@ -505,16 +511,8 @@ func (s *Server) eventFieldLists(events []*HistoricalEvent, clauses []*ua.Simple
 // sourceNode (nil: of no Node) from the history: those that it may receive
 // live (mayReceive): "A Client only receives an Event if this bit is set" on the
 // Nodes of both (Part 3 §8.55).
-func (s *Server) mayReadEvent(ctx context.Context, sess *session, eventType, sourceNode *ua.NodeID) bool {
-	if eac, ok := s.cfg.accessController.(EventAccessController); ok && eventType != nil && s.isSubtypeOf(eventType, ua.NewNumericNodeID(0, id.AuditEventType)) {
-		if sess == nil || eac.CheckReceiveEvents(ctx, sess.handle(), eventType) != ua.StatusOK {
-			return false
-		}
-	}
-	if esac, ok := s.cfg.accessController.(EventSourceAccessController); ok {
-		return sess != nil && esac.CheckReceiveEventsFrom(ctx, sess.handle(), eventType, sourceNode) == ua.StatusOK
-	}
-	return true
+func (s *Server) mayReadEvent(ctx context.Context, ch channelsec.Security, sess *session, eventType, sourceNode *ua.NodeID) bool {
+	return s.mayReceiveEvent(ctx, sess, ch, eventType, sourceNode, false)
 }
 
 // updateEventHistory serves UpdateEventDetails (Part 11 §6.9.4).
@@ -643,7 +641,11 @@ func (s *Server) oldEvents(h HistoryProvider, d *ua.UpdateEventDetails, stored m
 	if !ok {
 		return nil
 	}
-	return s.eventFieldLists(old, d.Filter.SelectClauses, stored)
+	return s.eventFieldLists(old, d.Filter.SelectClauses, stored, func(e eventView, x *auditValues) eventView {
+		// Who gets them may read this history, not the node whose values an
+		// event in it has.
+		return x.redact(e)
+	})
 }
 
 // eventsByID returns the events of the history of node whose EventId has

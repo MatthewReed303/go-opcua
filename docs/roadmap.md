@@ -1,7 +1,6 @@
 # go-opcua roadmap
 
-Status of 27 November 2026, checked against main at 140a14d (v1.41.0). It
-orders the work that makes the client, the server, PubSub and UAFX equally
+Status of 30 November 2026, with the draft v1.43.0. It orders the work that makes the client, the server, PubSub and UAFX equally
 complete, with the contracts generated from the OPC Foundation models. Each
 item lands as its own PR and release; a phase is done when every item meets
 the definition below.
@@ -215,7 +214,7 @@ the Role Methods AddIdentity to RemoveEndpoint (§4.4.5 to §4.4.10) and the
 Properties of the roles (§4.4.1), with the roles granted at ActivateSession
 next to those of the RoleMapper and re-evaluated for the active sessions on
 every change; the client package `rolemgmt`; see docs/server-guide.md and
-docs/client-guide.md. Not done: persistence of the configuration (below),
+docs/client-guide.md. Persisted with `server.WithRoleSetStore` (below). Not done:
 ledger rows against an independent stack. CustomConfiguration (§4.4.1, Optional)
 is TRUE with a RoleMapper; a role with vendor-specific options of its own is not
 required (Table 6).
@@ -349,9 +348,9 @@ the list), see [server-guide.md](server-guide.md).
 
 PubSub inventory (v1.43.0): the Publisher and the Subscriber UDP UADP Periodic
 Fixed 2022 Profile of Part 14, which the pinned export contains, are targets
-of the inventory, with the roles publisher and subscriber. All 14 mandatory
-units of the Publisher and 13 of 15 of the Subscriber are evidenced, the other
-two are partial, so the Subscriber Profile is not. A server does not list them: its
+of the inventory, with the roles publisher and subscriber. 13 of 14
+mandatory units of the Publisher and 13 of 15 of the Subscriber are evidenced,
+the others are partial, so neither Profile is. A server does not list them: its
 ServerProfileArray and ConformanceUnits hold the units of the Server category.
 
 Fixed layout (v1.43.0): the DataSetOrderings, several DataSetMessages without
@@ -525,14 +524,11 @@ PCP).
 - The mandatory roles of a session (Part 3 §4.9.1, Part 18 §4.3), Anonymous,
   AuthenticatedUser and TrustedApplication, assigned by the server whatever the
   RoleMapper returns: done in v1.43.0.
-- Audit of the `DefaultAccessController`, which allows every operation, and of
-  the `RBACAccessController`, which allows a node without RolePermissions in a
-  namespace without default ones.
-- Enforcement of the RolePermissions and AccessRestrictions of the normative
-  NodeSets (Part 6 §F.2, §F.3): the RolePermissions are enforced under the
-  `RBACAccessController` only. The information model, the authorization policy,
-  the constraints of the runtime and the effective permissions of a session are
-  to be told apart.
+- Audit of the access control of the server, and enforcement of the
+  RolePermissions and AccessRestrictions of the normative NodeSets (Part 3
+  §5.2.9, Part 6 §F.2, §F.3) under every `AccessController`: done in v1.43.0. A
+  node without RolePermissions in a namespace without default ones stays up to
+  the `AccessController`.
 
 ## Later, on demand
 

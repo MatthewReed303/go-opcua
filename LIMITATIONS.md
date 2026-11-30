@@ -14,7 +14,7 @@ behaviour you may notice, and the deviations of peers are in
   are not ignored, as OPC 10000-6 Annex F has it ("Not used"): present, they
   restrict the attribute beneath them, and absent they do not open the nodes
   of type definitions and of the models of the OPC Foundation, SelectionListType
-  Variables, nor nodes with RolePermissions that the `DefaultAccessController` does not enforce. This is
+  Variables, nor nodes with RolePermissions under the `DefaultAccessController`. This is
   deliberate; see [docs/security.md](docs/security.md#access-of-imported-nodes).
 - Push certificate management keeps its changes in memory unless
   `PushManagement.Store` is set; `server/pushstore` stores them in a local
@@ -119,6 +119,10 @@ behaviour you may notice, and the deviations of peers are in
   EstablishConnections), and Parts 82 to 84 are not implemented. None of the pinned references of opcua-interop
   implements UAFX, so it is tested against go-opcua only (see [docs/uafx.md](docs/uafx.md#limits)).
 - Time-scheduled Ethernet (TSN) and AMQP over WebSockets.
+- What PubSub publishes is authorized when a client configures it, for that
+  client, and not again for each message: the events of EventTypes and
+  SourceNodes that are added or restricted later are published
+  ([docs/pubsub.md](docs/pubsub.md#in-the-server)).
 - The PubSubConfiguration file (Part 14 §9.1.3.7): CloseAndUpdate refuses
   SubscribedDataSets (Bad_NotSupported). The ConfigurationVersion (§9.1.3.2, §6.2.12.4)
   follows a change made directly on the runtime (`Server.PubSub()`), the `KeyService` or
@@ -159,8 +163,7 @@ behaviour you may notice, and the deviations of peers are in
   `security.KeyPusher`, `server.SKSKeyPusher`, v1.43.0): the previous key is not pushed: SetSecurityKeys (§9.1.3.3) has no argument for
   it. A target (`EnableSecurityKeyPush`) has one KeyRing per SecurityGroupId:
   objects that name different SKS for the same SecurityGroupId share it, and
-  each of those SKS may set its keys. The
-  ConnectionManager does not configure push targets. Tested go-opcua to
+  each of those SKS may set its keys. Tested go-opcua to
   go-opcua only (see [docs/pubsub.md](docs/pubsub.md#push-model)).
 - The SecurityGroups and push targets of a Security Key Service live in memory
   unless `security.OpenKeyService` and `KeyPusherConfig.Store` persist them
@@ -310,8 +313,7 @@ behaviour you may notice, and the deviations of peers are in
   covers a store failure): a library interpretation. The roles of namespace 0
   cannot be removed; Anonymous, AuthenticatedUser and TrustedApplication
   cannot be changed. Browse and Read of the role Properties are limited to
-  administrators only by the `RBACAccessController` (or an own
-  `AccessController`), through the RolePermissions of the nodes, not by the
+  administrators by the RolePermissions of the nodes, not by the
   RoleSet itself (§4.4.1). There are no vendor-specific configuration options next
   to the RoleMapper, with which CustomConfiguration is TRUE. The RoleMapper is not called again when a role changes: an active
   session keeps the RoleMapper roles of its last ActivateSession. Thumbprint
@@ -336,7 +338,9 @@ behaviour you may notice, and the deviations of peers are in
   whether to accept a change, and stops or restarts the server itself;
   without one every request is Bad_InvalidState. Administrative rights are
   the ConfigureAdmin and SecurityAdmin roles of the session (from the
-  RoleMapper and, with `server.WithRoleManagement`, the RoleSet).
+  RoleMapper and, with `server.WithRoleManagement`, the RoleSet), and the
+  Roles that the RolePermissions of the Method name beyond those of the
+  NodeSet.
 - The Methods of the Server Object (GetMonitoredItems, ResendData,
   SetSubscriptionDurable, RequestServerStateChange) are tested against
   go-opcua only.
@@ -430,10 +434,11 @@ behaviour you may notice, and the deviations of peers are in
   callbacks (`WithServerProfiles` and `WithConformanceUnits` set the two
   lists). Nothing is certified by the OPC Foundation.
 
-  Of the Part 14 Profiles UDP UADP Periodic Fixed 2022 all 14 mandatory
+  Of the Part 14 Profiles UDP UADP Periodic Fixed 2022 13 of 14 mandatory
   ConformanceUnits of the Publisher are evidenced, and 13 of 15 of the
-  Subscriber, the other two are partial: an Address of a DataSetReader is
-  refused; a reader does not use the PubSubConnection announcements.
+  Subscriber, the others are partial: a QosCategory or DatagramQos is refused
+  on both sides, a Topic of a DataSetReader too; a reader does not use the
+  PubSubConnection announcements.
 
 ## Verification
 
@@ -532,7 +537,7 @@ behaviour you may notice, and the deviations of peers are in
   Foundation .NET stack 2.x where the specification is ambiguous; open62541
   1.5.10 sends and accepts neither.
 - PubSub over AMQP has no ExactlyOnce: a WriterGroup, DataSetWriter or
-  DataSetReader that asks for it is refused (docs/pubsub.md, OPC 10000-14
+  DataSetReader that asks for it is in the Error state (docs/pubsub.md, OPC 10000-14
   Annex B.3.5).
 - The ConnectionManager does not map the NodeIds and QualifiedNames in the body of a
   Structure without a registered Go type in the PubSub configuration of a set

@@ -69,6 +69,13 @@ func (s *Server) ownNode(nid uint32) *Node {
 		val:             n.val,
 		appVal:          n.appVal,
 		rolePermissions: n.rolePermissions,
+		// The copy has the access of the node (Part 3 §5.2.9, §5.2.11).
+		noDefaultPermissions: n.noDefaultPermissions,
+		inheritRestrictions:  n.inheritRestrictions,
+		minPermissions:       n.minPermissions,
+		minRestrictions:      n.minRestrictions,
+		sessionRoles:         n.sessionRoles,
+		writer:               n.writer,
 	}
 	n.mu.RUnlock()
 	return s.ns0().AddNode(cp)
@@ -98,6 +105,7 @@ func (s *Server) unregisterMethod(objectID, methodID *ua.NodeID) {
 	delete(s.methods, methodKey(objectID, methodID))
 	delete(s.refusedCalls, methodKey(objectID, methodID))
 	delete(s.refusedObservers, methodKey(objectID, methodID))
+	delete(s.callPrivileges, methodKey(objectID, methodID))
 	s.mu.Unlock()
 }
 
@@ -934,6 +942,9 @@ func (m *pubsubModel) addConnection(ctx context.Context, _ *ua.NodeID, args []*u
 	if st := m.checkConnectionTargets(ctx, in.Configuration); st != ua.StatusOK {
 		return nil, st
 	}
+	if st := m.checkGroupWriters(ctx, in.Configuration.WriterGroups...); st != ua.StatusOK {
+		return nil, st
+	}
 	cid, err := m.rt.AddConnection(in.Configuration)
 	if err != nil {
 		return nil, statusOf(err)
@@ -960,6 +971,9 @@ func (m *pubsubModel) addWriterGroup(conn pubsub.ComponentID) pubsubHandler {
 	return func(ctx context.Context, _ *ua.NodeID, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
 		in, st := unpackArguments[uamethod.PubSubConnectionTypeAddWriterGroupInput](ctx, uamethod.PubSubConnectionTypeAddWriterGroup, args)
 		if st != ua.StatusOK {
+			return nil, st
+		}
+		if st := m.checkGroupWriters(ctx, in.Configuration); st != ua.StatusOK {
 			return nil, st
 		}
 		cid, err := m.rt.AddWriterGroup(conn, in.Configuration)
@@ -1010,6 +1024,9 @@ func (m *pubsubModel) addWriter(group pubsub.ComponentID) pubsubHandler {
 	return func(ctx context.Context, _ *ua.NodeID, args []*ua.Variant) ([]*ua.Variant, ua.StatusCode) {
 		in, st := unpackArguments[uamethod.WriterGroupTypeAddDataSetWriterInput](ctx, uamethod.WriterGroupTypeAddDataSetWriter, args)
 		if st != ua.StatusOK {
+			return nil, st
+		}
+		if st := m.checkGroupWriters(ctx, &ua.WriterGroupDataType{DataSetWriters: []*ua.DataSetWriterDataType{in.Configuration}}); st != ua.StatusOK {
 			return nil, st
 		}
 		cid, err := m.rt.AddDataSetWriter(group, in.Configuration)

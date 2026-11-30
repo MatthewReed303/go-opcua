@@ -100,6 +100,8 @@ type Server struct {
 	// by the key of methods (AuditRefusedCalls).
 	refusedCalls     map[string]RefusedCallReport
 	refusedObservers map[string]RefusedCallReport
+	// callPrivileges are those of SetCallPrivilege, by the key of methods.
+	callPrivileges map[string]CallPrivilege
 	// files are the FileObjects, whose handles end with their session.
 	files fileRegistry
 	// guards are the Guards of AddGuard: a slice AddGuard replaces, never
@@ -417,13 +419,6 @@ func New(opts ...Option) (*Server, error) {
 	if cfg.keyCredentials != nil && cfg.pubsub == nil {
 		return nil, stderrors.New("server: WithKeyCredentials or WithManagedKeyCredentials needs WithPubSub")
 	}
-	if k := cfg.keyCredentials; k != nil && k.save != nil {
-		if _, ok := cfg.accessController.(EventAccessController); !ok {
-			// "Servers shall only report these Events to Clients which are
-			// authorized to view such information" (Part 12 §8.6.9).
-			return nil, stderrors.New("server: WithManagedKeyCredentials needs an AccessController that is an EventAccessController")
-		}
-	}
 	if cfg.roleSetStore != nil && cfg.roleMgmt == nil {
 		return nil, stderrors.New("server: WithRoleSetStore needs WithRoleManagement")
 	}
@@ -459,6 +454,7 @@ func New(opts ...Option) (*Server, error) {
 		methods:          make(map[string]MethodHandler),
 		refusedCalls:     make(map[string]RefusedCallReport),
 		refusedObservers: make(map[string]RefusedCallReport),
+		callPrivileges:   make(map[string]CallPrivilege),
 		eventItems:       newEventItemRegistry(),
 		alarms:           newAlarmManager(),
 		historyCPs:       newHistoryCPRegistry(nil),
@@ -530,20 +526,24 @@ func New(opts ...Option) (*Server, error) {
 	//
 	//	server.New(server.WithAccessController(server.NewRBACAccessController(nil)), ...)
 	//
-	// works; before, RBAC could not be enabled through the public API at all.
-	if rbac, ok := cfg.accessController.(*RBACAccessController); ok && rbac != nil && rbac.srv == nil {
-		rbac.srv = s
+	// works, also for one that another type embeds; before, RBAC could not be
+	// enabled through the public API at all.
+	if ac, ok := cfg.accessController.(interface{ rbac() *RBACAccessController }); ok {
+		if rbac := ac.rbac(); rbac != nil && rbac.srv == nil {
+			rbac.srv = s
+		}
 	}
 	if err := s.importNodeSet(builtinNodeSet); err != nil {
 		return nil, fmt.Errorf("server: import built-in node set: %w", err)
 	}
 
-	s.namespaces[0].AddNode(CurrentTimeNode())
-	s.namespaces[0].AddNode(NamespacesNode(s))
-	for _, n := range ServerStatusNodes(s, s.namespaces[0].Node(ua.NewNumericNodeID(0, id.Server))) {
-		s.namespaces[0].AddNode(n)
-	}
-	for _, n := range ServerCapabilitiesNodes(s) {
+	standard := []*Node{CurrentTimeNode(), NamespacesNode(s)}
+	standard = append(standard, ServerStatusNodes(s, s.namespaces[0].Node(ua.NewNumericNodeID(0, id.Server)))...)
+	standard = append(standard, ServerCapabilitiesNodes(s)...)
+	for _, n := range standard {
+		// Those of the standard NodeSet (Part 3 §5.2.9).
+		n.rolePermissions = resolveRolePermissions(nil, n.ID())
+		n.setMinimum()
 		s.namespaces[0].AddNode(n)
 	}
 	if err := s.buildPushModel(); err != nil {
@@ -607,6 +607,7 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 		methods:          make(map[string]MethodHandler),
 		refusedCalls:     make(map[string]RefusedCallReport),
 		refusedObservers: make(map[string]RefusedCallReport),
+		callPrivileges:   make(map[string]CallPrivilege),
 		eventItems:       newEventItemRegistry(),
 		alarms:           newAlarmManager(),
 		historyCPs:       newHistoryCPRegistry(nil),
@@ -727,6 +728,7 @@ func (s *Server) RegisterSerialMethod(objectID, methodID *ua.NodeID, handler Met
 	s.methods[methodKey(objectID, methodID)] = handler
 	delete(s.refusedCalls, methodKey(objectID, methodID))
 	delete(s.refusedObservers, methodKey(objectID, methodID))
+	delete(s.callPrivileges, methodKey(objectID, methodID))
 }
 
 func methodKey(objectID, methodID *ua.NodeID) string {
