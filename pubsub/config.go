@@ -323,6 +323,7 @@ func Validate(cfg *ua.PubSubConfigurationDataType) error {
 	}
 	connNames := map[string]bool{}
 	udpAddrs := map[string]string{}
+	ids := newUsedIDs()
 	for i, c := range cfg.Connections {
 		path := fmt.Sprintf("connection %d", i)
 		if c != nil {
@@ -347,6 +348,9 @@ func Validate(cfg *ua.PubSubConfigurationDataType) error {
 				return duplicateAddress(path, other)
 			}
 			udpAddrs[a] = c.Name
+		}
+		if err := ids.add(c); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -550,12 +554,14 @@ func validateConnection(path string, c *ua.PubSubConnectionDataType, pds dataSet
 	if c.Name == "" {
 		return configErr(path, "Name is empty")
 	}
-	_, hasPub, err := publisherIDOf(c.PublisherID)
+	pub, hasPub, err := publisherIDOf(c.PublisherID)
 	if err != nil {
 		return configErr(path, "PublisherId: %v", err)
 	}
-	if !hasPub && len(c.WriterGroups) > 0 {
-		return configErr(path, "a connection with writer groups needs a PublisherId")
+	if hasPub && pub.Num == 0 && pub.Str == "" {
+		// "A zero UInteger and a Null or empty String are invalid
+		// PublisherIds" (Part 14 §6.2.7.1).
+		return configErr(path, "PublisherId: a zero UInteger or an empty String")
 	}
 	switch c.TransportProfileURI {
 	case transport.ProfileUDPUADP, transport.ProfileMQTTUADP, transport.ProfileMQTTJSON, transport.ProfileEthUADP,
@@ -605,7 +611,6 @@ func validateConnection(path string, c *ua.PubSubConnectionDataType, pds dataSet
 		return err
 	}
 	wgNames := map[string]bool{}
-	wgIDs := map[uint16]bool{}
 	for i, wg := range c.WriterGroups {
 		wpath := fmt.Sprintf("%s: writer group %d", path, i)
 		if wg != nil {
@@ -623,11 +628,7 @@ func validateConnection(path string, c *ua.PubSubConnectionDataType, pds dataSet
 		if wgNames[wg.Name] {
 			return configErr(wpath, "duplicate name")
 		}
-		if wgIDs[wg.WriterGroupID] {
-			return configErr(wpath, "WriterGroupId %d is used twice", wg.WriterGroupID)
-		}
 		wgNames[wg.Name] = true
-		wgIDs[wg.WriterGroupID] = true
 	}
 	rgNames := map[string]bool{}
 	for i, rg := range c.ReaderGroups {

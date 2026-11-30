@@ -55,6 +55,9 @@ type configUpdate struct {
 	defaultPublisherID func(profile string) *ua.Variant
 	usedGroups         map[uint16]bool
 	usedWriters        map[uint16]bool
+	// otherGroups and otherWriters are the ids that other Sessions have
+	// reserved (Part 14 §9.1.3.7.5).
+	otherGroups, otherWriters map[uint16]bool
 
 	// The connections and groups of the file that an operation added or
 	// matched, by their indices in the file.
@@ -165,7 +168,7 @@ func (u *configUpdate) run(refs []*ua.PubSubConfigurationRefDataType) []ua.Statu
 	// update (a WriterGroup of Actions without a PublishingInterval its
 	// writers), so only the result is checked; while it is not valid the
 	// last operation is undone and fails.
-	for len(stack) > 0 && pubsub.Validate(u.cfg) != nil {
+	for len(stack) > 0 && !u.valid() {
 		d := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		d.undo()
@@ -174,8 +177,36 @@ func (u *configUpdate) run(refs []*ua.PubSubConfigurationRefDataType) []ua.Statu
 		u.values = slices.DeleteFunc(u.values, func(v *ua.PubSubConfigurationValueDataType) bool { return v.ConfigurationElement == refs[d.i] })
 		u.failed = true
 	}
+	// A connection without a PublisherId gets the default one with its first
+	// WriterGroup (Part 14 §6.2.7.1), which may be one of this update.
+	for _, v := range u.values {
+		r := v.ConfigurationElement
+		if r.ConfigurationMask&ua.PubSubConfigurationRefMaskReferenceConnection == 0 {
+			continue
+		}
+		if c := u.conns[r.ConnectionIndex]; c != nil && nullPublisherID(c.PublisherID) && len(c.WriterGroups) > 0 {
+			v.Identifier = u.defaultPublisherID(c.TransportProfileURI)
+		}
+	}
 	u.changed = len(stack) > 0 || u.sks != nil && u.sks.changed
 	return results
+}
+
+// valid reports whether the configuration of the update is valid. WriterGroupIds
+// and DataSetWriterIds are unique for a PublisherId (Part 14 §6.2.6.1, §6.2.4.1),
+// also when one connection has the default one in its configuration and another
+// one gets it (§6.2.7.1).
+func (u *configUpdate) valid() bool {
+	cfg := *u.cfg
+	cfg.Connections = slices.Clone(cfg.Connections)
+	for i, c := range cfg.Connections {
+		if nullPublisherID(c.PublisherID) {
+			cp := *c
+			cp.PublisherID = u.defaultPublisherID(c.TransportProfileURI)
+			cfg.Connections[i] = &cp
+		}
+	}
+	return pubsub.Validate(&cfg) == nil
 }
 
 // apply applies one reference and returns how to undo it.
@@ -494,6 +525,8 @@ func hasProperties(have, want []*ua.KeyValuePair) bool {
 	return true
 }
 
+func nullPublisherID(v *ua.Variant) bool { return v == nil || v.Value() == nil }
+
 func (u *configUpdate) connElement(r *ua.PubSubConfigurationRefDataType) (*element, ua.StatusCode) {
 	ci := r.ConnectionIndex
 	in, ok := fileElem(u.file.Connections, ci)
@@ -529,7 +562,7 @@ func (u *configUpdate) connElement(r *ua.PubSubConfigurationRefDataType) (*eleme
 		if at() >= 0 {
 			return nil, ua.StatusBadBrowseNameDuplicated
 		}
-		if cp.PublisherID == nil || cp.PublisherID.Value() == nil {
+		if nullPublisherID(cp.PublisherID) {
 			cp.PublisherID = u.defaultPublisherID(cp.TransportProfileURI)
 		}
 		got = &cp
@@ -554,7 +587,7 @@ func (u *configUpdate) connElement(r *ua.PubSubConfigurationRefDataType) (*eleme
 		c := u.cfg.Connections[i]
 		n := cp
 		n.WriterGroups, n.ReaderGroups = c.WriterGroups, c.ReaderGroups
-		if n.PublisherID == nil || n.PublisherID.Value() == nil {
+		if nullPublisherID(n.PublisherID) {
 			n.PublisherID = c.PublisherID
 		}
 		got = c
@@ -691,6 +724,9 @@ func (u *configUpdate) writerGroupElement(r *ua.PubSubConfigurationRefDataType) 
 		e.oldServices = c.WriterGroups[i].SecurityKeyServices
 	}
 	e.may = func() ua.StatusCode {
+		if u.otherGroups[cp.WriterGroupID] {
+			return ua.StatusBadConfigurationError
+		}
 		i := at()
 		if i < 0 || sameWriterGroupReach(c.WriterGroups[i], &cp) {
 			return ua.StatusOK
@@ -901,7 +937,12 @@ func (u *configUpdate) writerElement(r *ua.PubSubConfigurationRefDataType) (*ele
 	nameOf := func(w *ua.DataSetWriterDataType) string { return w.Name }
 	cp := *in
 	e := &element{path: configPath{kind: pubsub.KindDataSetWriter}}
-	e.may = func() ua.StatusCode { return u.mayPublish([]*ua.DataSetWriterDataType{&cp}) }
+	e.may = func() ua.StatusCode {
+		if u.otherWriters[cp.DataSetWriterID] {
+			return ua.StatusBadConfigurationError
+		}
+		return u.mayPublish([]*ua.DataSetWriterDataType{&cp})
+	}
 	at := func() int { return findByName(g.DataSetWriters, cp.Name, nameOf) }
 	e.exists = func() bool { return at() >= 0 }
 	e.add = func() (func(), ua.StatusCode) {

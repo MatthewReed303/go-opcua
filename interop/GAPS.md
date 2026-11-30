@@ -7,10 +7,10 @@ Pinned opcua-interop version: **v0.20.0**
 ## Status totals
 
 - `deferred`: 52
-- `not-applicable`: 78
-- `unsupported`: 283
+- `not-applicable`: 94
+- `unsupported`: 285
 - `unverified`: 7
-- `verified`: 548
+- `verified`: 566
 
 ## Unverified by reason
 

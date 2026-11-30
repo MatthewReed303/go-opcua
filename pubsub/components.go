@@ -42,7 +42,9 @@ func (d *publishedDataSet) config() *ua.PublishedDataSetDataType {
 
 type connection struct {
 	base
-	cfg    *ua.PubSubConnectionDataType // without groups
+	cfg *ua.PubSubConnectionDataType // without groups
+	// pubID is the PublisherId, the default one without a configured one;
+	// hasPub tells that the configuration has it.
 	pubID  message.PublisherID
 	hasPub bool
 	url    string
@@ -620,7 +622,8 @@ func (p *PubSub) pdsNames() dataSets {
 }
 
 // AddConnection adds a PubSubConnection with its groups, writers and
-// readers. It returns the id of the connection.
+// readers. It returns the id of the connection. One with WriterGroups and no
+// PublisherId has the default one (see [PubSub.DefaultPublisherID]).
 func (p *PubSub) AddConnection(cfg *ua.PubSubConnectionDataType) (ComponentID, error) {
 	p.lock()
 	defer p.unlock()
@@ -653,6 +656,15 @@ func (p *PubSub) addConnectionLocked(in *ua.PubSubConnectionDataType) (Component
 			return 0, duplicateAddress(path+": Address", other)
 		}
 	}
+	if err := newUsedIDs().add(in); err != nil {
+		return 0, err
+	}
+	pub, hasPub := p.publisherOf(in)
+	for _, g := range in.WriterGroups {
+		if err := p.checkIDs(fmt.Sprintf("%s: writer group %q", path, g.Name), pub, g); err != nil {
+			return 0, err
+		}
+	}
 	cfg, err := clone(in)
 	if err != nil {
 		return 0, configErr(path, "%v", err)
@@ -660,10 +672,11 @@ func (p *PubSub) addConnectionLocked(in *ua.PubSubConnectionDataType) (Component
 	wgs, rgs := cfg.WriterGroups, cfg.ReaderGroups
 	cfg.WriterGroups, cfg.ReaderGroups = nil, nil
 	c := &connection{
-		base: base{id: p.newID(), kind: KindConnection, name: cfg.Name, parent: Root, enabled: cfg.Enabled, state: ua.PubSubStateDisabled},
-		cfg:  cfg,
+		base:   base{id: p.newID(), kind: KindConnection, name: cfg.Name, parent: Root, enabled: cfg.Enabled, state: ua.PubSubStateDisabled},
+		cfg:    cfg,
+		pubID:  pub,
+		hasPub: hasPub,
 	}
-	c.pubID, c.hasPub, _ = publisherIDOf(cfg.PublisherID)
 	c.url, c.iface, _ = connectionURL(cfg)
 	c.broker = isBroker(cfg.TransportProfileURI, c.url)
 	c.disc, _ = datagramDiscoveryOf("", eoValue(cfg.TransportSettings))
@@ -721,6 +734,7 @@ func (p *PubSub) removeConnectionLocked(c *connection) {
 			break
 		}
 	}
+	p.removed.keep(c.limiter, time.Now(), &p.opts.discovery)
 	if c.annSeq != p.appSeq {
 		p.seqs.keepAnnouncements(c, p.conns)
 	}
@@ -743,7 +757,8 @@ func (p *PubSub) ConnectionConfig(id ComponentID) (*ua.PubSubConnectionDataType,
 }
 
 // AddWriterGroup adds a WriterGroup (with its DataSetWriters) to a
-// connection.
+// connection. One without a PublisherId then has the default one (see
+// [PubSub.DefaultPublisherID]).
 func (p *PubSub) AddWriterGroup(conn ComponentID, cfg *ua.WriterGroupDataType) (ComponentID, error) {
 	p.lock()
 	defer p.unlock()
@@ -764,10 +779,7 @@ func (p *PubSub) addWriterGroupLocked(c *connection, in *ua.WriterGroupDataType)
 	if in != nil {
 		path = fmt.Sprintf("connection %q: writer group %q", c.name, in.Name)
 	}
-	if !c.hasPub {
-		return 0, configErr(path, "the connection has no PublisherId")
-	}
-	if err := validateWriterGroup(path, c.cfg.TransportProfileURI, c.broker, c.cfg.PublisherID, in, p.pdsNames()); err != nil {
+	if err := validateWriterGroup(path, c.cfg.TransportProfileURI, c.broker, c.pubID.Variant(), in, p.pdsNames()); err != nil {
 		return 0, err
 	}
 	if err := checkGroupAddress(path, c.url, in); err != nil {
@@ -780,9 +792,9 @@ func (p *PubSub) addWriterGroupLocked(c *connection, in *ua.WriterGroupDataType)
 		if g.name == in.Name {
 			return 0, fmt.Errorf("pubsub: %s: duplicate name: %w", path, ua.StatusBadBrowseNameDuplicated)
 		}
-		if g.cfg.WriterGroupID == in.WriterGroupID {
-			return 0, configErr(path, "WriterGroupId %d is used by writer group %q", in.WriterGroupID, g.name)
-		}
+	}
+	if err := p.checkIDs(path, c.pubID, in); err != nil {
+		return 0, err
 	}
 	cfg, err := clone(in)
 	if err != nil {
@@ -842,6 +854,7 @@ func (p *PubSub) addWriterGroupLocked(c *connection, in *ua.WriterGroupDataType)
 		p.removeWriterGroupLocked(g)
 		return 0, err
 	}
+	c.publishes()
 	return g.id, nil
 }
 
@@ -930,9 +943,9 @@ func (p *PubSub) addWriterLocked(g *writerGroup, in *ua.DataSetWriterDataType) (
 		if w.name == in.Name {
 			return 0, fmt.Errorf("pubsub: %s: duplicate name: %w", path, ua.StatusBadBrowseNameDuplicated)
 		}
-		if w.cfg.DataSetWriterID == in.DataSetWriterID {
-			return 0, configErr(path, "DataSetWriterId %d is used by writer %q", in.DataSetWriterID, w.name)
-		}
+	}
+	if err := p.checkWriterID(path, g.conn.pubID, in); err != nil {
+		return 0, err
 	}
 	action := in.DataSetName != "" && p.pdsNames()[in.DataSetName] == dataSetAction
 	switch {

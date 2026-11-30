@@ -37,7 +37,7 @@
       "capability": "discovery.endpoints",
       "direction": "go-client-to-dotnet-server",
       "status": "verified",
-      "test": "TestDotnetServer_Connect",
+      "test": "TestDotnetServer_GetEndpoints",
       "fixture": "baseline"
     },
     {
@@ -3511,6 +3511,134 @@
       "capability": "nodemgmt.nodeid-types",
       "direction": "dotnet-client-to-go-server",
       "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.views-folder",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.views-folder",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/info.views-folder/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.locations",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.locations",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/info.locations/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.namespace-metadata",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.namespace-metadata",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/info.namespace-metadata/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.custom-types",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.custom-types",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/info.custom-types/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.engineering-units",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.engineering-units",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/info.engineering-units/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.estimated-return-time",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "info.estimated-return-time",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/info.estimated-return-time/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "diagnostics.sampling-intervals",
+      "direction": "go-client-to-dotnet-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "diagnostics.sampling-intervals",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestGoServer_DotnetClient_Units",
+      "case": "coverage/diagnostics.sampling-intervals/dotnet-client-to-go-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "security.client.default-certificate",
+      "direction": "go-client-to-dotnet-server",
+      "status": "verified",
+      "test": "TestDotnetServer_ClientDefaultCertificate",
+      "case": "coverage/security.client.default-certificate/go-client-to-dotnet-server",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "security.client.default-certificate",
+      "direction": "dotnet-client-to-go-server",
+      "status": "not-applicable",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "pubsub.uadp.periodic-fixed",
+      "direction": "go-client-to-dotnet-server",
+      "status": "verified",
+      "test": "TestPubSubCodec_GoPublishesPeriodicFixed_DotnetDecodes",
+      "case": "*",
+      "fixture": "baseline"
+    },
+    {
+      "capability": "pubsub.uadp.periodic-fixed",
+      "direction": "dotnet-client-to-go-server",
+      "status": "verified",
+      "test": "TestPubSubCodec_DotnetEncodesPeriodicFixed_GoSubscribes",
+      "case": "*",
       "fixture": "baseline"
     }
   ]
