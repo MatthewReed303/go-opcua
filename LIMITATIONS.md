@@ -374,12 +374,11 @@ behaviour you may notice, and the deviations of peers are in
   `WithClientCertificateValidator` check what the application makes them
   check.
 - Certificates of open connections (OPC 10000-4 §6.1.7) are validated again at
-  each renewal of the SecurityToken and when a trust list is replaced. Not
-  done: the check at the same rate of sessions without one (opc.https, and
-  opcua+uajson over opc.wss), which §6.1.7 recommends ("should"); a server
+  each renewal of the SecurityToken and when a trust list is replaced; those of
+  the sessions of opc.https, which have none, at that rate. Not done: a server
   certificate changed by ApplyChanges does not make open channels renegotiate
   (OPC 10000-12 §7.10.9); a validator of `WithClientCertificateValidator` is asked again at
-  renewals only.
+  renewals and these checks only.
 - Profiles of OPC 10000-7: the server claims the Micro Embedded Device 2025
   Server Profile, whose mandatory ConformanceUnits are all evidenced in
   [docs/profiles.md](docs/profiles.md), in its default ServerProfileArray. It
@@ -391,12 +390,10 @@ behaviour you may notice, and the deviations of peers are in
   callbacks (`WithServerProfiles` and `WithConformanceUnits` set the two
   lists). Nothing is certified by the OPC Foundation.
 
-  The Part 14 Profiles UDP UADP Periodic Fixed 2022 are not fully evidenced:
-  13 of 14 mandatory ConformanceUnits of the Publisher and 13 of 15 of the
-  Subscriber are, the others are partial. The main gaps: the
-  GroupVersion does not follow a DataSetWriter added or removed at run time; an
-  Address of a DataSetReader is refused; a reader does not use the
-  PubSubConnection announcements.
+  Of the Part 14 Profiles UDP UADP Periodic Fixed 2022 all 14 mandatory
+  ConformanceUnits of the Publisher are evidenced, and 13 of 15 of the
+  Subscriber, the other two are partial: an Address of a DataSetReader is
+  refused; a reader does not use the PubSubConnection announcements.
 
 ## Verification
 

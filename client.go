@@ -1053,12 +1053,14 @@ func (c *Client) useDirectChannel(sc *uasc.SecureChannel, errCh chan error) erro
 		_ = sc.Close()
 		return err
 	}
+	c.checkSession(sc)
 	c.connMu.Lock()
 	c.conn = nil
 	c.activeEndpoint = c.endpointURL
 	c.sechanErr = errCh
 	c.connMu.Unlock()
 	c.setSecureChannel(sc)
+	c.watchPeer(sc)
 	return nil
 }
 
@@ -1569,8 +1571,16 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 			return fmt.Errorf("opcua: verify session signature: %w", err)
 		}
 
+		// "For SecureChannels that use the ApplicationInstanceCertificate
+		// the Client shall verify that this Certificate is the same as the
+		// one it used to create the SecureChannel" (Part 4 §5.7.2.2).
+		if !sentChannelCertificate(sc, res.ServerCertificate) {
+			mismatch = res.AuthenticationToken
+			return fmt.Errorf("opcua: the server certificate of CreateSession is not the one of the secure channel: %w", ua.StatusBadSecurityChecksFailed)
+		}
+
 		// Validate the server certificate from the CreateSession response.
-		if _, err := c.checkServerCertificate(res.ServerCertificate); err != nil {
+		if err := c.checkSessionPeer(sc, res.ServerCertificate); err != nil {
 			return err
 		}
 

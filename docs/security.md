@@ -906,6 +906,8 @@ The endpoints of `GetEndpoints` come over a channel without security. The Create
 
 Both applications also compare the ApplicationUri of the peer with its certificate there (Part 4 §5.7.2.1): the client closes the session of a server whose certificate is not for the ApplicationUri of its endpoint in the response, and the server refuses a `clientDescription` with an ApplicationUri that is not in the client certificate; both report `Bad_CertificateUriInvalid`. Nothing is compared with policy None and, by the client, with `InsecureSkipVerify`.
 
+The client also compares the server certificate of the CreateSession response with the one it opened the SecureChannel with, issuers aside, on opc.tcp and opc.wss with a mode other than None ("For SecureChannels that use the ApplicationInstanceCertificate the Client shall verify that this Certificate is the same as the one it used to create the SecureChannel", Part 4 §5.7.2.2), also with `InsecureSkipVerify`. Another one closes the session; CreateSession and Connect return `Bad_SecurityChecksFailed`. On opc.https nothing is compared, neither with the TLS certificate nor with that of the endpoint (§6.1.8): the certificate is validated, and the ServerSignature proves its key.
+
 The two lists differ when an endpoint of one has no endpoint in the other with
 
 | Field | Compared |
@@ -988,7 +990,7 @@ s, err := server.New(
 )
 ```
 
-`server.Session` is the session of the request, nil without one: `ID()`, `Identity()` (the user identity token as the client sent it), `Roles()` (from the `RoleMapper` and, with `WithRoleManagement`, the managed RoleSet) and `ClientCertificate()`. It does not expose the AuthenticationToken or the nonces.
+`server.Session` is the session of the request, nil without one: `ID()`, `Identity()` (the user identity token as the client sent it), `Roles()` (see [the roles of a session](#the-roles-of-a-session)) and `ClientCertificate()`. It does not expose the AuthenticationToken or the nonces.
 
 The `DefaultAccessController` allows all operations. Override it to enforce your security model.
 
@@ -1032,7 +1034,23 @@ Any other controller is asked `CheckRead` for a HistoryRead and `CheckWrite` for
 
 UserAccessLevel, UserWriteMask and UserExecutable are read with what the session may do (Part 3 §5.6.2, §5.2.8, §5.7), in Read, monitored items and Query: what the node stores for every user, without the bits whose permission the session lacks. That holds for the `RBACAccessController` and for an `AccessController` that implements `AttributeAccessController` or `HistoryAccessController`, which is asked for each of them; any other controller is not, and every session reads what the node stores.
 
-Reading the UserRolePermissions Attribute of a node (with Read, a monitored item or Query) returns the entries of its RolePermissions for the roles of the session only (Part 3 §5.2.10); a request without a session, or a session the `RoleMapper` gave no role, has the Anonymous role, as for the `RBACAccessController`. RolePermissions lists every role.
+Reading the UserRolePermissions Attribute of a node (with Read, a monitored item or Query) returns the entries of its RolePermissions for the roles of the session only (Part 3 §5.2.10); a request without a session has the Anonymous role, as for the `RBACAccessController`. RolePermissions lists every role.
+
+### The roles of a session
+
+The server assigns three roles itself (Part 3 §4.9.1, OPC 10000-18 §4.3), whatever grants the others:
+
+| Role | Sessions |
+|---|---|
+| Anonymous | every activated session, also one with a user |
+| AuthenticatedUser | a session whose UserNameIdentityToken, X509IdentityToken or IssuedIdentityToken the server accepted |
+| TrustedApplication | a session whose application certificate the server validated successfully, on a channel with mode Sign or SignAndEncrypt |
+
+The `RoleMapper` (`WithRoleMapper`) and the managed RoleSet (`WithRoleManagement`) add roles. They cannot take one of the three away, and AuthenticatedUser or TrustedApplication that a `RoleMapper` returns for a session that does not meet the condition is ignored. Each role is listed once. The roles are assigned at each ActivateSession, when the user identity of a session expires, and when a role of the RoleSet changes.
+
+- Permissions add up: "the Server goes through the list of Roles granted to the Session and logically ORs the Permissions" (Part 3 §4.9.3). What RolePermissions, or the DefaultRolePermissions of a namespace, grant to Anonymous they grant to everybody. RolePermissions cannot give the Anonymous role what authenticated sessions do not get.
+- Anonymous is a baseline role, not proof that a session has no user. Code that has to know looks at `Session.Identity()` (`MethodCaller.Identity`).
+- TrustedApplication follows from the validation of the certificate (`WithClientTrustList`, `WithClientCertificateTrustList`, `WithClientCertificateValidator` or push management), not from the configuration of a validator: the certificate of the session was accepted, is that of the SecureChannel, which is validated when the channel is opened and its token renewed (Part 4 §6.1.7), and the client proved the possession of its key. Without a validator the server accepts every certificate, so no session has the role. A validator of the application that returns nil has decided that it trusts the client. Errors suppressed with `WithTrustListValidation` do not take the trust away: the trust list check itself cannot be suppressed (Part 4 §6.1.3 Table 100). A session of opc.https with a SecurityPolicy other than None can have the role: its certificate is checked in the CreateSession / ActivateSession handshake (Part 6 §7.4.1) and at the rate of channel renewals (Part 4 §6.1.7). A TLS client certificate, validated by the listener or not, has no part in it. The certificate of an X.509 user is not that of the application.
 
 ### Managed roles (OPC 10000-18)
 
@@ -1047,11 +1065,9 @@ ApplicationsExclude and EndpointsExclude. What it means for security:
   with `Server.RoleSet().AddIdentity` (or the `RoleMapper`), as the
   RoleSet starts without one.
 - A session gets the roles of the `RoleMapper` plus the roles whose rules
-  it complies with (§4.4.1); a change applies to the active sessions at
-  once. The defaults of §4.3 apply: every session has the Anonymous role,
-  an authenticated one AuthenticatedUser too, and a session on a signed
-  channel with a Client Certificate the server validated has
-  TrustedApplication. Grant permissions to Anonymous with that in mind.
+  it complies with (§4.4.1) plus those of
+  [its authentication](#the-roles-of-a-session); a change applies to the
+  active sessions at once.
 - An Anonymous rule cannot be given to SecurityAdmin, ConfigureAdmin or
   SecurityKeyServerAdmin (`Bad_RequestNotAllowed`, §4.4.1).
 - "The Properties and Methods of the RoleType ... shall only be
@@ -1294,7 +1310,8 @@ A certificate that is no longer accepted closes the channel: applications
 | Certificate trusted again, or replaced | With AutoReconnect, connects again, see below | Accepts the next OpenSecureChannel; the session can be activated on it |
 
 A validator of the application (`WithClientCertificateValidator`) that changes
-its mind takes effect for open channels at their next renewal.
+its mind takes effect for open channels at their next renewal, and for sessions of
+opc.https at their next hourly check or activation.
 
 **Reconnecting after a security failure.** With AutoReconnect a client that
 closed the connection, or whose connection the server closed for its
@@ -1344,9 +1361,18 @@ for _, der := range slices.Concat(tl.TrustedCrls, tl.IssuerCrls) {
   again as above.
 
 On opc.https, and on opc.wss with opcua+uajson, TLS protects the connection
-and there is no SecurityToken to renew: the application certificates of a
-session are validated when it is created and activated, and when the trust
-list of the server is replaced.
+and there is no SecurityToken to renew. The server validates the application
+certificate of a session when the session is created, when it is activated again (the
+client connected again), every hour ("should execute ApplicationInstanceCertificate
+checks for the Session at a rate used for SecureChannel renewals", §6.1.7; an hour
+is the longest SecurityToken the server gives), and when the trust list is replaced.
+A refused one closes the session and its subscriptions. TLS connections that are kept,
+TLS sessions that are resumed and the age of the session make no difference.
+
+The client validates the server certificate of an opc.https session, the one of the
+CreateSession response, at the rate of renewals too (75 % of `Lifetime`, by default
+every 45 minutes), at `SetTrustList`, and when it activates the session again. A
+refusal closes the connection, as that of a renewal does.
 
 ### Skipping Validation (Development Only)
 
@@ -1552,7 +1578,14 @@ Before a secure channel is open, and on a channel without security, a peer is no
 A session belongs to the SecureChannel it was created on and, after that, to
 the channel of its last successful ActivateSession (Part 4 §5.7.3). The server
 serves the requests of a session only on that channel; on any other channel
-they fail with `Bad_SecureChannelIdInvalid`, CloseSession included. The first
+they fail with `Bad_SecureChannelIdInvalid`, CloseSession included. The client
+certificate of CreateSession has to be the one the client opened the channel with,
+issuers aside (`Bad_SecurityChecksFailed`; Part 4 §5.7.2.2: "the Server shall verify
+that this ApplicationInstanceCertificate is the same as the one it used to create the
+SecureChannel"), on opc.tcp and opc.wss. With SecurityPolicy None it is ignored. On
+opc.https the channel has no application certificate, and the TLS certificate may be
+another one (§6.1.8): there the certificate of CreateSession is validated, and the
+ClientSignature of ActivateSession proves its key. The first
 ActivateSession has to come over the channel of CreateSession. A client that
 lost its channel moves the session to a new one with ActivateSession, which
 the server accepts when the new channel has the same security policy and mode,

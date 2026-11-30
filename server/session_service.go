@@ -66,6 +66,18 @@ func (s *SessionService) CreateSession(ctx context.Context, sc *uasc.SecureChann
 		}
 	}
 
+	// "If the SecurityMode is not None, the Server shall verify that this
+	// ApplicationInstanceCertificate is the same as the one it used to create
+	// the SecureChannel" (Part 4 §5.7.2.2). The channels of opc.https and
+	// opcua+uajson are not created with one: "The Client and Server
+	// SecureChannel Certificates may be different from the Client and Server
+	// Certificate when using transports such as HTTPS" (§6.1.8), so a TLS
+	// certificate is not compared.
+	if !s.sentChannelCertificate(sc, req.ClientCertificate) {
+		s.srv.cfg.logger.Warn("CreateSession rejected: the client certificate is not the one of the secure channel")
+		return nil, ua.StatusBadSecurityChecksFailed
+	}
+
 	// New session. The server keeps a bounded number of sessions; closed
 	// and timed-out ones have left the broker and do not count
 	// (Part 4 §5.7.2: Bad_TooManySessions). A full server closes the
@@ -123,6 +135,10 @@ func (s *SessionService) CreateSession(ctx context.Context, sc *uasc.SecureChann
 			// until its timeout.
 			_ = s.srv.sb.Close(sess.AuthTokenID)
 			return nil, trustlist.ServiceStatus(check.status())
+		}
+		sess.clientTrusted = true
+		if s.srv.isVirtualChannel(sc) {
+			sess.recheckIn(certRecheckInterval, time.Now())
 		}
 	}
 
@@ -223,6 +239,16 @@ func (s *SessionService) ActivateSession(ctx context.Context, sc *uasc.SecureCha
 	if err != nil {
 		s.srv.cfg.logger.Warn("error verifying session signature", "error", err)
 		return nil, ua.StatusBadSecurityChecksFailed
+	}
+
+	// A client that activates its session again has connected again, where
+	// another transport opens a SecureChannel and validates the certificate.
+	if sess.activated.Load() && sess.recheckAt.Load() != 0 {
+		var status ua.StatusCode
+		outside(ctx, func(context.Context) { status = s.srv.recheckApplication(sess) })
+		if status != ua.StatusOK {
+			return nil, trustlist.ServiceStatus(status)
+		}
 	}
 
 	// The client computed its user token signature / encrypted its password
@@ -367,8 +393,8 @@ func (s *SessionService) ActivateSession(ctx context.Context, sc *uasc.SecureCha
 
 	// The role mapper gets the token the client sent, with its password in
 	// clear text; the session keeps it without (Session.Identity). The
-	// managed RoleSet adds the roles whose rules the session complies with
-	// (roleset.go).
+	// server adds the mandatory roles, and the managed RoleSet those whose
+	// rules the session complies with (session_roles.go).
 	grant := s.srv.rolesFor(sc, sess, identity)
 	if uname, ok := identity.(*ua.UserNameIdentityToken); ok {
 		identity = withoutSecrets(uname)
@@ -1034,14 +1060,23 @@ func (s *Server) tokenOffered(sc *uasc.SecureChannel, tt ua.UserTokenType) bool 
 }
 
 // sameChannelSecurity reports whether channel b is secured like channel a:
-// same security policy and mode, opened with the same client certificate.
+// same security policy and mode, opened with the same client certificate (Part
+// 4 §5.7.3.1).
 func sameChannelSecurity(a, b *uasc.SecureChannel) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	return a.SecurityPolicyURI() == b.SecurityPolicyURI() &&
 		a.SecurityMode() == b.SecurityMode() &&
-		bytes.Equal(a.RemoteCertificate(), b.RemoteCertificate())
+		trustlist.SameCertificate(a.RemoteCertificate(), b.RemoteCertificate())
+}
+
+// sentChannelCertificate reports whether cert, the clientCertificate of a
+// CreateSession request, is the certificate the client opened sc with, or
+// need not be.
+func (s *SessionService) sentChannelCertificate(sc *uasc.SecureChannel, cert []byte) bool {
+	return sc == nil || sc.SecurityMode() == ua.MessageSecurityModeNone || s.srv.isVirtualChannel(sc) ||
+		trustlist.SameCertificate(cert, sc.RemoteCertificate())
 }
 
 // sameIdentity reports whether the user identity tokens a and b, of the
