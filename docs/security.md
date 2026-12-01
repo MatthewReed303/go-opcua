@@ -82,7 +82,7 @@ c, err := opcua.NewClient(ep.EndpointURL,
 |---|---|---|
 | Application certificate | RSA | ECDSA on P-256 / P-384 |
 | OpenSecureChannel messages | signed and encrypted (RSA) | signed (ECDSA); not encrypted |
-| Nonces | random bytes | ephemeral ECDH public keys |
+| Nonces | random bytes, of the SecureChannelNonceLength of the policy; another length of the peer is `Bad_NonceInvalid` (§5.6.2.2 of Part 4) | ephemeral ECDH public keys |
 | Symmetric keys | P_SHA256 over both nonces | HKDF over the ECDH shared secret |
 | Forward secrecy | no | yes: fresh ephemeral keys for every SecurityToken, including renewals |
 | Passwords and issued tokens | passwords RSA encrypted (§7.40.2.2 of Part 4), those of more than 64 bytes and issued tokens in an `RsaEncryptedSecret` (§7.40.2.4) | `EccEncryptedSecret`: ephemeral key agreement + ECDSA signature |
@@ -1547,7 +1547,8 @@ certificate before it answers it. It is the validation of a new connection,
 with the current trust list, the current time and the options in force, so a
 certificate, an issuer or a revocation list that has expired, and a certificate that was revoked, end the connection at the next
 renewal. There is no option to leave the check out other than those that
-validate less to begin with (`InsecureSkipVerify`, no server validator).
+validate less to begin with (`InsecureSkipVerify`, no server validator). A client
+refuses a renewal that is answered for another SecureChannel.
 
 A certificate that is no longer accepted closes the channel: applications
 "shall never communicate with another application that they do not trust"
@@ -1840,9 +1841,10 @@ from what others announce. mDNS has no authentication:
 Before a secure channel is open, and on a channel without security, a peer is not authenticated. These bounds are fixed and apply to client and server alike:
 
 - **Opening a channel.** A connection accepted by a server's listener has 10 s for the HEL/ACK handshake and then 10 s more to send its OpenSecureChannel request, to its final chunk; a connection that does neither is closed.
-- **OpenSecureChannel messages.** At most 16 chunks, all secured with the same policy and the same sender certificate; with encryption, at most 32 blocks of the key per chunk. A server channel keeps the 3 newest SecurityTokens.
+- **OpenSecureChannel messages.** At most 16 chunks, all secured with the same policy and the same sender certificate; with encryption, at most 32 blocks of the key per chunk and 64 in all the chunks that are received before one is answered. A server channel keeps the 3 newest SecurityTokens.
 - **Partial messages.** A channel collects the chunks of at most 16 messages at a time, holding together at most twice the largest message it accepts (`MaxMessageSize`, or `MaxChunkCount` chunks of the receive buffer when `MaxMessageSize` is 0); a chunk counts 256 bytes more than its body. A peer that goes over either loses the connection (`Bad_TcpMessageTooLarge`, Part 6 §7.1.5). `MaxChunkCount` and `MaxMessageSize` still bound each message.
 - **Nesting.** UA Binary values nest Variant, DataValue, DiagnosticInfo and ExtensionObject at most 100 levels deep (`ua.MaxBinaryNestingDepth`), as the JSON and XML codecs do; deeper values fail with `Bad_EncodingLimitsExceeded`.
+- **Memory.** The values of a UA Binary message take at most 16 bytes of memory for each byte of the message and 16 MiB more ([encodings.md](encodings.md#limits-and-hostile-input)); a message beyond it fails with `Bad_EncodingLimitsExceeded`.
 - **Lengths.** The length of a String, ByteString or ExtensionObject body is compared with the bytes that follow it, as an unsigned number, before the value is read, so a 32-bit build takes the same lengths as a 64-bit one. A Variant array has at most `ua.MaxVariantArrayLength` elements and never more than bytes follow its length (every element takes at least one byte); it is refused before it is allocated, and its decoding stops at the first element or dimension that does not decode.
 - **Requests in flight.** A server takes 256 requests of a channel at a time (`WithMaxPendingResponses`). The clients of `opc.https` and `opcua+uajson` share a channel: there it is 256 of each Session, and of the requests without a Session of each network address.
 - **HTTPS.** 10 s for the headers of a request and 10 s for its body, of a request that is refused too.

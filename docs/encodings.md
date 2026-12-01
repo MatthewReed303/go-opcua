@@ -185,7 +185,7 @@ err := ua.DecodeXML([]byte(`<Value><uax:ListOfInt32><uax:Int32>1</uax:Int32></ua
 
 An ExtensionObject of an unregistered type is kept with its body as a
 `*ua.XMLElement`; one without a Body keeps its TypeId. In UA Binary an XML
-body is the text of the `*ua.XMLElement`, after one length. `WithXMLRootName`, `WithoutXMLNamespace` and `WithIndent`
+body is the text of the `*ua.XMLElement`, after one length. An XmlElement goes into an XML document as the markup it is: one that is not well-formed, or that has `<?xml … ?>` or a DOCTYPE, is an encoding error. `WithXMLRootName`, `WithoutXMLNamespace` and `WithIndent`
 control the shape of the output.
 
 ## Namespace and server tables
@@ -342,6 +342,15 @@ The UA Binary codec applies the same nesting limit to Variant, DataValue,
 DiagnosticInfo and ExtensionObject values nested inside each other
 (`ua.MaxBinaryNestingDepth`, 100 levels, fixed): decoding or encoding a deeper
 value fails with `StatusBadEncodingLimitsExceeded`.
+
+It bounds the memory of a message by its length too: the elements of arrays, the
+values above and the slices of matrices take at most 16 bytes of memory for each
+byte of the message and 16 MiB more, and the binary bodies in a JSON or XML
+document together what is allowed for the document. What a message has in a few
+bytes each, as null Variants or DataValues with a Boolean alone, is within it up
+to some 100000 values. Elements that have no encoding, those of a Structure
+without fields, count 256 bytes. A message beyond it fails with
+`StatusBadEncodingLimitsExceeded`. These are limits of this library.
 
 Every error wraps a `ua.StatusCode` (`StatusBadDecodingError`,
 `StatusBadEncodingLimitsExceeded`, `StatusBadEncodingError`) for `errors.Is`.
