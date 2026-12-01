@@ -65,14 +65,29 @@ func main() {
 ### With Security
 
 ```go
-c, _ := opcua.NewClient("opc.tcp://server:4840",
-    opcua.SecurityPolicy("Basic256Sha256"),
-    opcua.SecurityMode(ua.MessageSecurityModeSignAndEncrypt),
+endpoints, err := opcua.GetEndpoints(ctx, "opc.tcp://server:4840")
+if err != nil {
+    log.Fatal(err)
+}
+ep, err := opcua.SelectEndpoint(endpoints, "", ua.MessageSecurityModeSignAndEncrypt, cert)
+if err != nil {
+    log.Fatal(err)
+}
+c, err := opcua.NewClient("opc.tcp://server:4840",
+    opcua.SecurityFromEndpoint(ep, ua.UserTokenTypeUserName),
     opcua.Certificate(cert),
     opcua.PrivateKey(key),
+    opcua.TrustedCertificates(serverCert), // or TrustList, with revocation lists
     opcua.AuthUsername("user", "password"),
 )
 ```
+
+Four things make a secured connection: the endpoint (its policy, mode and server
+certificate), the certificate and key of the client, the certificates the client trusts,
+and a server that trusts the client. With `SecurityPolicy` and `SecurityMode` in place
+of `SecurityFromEndpoint`, `RemoteCertificate` gives the certificate of the server.
+`opcua.WithDefaultCertificate` creates the certificate of the client when there is none;
+the [quick start](../README.md#quick-start) has a complete program.
 
 The ECC policies (`ECC_nistP256`, `ECC_curve25519`, `ECC_brainpoolP256r1`,
 `ECC_curve448`, ...) take an ECC certificate with `PrivateKeySigner` or
@@ -81,10 +96,10 @@ The ECC policies (`ECC_nistP256`, `ECC_curve25519`, `ECC_brainpoolP256r1`,
 ### With Auto-Reconnection
 
 ```go
-c, _ := opcua.NewClient("opc.tcp://server:4840",
-    opcua.AutoReconnect(true),
-    opcua.ReconnectInterval(5 * time.Second),
-)
+c, err := opcua.NewClient("opc.tcp://server:4840", append(opts, // as above
+    opcua.AutoReconnect(true), // the default
+    opcua.ReconnectInterval(5*time.Second),
+)...)
 ```
 
 ### Endpoint Discovery
@@ -104,10 +119,11 @@ if err != nil {
 }
 
 // Connect with auto-configured security
-c, _ := opcua.NewClient(ep.EndpointURL,
+c, err := opcua.NewClient(ep.EndpointURL,
     opcua.SecurityFromEndpoint(ep, ua.UserTokenTypeAnonymous),
     opcua.Certificate(cert),
     opcua.PrivateKey(key),
+    opcua.TrustedCertificates(serverCert),
 )
 ```
 
@@ -548,6 +564,7 @@ application that changes a default documents its own value.
 | Requests in flight | not limited by the client; each waits up to the request timeout (10 s) | `RequestTimeout` |
 | Message size | 65535-byte buffers; a message up to the server's MaxMessageSize and MaxChunkCount, or 2 MiB and 512 chunks when the server sets none | `Dialer` (`uacp.Acknowledge`) |
 | Variant array | 65535 elements over all dimensions (`ua.MaxVariantArrayLength`) | |
+| Acknowledgements | at most 4096 wait for the next Publish request, the newest (a limit of this client) | - |
 | Operations per request | the OperationLimits of the server (OPC 10000-5 §6.3.11): every service they apply to splits a larger request, see [operation limits](#operation-limits); `Call` sends one Method; `Client.Send` sends the request as it is; `ReadMulti` sends at most 32 nodes per Read | `ReadMultiWithChunkSize` |
 | Browse continuation points | not limited by the client; `BrowseAll` and `Node.BrowseAll` follow one continuation point per node until it is used up, within the server's MaxBrowseContinuationPoints | |
 | History continuation points | not limited by the client; `ReadHistoryAll` follows one and releases it when the iteration stops early | |
@@ -716,6 +733,12 @@ Browse per DataType it uses, in batches of 10) and keeps it by namespace
 URI, so the same types serve a reconnect to a server whose namespace table
 changed. A type registered in Go comes first; a value the client cannot
 decode keeps its `RawBody` and the call does not fail.
+
+The structures of one value have at most 2^20 fields more than it has bytes,
+and are decoded through at most 32 levels of Variants; the rest stays
+undecoded. The client keeps at most 10000 DataTypes and resolves no others
+then, and remembers at most 10000 encodings the server does not know. These
+are limits of this library.
 
 To send a value, load its DataType and fill a new structure; it encodes
 itself:
@@ -1014,6 +1037,11 @@ for msg := range notifyCh {
     }
 }
 ```
+
+A notification with an `Error` can be about a Publish request the server refused
+(`Bad_UserAccessDenied`, an HTTP status). Publishing has stopped then until the
+client recovers its connection or session; a lost connection is recovered
+without such an `Error` (see [With Auto-Reconnection](#with-auto-reconnection)).
 
 Builder options:
 - `Interval(d)` — Publishing interval (how often the server sends notifications to the client)
@@ -1878,9 +1906,9 @@ needs a session with the SecurityAdmin role over SignAndEncrypt:
 
 ```go
 c, _ := opcua.NewClient(endpoint,
-    opcua.SecurityPolicy(ua.SecurityPolicyURIBasic256Sha256),
-    opcua.SecurityMode(ua.MessageSecurityModeSignAndEncrypt),
+    opcua.SecurityFromEndpoint(ep, ua.UserTokenTypeUserName), // SignAndEncrypt
     opcua.Certificate(cert), opcua.PrivateKey(key),
+    opcua.TrustedCertificates(serverCert),
     opcua.AuthUsername("secadmin", password),
 )
 _ = c.Connect(ctx)
