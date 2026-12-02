@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	mrand "math/rand"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +73,9 @@ type channelBroker struct {
 	// WithResponseWriteTimeout and WithMaxPendingResponses.
 	writeTimeout time.Duration
 	maxPending   int
+	// inflight bounds the requests in flight of all channels
+	// (WithMaxRequestsInFlight); nil: no bound.
+	inflight *inflightLimiter
 
 	// limits counts the connections refused and closed at maxChannels.
 	limits *limitCounters
@@ -115,6 +119,10 @@ type channelBroker struct {
 	// (session_audit.go).
 	channelOpened func(sc *uasc.SecureChannel, id uint32, req *ua.OpenSecureChannelRequest, status ua.StatusCode, check certCheck)
 	channelClosed func(id uint32)
+
+	// admit paces the asymmetric work of OpenSecureChannel
+	// (WithHandshakeRate, Server.admitHandshake); nil admits all.
+	admit func(ctx context.Context, renewal bool, remote net.Addr, transport string, wait time.Duration) bool
 }
 
 // channelOpen reports whether the broker still serves the secure channel id.
@@ -203,6 +211,9 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 		}
 	}
 	cfg.ECCSignLegacyKeyLength = c.eccSignLegacyKeyLength
+	if c.admit != nil {
+		cfg.OpenSecureChannelAdmission = c.openAdmission(ctx, conn.RemoteAddr(), time.Now())
+	}
 
 	c.mu.Lock()
 	c.secureChannelID++
@@ -242,6 +253,9 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 
 	w = newChannelWriter(sc, conn, c.logger, c.writeTimeout, c.maxPending)
 	w.transport = transportOf(ctx)
+	if c.inflight != nil {
+		w.inflight = &inflightRequests{lim: c.inflight}
+	}
 
 	var assigned map[*uasc.SecureChannel]bool
 	if c.assigned != nil {
@@ -310,6 +324,25 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	return ctx.Err()
 }
 
+// openAdmission returns the OpenSecureChannelAdmission of a channel to
+// remote, registered at the given time. A new channel has as long to wait
+// for its token as it has to send its OpenSecureChannel request: the open
+// deadline of uacp, from registered. A renewal waits as long, from the
+// request, and then goes ahead.
+func (c *channelBroker) openAdmission(ctx context.Context, remote net.Addr, registered time.Time) func(renewal bool) error {
+	transport := transportOf(ctx)
+	return func(renewal bool) error {
+		wait := handshakeWait
+		if !renewal {
+			wait -= time.Since(registered)
+		}
+		if !c.admit(ctx, renewal, remote, transport, wait) {
+			return ua.StatusBadTCPServerTooBusy
+		}
+		return nil
+	}
+}
+
 // receive reads the requests of one channel and hands them to the request
 // handler until the channel ends.
 //
@@ -335,6 +368,10 @@ func (c *channelBroker) receive(ctx context.Context, sc *uasc.SecureChannel, w *
 	defer func() {
 		close(queue)
 		<-forwarded
+		// The requests forward did not hand on end here.
+		for in := range queue {
+			w.unread(in.reqID)
+		}
 	}()
 
 	// A panic while decoding a message cannot be attributed to a request
@@ -381,6 +418,10 @@ func (c *channelBroker) receive(ctx context.Context, sc *uasc.SecureChannel, w *
 				if !w.acquire(ctx) {
 					return
 				}
+				if !w.inflight.admit(ctx, w.done, msg.RequestID, 0, w.transport) {
+					w.release()
+					return
+				}
 				if err := w.send(msg.RequestID, fault); err != nil {
 					c.logger.Error("error sending service fault", "secure_channel_id", secureChannelID, "error", err)
 					return
@@ -419,6 +460,12 @@ func (c *channelBroker) receive(ctx context.Context, sc *uasc.SecureChannel, w *
 		// it reads the responses, and it keeps the queue from filling up: it
 		// has room for every slot.
 		if !w.acquire(ctx) {
+			return
+		}
+		// Then a place among the requests in flight of all channels
+		// (WithMaxRequestsInFlight): the channel is not read meanwhile.
+		if !w.inflight.admit(ctx, w.done, msg.RequestID, int64(msg.Memory()), w.transport) {
+			w.release()
 			return
 		}
 		queue <- inbound{reqID: msg.RequestID, req: msg.Request(), sc: sc, secureChannelID: secureChannelID, w: w}
@@ -532,8 +579,10 @@ func (c *channelBroker) forward(ctx context.Context, w *channelWriter, queue <-c
 	for in := range queue {
 		select {
 		case <-ctx.Done():
+			w.unread(in.reqID)
 			return
 		case <-w.done:
+			w.unread(in.reqID)
 			return
 		case c.msgChan <- in:
 		}

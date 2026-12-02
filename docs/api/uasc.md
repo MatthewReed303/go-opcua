@@ -400,6 +400,18 @@ type Config struct {
 	// that reads the channel and must not block.
 	OpenSecureChannelHook func(req *ua.OpenSecureChannelRequest, status ua.StatusCode)
 
+	// OpenSecureChannelAdmission, when set on a server SecureChannel, is
+	// called before the asymmetric cryptography of each chunk of an
+	// OpenSecureChannel request with a security policy other than None, on
+	// the goroutine that reads the channel; renewal reports whether the
+	// request renews the token of the open channel. It may block to pace
+	// that work. An error refuses the request: the channel sends the Error
+	// message Bad_TcpServerTooBusy ("A Server can control the how
+	// frequently a Client reconnects by waiting to return this error", OPC
+	// 10000-6 §7.1.5) and Receive returns the error. Nil admits every
+	// request.
+	OpenSecureChannelAdmission func(renewal bool) error
+
 	// HTTPSJSONContentType is the Content-Type of the requests of an
 	// https-uajson channel (NewHTTPSJSONChannel). Empty means
 	// HTTPSJSONContentType (Part 6 §7.4.2); HTTPSJSONContentTypeLegacy
@@ -563,11 +575,21 @@ type MessageBody struct {
 	RequestID       uint32
 	SecureChannelID uint32
 	Err             error
-	// contains filtered or unexported fields
+
+	// memory is about the memory body holds (ua.DecodeServiceMemory).
+
 }
 ```
 
 MessageBody is the content of a secure channel message sent between a client and a server and represents a service request or response.
+
+#### func (MessageBody) Memory
+
+```go
+func (b MessageBody) Memory() int
+```
+
+Memory returns about how many bytes of memory the decoded service object of the message holds, as ua.DecodeServiceMemory counts them; 0 for a message without one.
 
 #### func (MessageBody) Request
 

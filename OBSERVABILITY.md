@@ -99,8 +99,10 @@ below.
 | `HTTPSConnections`, `UAJSONConnections` | Connections of `opc.https` and of `opcua+uajson` (`WithMaxConnections` each) |
 | `Sessions`, `UnactivatedSessions` | Sessions (`WithMaxSessions`), and those not activated yet |
 | `QueuedPublishRequests` | Publish requests waiting in the queues of the sessions |
+| `RequestsInFlight`, `RequestBytesInFlight` | Requests of all transports received and not answered yet (`WithMaxRequestsInFlight`), and about the memory they hold decoded (`WithMaxRequestBytesInFlight`) |
 | `Subscriptions`, `OrphanedSubscriptions` | Subscriptions (`WithMaxSubscriptions`), and those whose session has ended |
 | `MonitoredItems` | Monitored items of all subscriptions (`WithMaxMonitoredItems`) |
+| `QueuedBytes`, `QueuedBytesLimit` | About how many bytes the subscriptions hold together (queues, items, messages kept for Republish, also of subscriptions whose session ended), and `WithMaxQueuedBytes` |
 | `BrowseContinuationPoints`, `QueryContinuationPoints`, `HistoryContinuationPoints` | Continuation points of all sessions |
 | `ContinuationPointBytes` | About how many bytes the Browse and Query continuation points hold together |
 
@@ -125,7 +127,10 @@ dropped thing (a CreateMonitoredItems request with 10 refused items counts
 | `retransmission_discarded` | The retransmission queue of a session drops an unacknowledged NotificationMessage |
 | `request_refused` | A request on `opc.https` or `opcua+uajson` is refused before it is served: HTTP 503 (too many being read), HTTP 413 (body above 2 MiB), Bad_ResourceUnavailable (too many of its client wait) |
 | `file_handle_rejected` | Open of a FileType object fails with Bad_TooManyOperations (`FileConfig.MaxHandles`) |
-| `admission_rejected` | A request is refused because accepting it would exceed a resource budget of the server; reserved, no limit counts it yet |
+| `admission_rejected` | CreateSubscription, or an item of CreateMonitoredItems, is Bad_OutOfMemory: the memory of the subscriptions (`WithMaxQueuedBytes`) is used up |
+| `request_backpressure` | A request waits before it is served because the requests in flight of the server reached `WithMaxRequestsInFlight` or `WithMaxRequestBytesInFlight`; its connection is not read meanwhile. Nothing is refused |
+| `handshake_delayed` | An OpenSecureChannel, TLS handshake, CreateSession or ActivateSession waited for a token of `WithHandshakeRate` and then went ahead (a renewal that waited 10 s in vain too) |
+| `handshake_refused` | One of them found no token in time: OpenSecureChannel `Bad_TcpServerTooBusy`, the TLS handshake failed, CreateSession or ActivateSession `Bad_ResourceUnavailable` |
 
 To be told as it happens, give `server.WithMetrics` a value that also
 implements `server.ResourceMetrics`:
@@ -141,8 +146,10 @@ func (m *metrics) OnLimit(kind server.LimitKind, transport string) {
 `OnLimit` is called synchronously on the goroutine that reached the limit,
 once per refused or dropped thing, and must not block. `transport` is
 `opc.tcp`, `opc.wss`, `opc.https` or `opcua+uajson` for
-`connection_refused`, `connection_evicted` and `request_refused`, and empty
-otherwise. For the queue kinds it is called with locks of the subscription
+`connection_refused`, `connection_evicted`, `request_refused` and
+`request_backpressure`, and for `handshake_delayed` and `handshake_refused` of
+OpenSecureChannel and TLS handshakes; empty otherwise, also for those of
+CreateSession and ActivateSession. For the queue kinds it is called with locks of the subscription
 held: it may call `ResourceUsage`, but no other method of the server. A
 `ServerMetrics` without `OnLimit` works as before; a panicking `OnLimit` is
 recovered and logged.

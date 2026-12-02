@@ -140,6 +140,9 @@ type Server struct {
 	// cpMemory is what the Browse and Query continuation points of all
 	// sessions hold (WithMaxContinuationPointBytes).
 	cpMemory cpMemory
+	// qpool is the budget of the memory of the subscriptions
+	// (WithMaxQueuedBytes).
+	qpool *queuePool
 
 	// eventItems tracks event-monitored-item filter state.
 	eventItems *eventItemRegistry
@@ -164,6 +167,12 @@ type Server struct {
 
 	// limits counts the limits the server reached (ResourceUsage).
 	limits *limitCounters
+	// inflight bounds the requests in flight over all transports
+	// (WithMaxRequestsInFlight, WithMaxRequestBytesInFlight).
+	inflight *inflightLimiter
+
+	// handshakes is the token bucket of WithHandshakeRate.
+	handshakes *handshakeLimiter
 
 	// histEventsAll marks the notifiers whose event history stores whole
 	// events (EnableEventHistory without a filter), keyed by NodeID.String().
@@ -292,8 +301,18 @@ type serverConfig struct {
 	responseWriteTimeout time.Duration
 	maxPendingResponses  int
 
+	// maxRequestsInFlight and maxRequestBytesInFlight are the limits of
+	// inflight_limits.go. Zero selects the default.
+	maxRequestsInFlight     int
+	maxRequestBytesInFlight int64
+
 	// maxConnections is the limit of WithMaxConnections.
 	maxConnections int
+
+	// handshakeRate and handshakeBurst are those of WithHandshakeRate. Zero
+	// selects the default.
+	handshakeRate  float64
+	handshakeBurst int
 
 	// maxSessions, maxSubscriptions and maxSubscriptionsPerSession are the
 	// limits of session_limits.go. Zero selects the default.
@@ -313,6 +332,7 @@ type serverConfig struct {
 	maxMonitoredItems                int
 	maxMonitoredItemsPerSession      int
 	maxQueuedPerSession              int
+	maxQueuedBytes                   int64
 	maxMonitoredItemsPerSubscription int
 	maxBrowseContinuationPoints      int
 	maxQueryContinuationPoints       int
@@ -519,6 +539,8 @@ func New(opts ...Option) (*Server, error) {
 
 	s.publishNamespaces()
 	s.limits = newLimitCounters(cfg.metrics, cfg.logger)
+	s.inflight = newInflightLimiter(cfg, func(transport string) { s.limitHit(limRequestBackpressure, transport, 1) })
+	s.handshakes = newHandshakeLimiter(cfg, systemClock{})
 	s.setHistoryCPs(nil)
 	s.disc = newDiscoveryManager(s)
 	s.ps.defaultPub = cfg.pubsubPublisherID()
@@ -607,6 +629,7 @@ func New(opts ...Option) (*Server, error) {
 	s.sb.idNamespace = s.diag.sessionNamespace
 	s.sb.removed = s.sessionRemoved
 	s.sb.limitHit = s.limitHit
+	s.qpool = newQueuePool(cfg.queuedBytesLimit(), cfg.subscriptionLimit())
 	s.sb.publishQueue = publishQueueSize(cfg.subscriptionsPerSessionLimit())
 
 	if cfg.pubsub != nil && s.PubSub() == nil {
@@ -664,6 +687,8 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 		},
 	}
 	s.limits = newLimitCounters(cfg.metrics, cfg.logger)
+	s.inflight = newInflightLimiter(cfg, func(transport string) { s.limitHit(limRequestBackpressure, transport, 1) })
+	s.handshakes = newHandshakeLimiter(cfg, systemClock{})
 	s.setHistoryCPs(nil)
 	s.disc = newDiscoveryManager(s)
 	s.ps.defaultPub = cfg.pubsubPublisherID()
@@ -673,6 +698,7 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 	s.diag = newServerDiagnostics(s, !cfg.diagnosticsOff)
 	s.sb.removed = s.sessionRemoved
 	s.sb.limitHit = s.limitHit
+	s.qpool = newQueuePool(cfg.queuedBytesLimit(), cfg.subscriptionLimit())
 	return s, nil
 }
 
@@ -1005,8 +1031,10 @@ func (s *Server) Start(ctx context.Context) error {
 	s.cb.checkTLSPeer = func(c *uacp.Conn) error { return s.push.checkTLSPeer(c.PeerCertificates()) }
 	s.cb.channelOpened = s.channelOpened
 	s.cb.channelClosed = s.channelClosed
+	s.cb.admit = s.admitHandshake
 	s.cb.writeTimeout = s.cfg.responseWriteTimeout
 	s.cb.maxPending = s.cfg.maxPendingResponses
+	s.cb.inflight = s.inflight
 
 	// Discovery: the mDNS responder, the cleanup of registered servers and
 	// the registration with other discovery servers. Only the multicast

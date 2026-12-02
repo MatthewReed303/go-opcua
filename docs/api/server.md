@@ -2580,9 +2580,25 @@ const (
 	// Bad_TooManyOperations: it has FileConfig.MaxHandles open.
 	LimitFileHandleRejected LimitKind = "file_handle_rejected"
 	// LimitAdmissionRejected: a request was refused because accepting it
-	// would exceed a resource budget of the server. No limit of the server
-	// counts it yet; it is reserved for budgets that span the server.
+	// would exceed a resource budget of the server: CreateSubscription, or
+	// an item of CreateMonitoredItems, was Bad_OutOfMemory because the
+	// memory of the subscriptions (WithMaxQueuedBytes) was used up.
 	LimitAdmissionRejected LimitKind = "admission_rejected"
+	// LimitRequestBackpressure: a request waited before it was served
+	// because the requests in flight had reached WithMaxRequestsInFlight or
+	// WithMaxRequestBytesInFlight; its connection was not read from
+	// meanwhile. No request is refused for it.
+	LimitRequestBackpressure LimitKind = "request_backpressure"
+	// LimitHandshakeDelayed: an OpenSecureChannel, a TLS handshake, a
+	// CreateSession or an ActivateSession waited for a token of
+	// WithHandshakeRate before its asymmetric cryptography, and then went
+	// ahead.
+	LimitHandshakeDelayed LimitKind = "handshake_delayed"
+	// LimitHandshakeRefused: one of them found no token of WithHandshakeRate
+	// in time and was refused: OpenSecureChannel with Bad_TcpServerTooBusy,
+	// the TLS handshake failed, CreateSession or ActivateSession with
+	// Bad_ResourceUnavailable.
+	LimitHandshakeRefused LimitKind = "handshake_refused"
 )
 ```
 
@@ -3020,6 +3036,9 @@ type MonitoredItem struct {
 
 	// What queue, lastSent and last take of the budgets, and what the item has
 	// been charged for them (value_budget.go).
+
+	// pooled is set once the item takes monitoredItemBytes of the memory
+	// budget of the server (queue_pool.go).
 
 	// isEvent marks an item on the EventNotifier attribute.
 
@@ -4337,6 +4356,26 @@ func WithDurableSubscriptions(d DurableSubscriptions) Option
 
 WithDurableSubscriptions sets the limits of durable subscriptions, or with Disabled turns SetSubscriptionDurable off. Without it, the server has durable subscriptions with the default limits.
 
+#### func WithHandshakeRate
+
+```go
+func WithHandshakeRate(perSecond float64, burst int) Option
+```
+
+WithHandshakeRate bounds the asymmetric cryptography the server does for clients that have not authenticated yet: the decryption and signatures of OpenSecureChannel requests that issue or renew a token, the signatures of CreateSession and ActivateSession, and the TLS handshakes of opc.https and opc.wss. Each of these takes a token from a bucket that perSecond tokens a second fill up to burst; one OpenSecureChannel takes a token per chunk. Operations with security policy None take none.
+
+What finds no token waits for one; nothing that was accepted is withdrawn:
+
+  - A new connection waits up to 10 s, the time it has to open its secure channel. Then OpenSecureChannel is refused with Bad\_TcpServerTooBusy (OPC 10000-6 §7.1.5: "A Server can control the how frequently a Client reconnects by waiting to return this error"), a TLS handshake fails, and CreateSession fails with Bad\_ResourceUnavailable (OPC 10000-4 §7.38.2), waiting at most its TimeoutHint.
+  - The renewal of an open secure channel and ActivateSession go first: they may use the last eighth of the burst, which new connections cannot, and wait before them. A renewal is never refused: after 10 s it goes ahead. ActivateSession fails with Bad\_ResourceUnavailable after up to 10 s (or its TimeoutHint); the session stays.
+  - New connections that wait get their tokens in turn by remote address (IP address, port ignored): an address with many waiting connections gets no more of them than an address with one.
+
+With WithParallelSessions(false) a CreateSession or ActivateSession that finds no token fails at once, so that it does not hold up the requests of every other session.
+
+The bucket is shared by all listeners of the server. Waits and refusals are counted as LimitHandshakeDelayed and LimitHandshakeRefused.
+
+The default rate is 200 a second. The default burst is two per connection of WithMaxConnections plus four per session of WithMaxSessions (2400 with their defaults), enough for every client of a restarted server to reconnect at once. Zero or a negative value selects the default; an infinite or NaN perSecond is an error.
+
 #### func WithIdentityExpiryDelay
 
 ```go
@@ -4531,6 +4570,18 @@ WithMaxQueryContinuationPoints sets how many QueryFirst continuation points one 
 
 The default is 5. Zero or a negative value selects the default.
 
+#### func WithMaxQueuedBytes
+
+```go
+func WithMaxQueuedBytes(n int64) Option
+```
+
+WithMaxQueuedBytes sets about how many bytes the subscriptions of the server hold together: the queues of their monitored items, the values those compare with or aggregate, the items themselves, and the NotificationMessages kept for Republish, also of subscriptions whose session has ended.
+
+Beyond it the queues of the items overflow as full ones do, CreateSubscription and the items of CreateMonitoredItems are Bad\_OutOfMemory, and NotificationMessages are smaller (64 KiB of notifications). Messages kept for Republish and subscriptions whose session ended are kept as before. Each subscription may always use 1/16 of it divided by WithMaxSubscriptions.
+
+The default is 3 GiB. Zero or a negative value selects the default.
+
 #### func WithMaxQueuedPerSession
 
 ```go
@@ -4540,6 +4591,32 @@ func WithMaxQueuedPerSession(n int) Option
 WithMaxQueuedPerSession sets how much the queues of the event and data items of a session and the raw values of its AggregateFilters hold together, in fields: an event counts its fields, a value two, and either one more per 64 bytes. A subscription has half of it. The queues overflow beyond it, as those that are full do; a value too large for what is left is Bad\_OutOfMemory. Those of a durable subscription have as much more as DurableSubscriptions.MaxQueueSize is larger than 10000.
 
 The default is 4194304, 256 MiB of large values. Zero or a negative value selects the default.
+
+#### func WithMaxRequestBytesInFlight
+
+```go
+func WithMaxRequestBytesInFlight(n int64) Option
+```
+
+WithMaxRequestBytesInFlight sets about how many bytes of memory the requests in flight (WithMaxRequestsInFlight) may hold together, over all connections and transports. A request is counted with its length and what the decoder counted for its arrays and structured values (a UA Binary message of n bytes takes at most 16 n bytes and 16 MiB more, see docs/encodings.md); a JSON request with the length of its document.
+
+It is enforced by back pressure, with the fair share and the bound of WithMaxRequestsInFlight: the requests in flight hold at most twice the limit, plus one request per connection. A request has been decoded when it is admitted, so a connection also holds the one request that waits.
+
+The default is 1 GiB. Zero or a negative value selects the default.
+
+#### func WithMaxRequestsInFlight
+
+```go
+func WithMaxRequestsInFlight(n int) Option
+```
+
+WithMaxRequestsInFlight sets how many requests the server has in flight at a time, over all connections and transports together (opc.tcp, opc.wss, opc.https and opcua+uajson): received, and not answered yet by the services or the application. Each takes a goroutine and its decoded request until it is answered; Publish requests that wait for a notification do not count.
+
+It is enforced by back pressure, never by refusing or dropping a request: a request beyond the limit waits until another one is answered, and its connection is not read from meanwhile, as at WithMaxPendingResponses. Each wait counts as LimitRequestBackpressure. On opc.https and opcua+uajson a request waits after it has been read, within the bounds of its session or network address (see WithMaxPendingResponses).
+
+One connection cannot take the limit from the others: a connection, or on opc.https and opcua+uajson a session or the network address of requests without one, that has fewer requests in flight than its fair share (the limit divided by those that have requests in flight or waiting, at least one) is admitted beyond the limit, up to twice the limit, and the first request of each is always admitted. The requests in flight may thus exceed the limit, by at most the limit again plus one request per connection.
+
+The default is WithMaxConnections × WithMaxPendingResponses (256000 with their defaults): the most the connections of opc.tcp and opc.wss could have in flight without this limit. Zero or a negative value selects the default.
 
 #### func WithMaxSessions
 
@@ -5613,7 +5690,7 @@ type ResourceMetrics interface {
 
 ResourceMetrics is told every time a limit of the server is reached. The value given to [WithMetrics](#func-withmetrics) receives the calls if it implements this interface as well as [ServerMetrics](#type-servermetrics); a ServerMetrics without OnLimit is used as before.
 
-OnLimit is called synchronously on the goroutine that reached the limit, once per refused or dropped thing, and must not block: increment a counter. transport is "opc.tcp", "opc.wss", "opc.https" or "opcua+uajson" for LimitConnectionRefused, LimitConnectionEvicted and LimitRequestRefused, and empty for the other kinds. For the queue kinds it is called with locks of the subscription held: it may call [Server.ResourceUsage](#func-server-resourceusage), which takes none of them, but no other method of the Server. A panicking OnLimit is recovered and logged.
+OnLimit is called synchronously on the goroutine that reached the limit, once per refused or dropped thing, and must not block: increment a counter. transport is "opc.tcp", "opc.wss", "opc.https" or "opcua+uajson" for LimitConnectionRefused, LimitConnectionEvicted, LimitRequestRefused and LimitRequestBackpressure, and LimitHandshakeDelayed and LimitHandshakeRefused of OpenSecureChannel and TLS handshakes, and empty for the other kinds and for those of CreateSession and ActivateSession. For the queue kinds it is called with locks of the subscription held: it may call [Server.ResourceUsage](#func-server-resourceusage), which takes none of them, but no other method of the Server. A panicking OnLimit is recovered and logged.
 
 ### type ResourceUsage
 
@@ -5635,6 +5712,12 @@ type ResourceUsage struct {
 	// queues of the sessions for a notification.
 	QueuedPublishRequests int
 
+	// RequestsInFlight are the requests of all transports received and not
+	// answered yet (WithMaxRequestsInFlight), RequestBytesInFlight about the
+	// memory they hold (WithMaxRequestBytesInFlight).
+	RequestsInFlight     int
+	RequestBytesInFlight int64
+
 	// Subscriptions are all subscriptions (WithMaxSubscriptions), the
 	// OrphanedSubscriptions of them those whose session has ended: they
 	// live until their lifetime expires or a client transfers them.
@@ -5642,6 +5725,11 @@ type ResourceUsage struct {
 	OrphanedSubscriptions int
 	// MonitoredItems are those of all subscriptions (WithMaxMonitoredItems).
 	MonitoredItems int
+	// QueuedBytes is about how many bytes the subscriptions hold together,
+	// those whose session ended included: queues, items and the messages
+	// kept for Republish. QueuedBytesLimit is WithMaxQueuedBytes.
+	QueuedBytes      int64
+	QueuedBytesLimit int64
 
 	// The continuation points the sessions hold together.
 	BrowseContinuationPoints  int
@@ -6144,6 +6232,9 @@ type Server struct {
 	// cpMemory is what the Browse and Query continuation points of all
 	// sessions hold (WithMaxContinuationPointBytes).
 
+	// qpool is the budget of the memory of the subscriptions
+	// (WithMaxQueuedBytes).
+
 	// eventItems tracks event-monitored-item filter state.
 
 	// alarms holds the conditions (Part 9).
@@ -6161,6 +6252,11 @@ type Server struct {
 	// take histMu (setHistoryCPs).
 
 	// limits counts the limits the server reached (ResourceUsage).
+
+	// inflight bounds the requests in flight over all transports
+	// (WithMaxRequestsInFlight, WithMaxRequestBytesInFlight).
+
+	// handshakes is the token bucket of WithHandshakeRate.
 
 	// histEventsAll marks the notifiers whose event history stores whole
 	// events (EnableEventHistory without a filter), keyed by NodeID.String().
@@ -7449,6 +7545,9 @@ type Subscription struct {
 	// the items with queued events
 	// evWeight is what the queued events take of the budgets, evAccount the
 	// counter of the session they take it from (event_budget.go).
+
+	// poolBytes is what the subscription holds of the memory budget of the
+	// server (queue_pool.go).
 
 	// durable is set by SetSubscriptionDurable (subscription_durable.go):
 	// the subscription has the lifetime and queue sizes of a durable

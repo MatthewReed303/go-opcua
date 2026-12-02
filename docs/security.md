@@ -1935,9 +1935,59 @@ Before a secure channel is open, and on a channel without security, a peer is no
 - **Memory.** The values of a UA Binary message take at most 16 bytes of memory for each byte of the message and 16 MiB more ([encodings.md](encodings.md#limits-and-hostile-input)); a message beyond it fails with `Bad_EncodingLimitsExceeded`.
 - **Lengths.** The length of a String, ByteString or ExtensionObject body is compared with the bytes that follow it, as an unsigned number, before the value is read, so a 32-bit build takes the same lengths as a 64-bit one. A Variant array has at most `ua.MaxVariantArrayLength` elements and never more than bytes follow its length (every element takes at least one byte); it is refused before it is allocated, and its decoding stops at the first element or dimension that does not decode.
 - **Requests in flight.** A server takes 256 requests of a channel at a time (`WithMaxPendingResponses`). The clients of `opc.https` and `opcua+uajson` share a channel: there it is 256 of each Session that was activated on the channel, and of the other requests of each network address. Sessions have 4096 of a channel together and the others 1024, apart from each other, so that Sessions keep nobody from GetEndpoints and CreateSession. As many again wait for their turn, in their order; more are refused with `Bad_ResourceUnavailable`. A request whose client has gone gives its place back when the server has answered or dropped it.
+- **Requests in flight of the server.** Over all connections and transports together the server has at most `WithMaxConnections` × `WithMaxPendingResponses` requests (256000) and about 1 GiB of decoded requests in flight (`WithMaxRequestsInFlight`, `WithMaxRequestBytesInFlight`). A request is counted with its length and the memory the decoder counted for it (`ua.DecodeServiceMemory`). Beyond either limit a request waits and its connection is not read; nothing is refused, each wait counts as `request_backpressure`. A connection (on `opc.https` and `opcua+uajson` a Session or network address) below its fair share of the limit is admitted up to twice the limit, and its first request always, so that one client whose requests the application holds cannot keep the others out. The decoded requests are thus bounded by twice the limit plus about two requests per connection.
 - **Connections.** A server has 1000 SecureChannels, 1000 connections of `opc.https` and 1000 of `opcua+uajson` (`WithMaxConnections`). At the limit a new one takes the place of the oldest unused SecureChannel that has no Session (Part 4 §5.6.2.1), or of the connection that has had no request for the longest time. Without one, on `opc.tcp` and `opc.wss`, the new connection gets `Bad_TcpServerTooBusy`; it is closed on the others. A listener has 256 connections in the handshake (TLS, WebSocket, HEL/ACK); the oldest of them makes room.
 - **HTTPS.** 10 s for the headers of a request and 10 s for its body, of a request that is refused too. 64 requests of one network address and 512 in all are read and decoded at the same time; more get the HTTP status 503. Every answer has the response write timeout (`WithResponseWriteTimeout`).
 - **Padding.** The padding sizes of a decrypted chunk are checked against its length; a chunk that does not hold them fails with `Bad_SecurityChecksFailed`.
+- **Asymmetric cryptography.** A server spends at most 200 tokens a second, after a burst of 2400, on the asymmetric cryptography of clients that have not authenticated yet (`WithHandshakeRate`, below).
+
+### Asymmetric cryptography before authentication
+
+An OpenSecureChannel request, the signatures of CreateSession and
+ActivateSession and a TLS handshake cost the server far more CPU than the
+client needs to send them. `WithHandshakeRate(perSecond, burst)` paces that
+work with one token bucket for all listeners of the server:
+
+- What takes a token: each chunk of an OpenSecureChannel request that issues or renews a token with a policy other than None, before it is decrypted and verified; a CreateSession on a secured channel, before the client certificate is validated and the response signed; an ActivateSession on a secured channel or with a user identity token, before its signatures are verified and the token decrypted; a TLS handshake of `opc.https` and `opc.wss`, once the ClientHello has arrived.
+- Waiting, not withdrawing. What finds no token waits for one. A new connection waits up to 10 s, the time it has to open its secure channel; then its OpenSecureChannel is answered with `Bad_TcpServerTooBusy` and the connection closed ("A Server can control the how frequently a Client reconnects by waiting to return this error", OPC 10000-6 §7.1.5), its TLS handshake fails, or its CreateSession fails with `Bad_ResourceUnavailable` (OPC 10000-4 §7.38.2, Table 178), after at most its TimeoutHint. An open secure channel or a session is never closed for the bound.
+- Priority. Renewals of open secure channels and ActivateSession wait before new connections and may use the last eighth of the burst, which new connections cannot. A renewal is never refused: after 10 s it goes ahead and the bucket goes into debt. ActivateSession fails with `Bad_ResourceUnavailable` after up to 10 s; the session stays.
+- Share of an address. New connections that wait get the tokens in turn by IP address, so one address with many connections gets no more of them than one with a single connection, while an address alone gets all of them. The requests of `opc.https` and `opcua+uajson` take their turns as one address.
+- Without parallel sessions (`WithParallelSessions(false)`) CreateSession and ActivateSession do not wait: the requests of all sessions are handled one after the other.
+- Waits and refusals are counted as `handshake_delayed` and `handshake_refused` ([OBSERVABILITY.md](../OBSERVABILITY.md#resource-limits)).
+
+The server's CPU time per operation, measured on an Apple M1 (8 cores,
+GOMAXPROCS 8, Go 1.27.4; `go test -run '^$' -bench 'BenchmarkServer(OpenSecureChannel|SessionSignatures)' ./uasc/`
+and `-bench BenchmarkTLSHandshake ./server/`), RSA-2048 and the curve of the
+policy, SignAndEncrypt, without trust-list validation:
+
+| Policy | OpenSecureChannel issue | renew | CreateSession signature | ActivateSession verification |
+|---|---|---|---|---|
+| Basic256Sha256 | 8.8 ms | 7.4 ms | 1.7 ms | 0.08 ms |
+| Aes128_Sha256_RsaOaep | 7.9 ms | 6.8 ms | 1.4 ms | 0.10 ms |
+| Aes256_Sha256_RsaPss | 8.6 ms | 7.4 ms | 1.4 ms | 0.13 ms |
+| ECC_nistP256 | 0.84 ms | 0.66 ms | 0.08 ms | 0.14 ms |
+| ECC_nistP384 | 3.4 ms | 2.8 ms | 0.24 ms | 0.74 ms |
+| ECC_brainpoolP256r1 | 11.6 ms | 13.6 ms | 3.8 ms | 7.4 ms |
+| ECC_brainpoolP384r1 | 34.9 ms | 34.7 ms | 6.6 ms | 14.1 ms |
+| ECC_curve25519 | 0.78 ms | 0.75 ms | 0.08 ms | 0.08 ms |
+| ECC_curve448 | 2.1 ms | 2.0 ms | 0.23 ms | 0.22 ms |
+
+A full TLS handshake took 2.9 ms with an RSA-2048 certificate and 1.4 ms with
+P-256, client and server together. Under a sustained load of new RSA-2048
+secure channels the server opened about 500 to 600 channels a second; a Read of an established session meanwhile took 19 ms
+(median) and up to 2.7 s, against 0.5 ms and 9 ms (99th percentile) without
+them. With the default bound the server opened 200 a second and the Read took
+0.6 ms (median) and 26 ms (99th percentile). The machine was shared with
+other work during these runs: the figures show the proportions, not the
+capacity of an M1.
+
+The defaults follow from these figures:
+
+- **Rate 200 a second.** 200 RSA-2048 OpenSecureChannel requests a second are about 1.7 CPUs, a fifth of the machine measured; 200 with ECC_nistP256 a sixth of a CPU. With the Brainpool policies the same rate costs several CPUs: a server that offers them on a small machine sets a lower rate.
+- **Burst: 2 per connection of `WithMaxConnections` and 4 per session of `WithMaxSessions`** (2400 with their defaults). After a restart every client reconnects at once: 1000 OpenSecureChannel requests and 100 sessions created and activated are 1200 tokens, half the burst. They do not wait; neither do the retries of clients whose first attempt failed. A server configured for more connections or sessions gets a burst to match.
+
+Zero or a negative value selects the default; there is no setting without a
+bound.
 
 ## Sessions and SecureChannels (Server)
 
@@ -2012,6 +2062,7 @@ Size the limits to the clients you expect: an engineering tool and a few HMIs ne
 | `WithMaxMonitoredItemsPerSubscription(n)` | 10000 | as above |
 | `WithMaxMonitoredItemsPerSession(n)` | 20000 | as above |
 | `WithMaxQueuedPerSession(n)` | 4194304 fields per session, half of it per subscription | The queues of event and data items overflow, see below |
+| `WithMaxQueuedBytes(n)` | about 3 GiB for the memory of all subscriptions | The queues overflow; CreateSubscription and CreateMonitoredItems items: `Bad_OutOfMemory`; see below |
 | `WithMaxBrowseContinuationPoints(n)` | 10 per session | Browse, BrowseNext: see below |
 | `WithMaxQueryContinuationPoints(n)` | 5 per session | QueryFirst: see below |
 | `WithMaxContinuationPointBytesPerSession(n)` | about 16 MiB per session for its Browse points, as many for its Query points | Browse: `Bad_NoContinuationPoints` for the operation; QueryFirst: `Bad_OutOfMemory`; see below |
@@ -2024,6 +2075,7 @@ The values in force are published in ServerCapabilities (`OperationLimits`, `Max
 - The event queue of an event monitored item holds its revised QueueSize (default 1000 for QueueSize 0, at most 10000). On overflow an `EventQueueOverflowEventType` event marks the loss (Part 4 §5.13.1.5): with DiscardOldest the oldest event is dropped and the overflow event heads the queue, otherwise the new event is dropped.
 - That QueueSize is at most 2^20 divided by the number of SelectClauses: the fields an event item queues are bounded, not only its events. A panic of the server's code while an event is delivered to an item is logged and does not end the process.
 - The queues of the event and data items of a subscription, and the raw values that the AggregateFilters of its items keep, hold at most 2^21 fields together, those of the subscriptions of a session 2^22 (`WithMaxQueuedPerSession`). A data value counts as two fields, and 64 bytes of a large field or value as one more. The last value of a data item, which the next one is compared with, counts too. Beyond that a queue overflows as a full one does, and an AggregateFilter drops its oldest raw values: the next value of its item has the Overflow bit when the QueueSize is greater than 1 (Part 4 §7.38.1). A value that is too large for what an empty queue has left is reported as `Bad_OutOfMemory` (Part 4 §7.38.2), and sampled again after a second or the sampling interval. The queues of a durable subscription are larger in the ratio of `DurableSubscriptions.MaxQueueSize` to 10000. These are limits of this library.
+- The subscriptions of the server hold about 3 GiB together (`WithMaxQueuedBytes`): the queues and raw values above (80 bytes per field), 2.5 KiB per monitored item, and the NotificationMessages kept for Republish (the 10 newest as their notifications, older ones as their encoding). A subscription whose session ended keeps what it holds until its lifetime expires or a client transfers it (Part 4 §5.14.1.1), and a retransmission queue keeps its messages until they are acknowledged or it is full (§5.14.1.1): the budget never takes back what the server accepted. It is kept where something new is accepted. Beyond it a queue overflows as a full one does. While it is used up, CreateSubscription and each item of CreateMonitoredItems are `Bad_OutOfMemory` ("Not enough memory to complete the operation", Part 4 §7.38.2, Table 178), and a NotificationMessage has at most 64 KiB of notifications, the rest following with MoreNotifications. Each subscription may always use 1/16 of the budget divided by `WithMaxSubscriptions` (about 192 KiB by default), so a party that uses up the rest does not stop the others. The default is above the about 1.7 GiB that 100000 monitored items with full queues of numbers take as it counts them. These are limits of this library.
 - A history of a `Historian` (the samples of a node, its modifications, its Annotations, the events of a notifier) has at most 16 MiB of values, or 64 bytes for each value that `EnableNode` or `EnableEvents` asked for if that is more (`Historian.SetMaxBytes`); beyond it the oldest go, as beyond the number of values. A HistoryUpdate of a value larger than all of it is `Bad_OutOfMemory`. Others are served between the values of a large HistoryUpdate.
 - The notifications of one NotificationMessage have about 1 MiB together, less for a client that takes smaller responses (the MaxMessageSize and MaxChunkCount of its Hello, the MaxResponseMessageSize of its CreateSession); the rest follows with MoreNotifications. The largest fields of an event that its client cannot take (2 MiB for one that does not say) are `Bad_ResponseTooLarge`.
 - An EventFilter has at most 1024 SelectClauses (`Bad_EventFilterInvalid` beyond) and its WhereClause at most 256 elements with 4096 operands in all (`Bad_ContentFilterInvalid`). The evaluation of the WhereClause for one event takes at most 2^19 steps, where a step is an element, a compared value or a part of a Like pattern or text; the operators beyond are NULL. The WhereClauses and SelectClauses of the items of one session take at most 2^21 steps for one event, a field one and the IndexRange of a clause as many as its value has bytes; an item left without has an `EventQueueOverflowEventType` event in the place of the event. These are limits of this library.
@@ -2066,6 +2118,7 @@ A client makes a `MemoryFile` at most 16 MiB large (`MaxSize`), and a `MemoryDir
 - [ ] Implement `AccessController` for fine-grained server authorization
 - [ ] Set a WriteMask only on the attributes clients must change
 - [ ] Size `WithMaxConnections`, `WithMaxSessions`, `WithMaxSubscriptions` and `WithMaxSubscriptionsPerSession` to the clients you expect
+- [ ] With the Brainpool policies, or on a small machine, lower `WithHandshakeRate` to what its CPUs can do beside the established sessions
 - [ ] Keep `WithOperationLimits` and the monitored item limits as small as the clients allow; enable `WithQuery` only where clients need it
 - [ ] With `WithPushManagement`, grant SecurityAdmin to authenticated users only and persist changes with `pushstore.OpenDir` (or another `CertificateStore`) if they must survive a restart; keep its directory on local storage, owned by the server's user
 - [ ] On a Local Discovery Server, keep secured registration (no `LDSAllowInsecureRegistration`) and configure `WithClientTrustList`

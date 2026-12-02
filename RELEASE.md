@@ -1,5 +1,58 @@
 # go-opcua Releases
 
+## v1.49.0
+
+**Date:** 2026-12-02
+**Previous release:** v1.48.1
+
+Budgets of the memory and work of a server as a whole, kept where it accepts something.
+Check [docs/upgrading.md](docs/upgrading.md#to-v1490) before the upgrade.
+
+### Added
+
+- `WithMaxQueuedBytes` (default 3 GiB) bounds what the subscriptions of a server hold
+  together: the queues of their monitored items and the values those compare with or
+  aggregate, the items themselves, and the NotificationMessages kept for Republish, also of
+  subscriptions whose session ended. What the server accepted it keeps: a retransmission
+  queue keeps its messages until they are acknowledged or it is full, and a subscription
+  whose session ended lives its lifetime (OPC 10000-4 §5.14.1.1). Beyond the budget the
+  queues overflow as full ones do (§5.13.1.5); while it is used up, CreateSubscription and
+  each item of CreateMonitoredItems are `Bad_OutOfMemory` ("Not enough memory to complete
+  the operation", Part 4 §7.38.2, Table 178), and a NotificationMessage has at most 64 KiB
+  of notifications, the rest following with moreNotifications (§5.14.5.2). Each
+  subscription may always use 1/16 of the budget divided by `WithMaxSubscriptions`.
+- `ResourceUsage.QueuedBytes` and `QueuedBytesLimit`; `LimitAdmissionRejected` counts the
+  refusals of the budget.
+- `WithMaxRequestsInFlight` and `WithMaxRequestBytesInFlight` bound the requests a server
+  has received and not answered yet, over `opc.tcp`, `opc.wss`, `opc.https` and
+  `opcua+uajson` together (defaults: `WithMaxConnections` × `WithMaxPendingResponses`, and
+  1 GiB of decoded requests). Beyond them a request waits and its connection is not read;
+  nothing is refused. A connection, or a Session or address on `opc.https` and
+  `opcua+uajson`, below its fair share is still admitted, up to twice the limit, and its
+  first request always.
+- `LimitRequestBackpressure` (`request_backpressure`) counts each request that waits;
+  `ResourceUsage.RequestsInFlight` and `RequestBytesInFlight` are the gauges.
+- `ua.DecodeServiceMemory` and `uasc.MessageBody.Memory`: about how much memory a decoded
+  service message holds.
+- `WithHandshakeRate(perSecond, burst)` paces the asymmetric cryptography a server does for
+  clients that have not authenticated yet: OpenSecureChannel with a security policy other
+  than None, the signatures of CreateSession and ActivateSession, and the TLS handshakes of
+  `opc.wss` and `opc.https`. All listeners share one token bucket (default 200 a second,
+  burst 2 per connection and 4 per session of the configured limits, 2400). Renewals and
+  ActivateSession go first, and a renewal is never refused; waiting new connections take
+  turns by IP address. A new handshake that finds no token within 10 s is refused:
+  OpenSecureChannel with `Bad_TcpServerTooBusy` ("A Server can control the how frequently a
+  Client reconnects by waiting to return this error", OPC 10000-6 §7.1.5), CreateSession
+  and ActivateSession with `Bad_ResourceUnavailable` (Part 4 §7.38.2, within their
+  TimeoutHint), a TLS handshake fails. Channels and sessions already established are never
+  closed.
+- `LimitHandshakeDelayed` (`handshake_delayed`) and `LimitHandshakeRefused`
+  (`handshake_refused`).
+- `uasc.Config.OpenSecureChannelAdmission` is called before the asymmetric work of each
+  OpenSecureChannel chunk with a security policy other than None.
+
+---
+
 ## v1.48.1
 
 **Date:** 2026-12-02

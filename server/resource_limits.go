@@ -74,9 +74,25 @@ const (
 	// Bad_TooManyOperations: it has FileConfig.MaxHandles open.
 	LimitFileHandleRejected LimitKind = "file_handle_rejected"
 	// LimitAdmissionRejected: a request was refused because accepting it
-	// would exceed a resource budget of the server. No limit of the server
-	// counts it yet; it is reserved for budgets that span the server.
+	// would exceed a resource budget of the server: CreateSubscription, or
+	// an item of CreateMonitoredItems, was Bad_OutOfMemory because the
+	// memory of the subscriptions (WithMaxQueuedBytes) was used up.
 	LimitAdmissionRejected LimitKind = "admission_rejected"
+	// LimitRequestBackpressure: a request waited before it was served
+	// because the requests in flight had reached WithMaxRequestsInFlight or
+	// WithMaxRequestBytesInFlight; its connection was not read from
+	// meanwhile. No request is refused for it.
+	LimitRequestBackpressure LimitKind = "request_backpressure"
+	// LimitHandshakeDelayed: an OpenSecureChannel, a TLS handshake, a
+	// CreateSession or an ActivateSession waited for a token of
+	// WithHandshakeRate before its asymmetric cryptography, and then went
+	// ahead.
+	LimitHandshakeDelayed LimitKind = "handshake_delayed"
+	// LimitHandshakeRefused: one of them found no token of WithHandshakeRate
+	// in time and was refused: OpenSecureChannel with Bad_TcpServerTooBusy,
+	// the TLS handshake failed, CreateSession or ActivateSession with
+	// Bad_ResourceUnavailable.
+	LimitHandshakeRefused LimitKind = "handshake_refused"
 )
 
 // The transports OnLimit names for the connection limits.
@@ -107,6 +123,9 @@ const (
 	limRequestRefused
 	limFileHandleRejected
 	limAdmissionRejected
+	limRequestBackpressure
+	limHandshakeDelayed
+	limHandshakeRefused
 	numLimits
 )
 
@@ -127,6 +146,9 @@ var limitKinds = [numLimits]LimitKind{
 	LimitRequestRefused,
 	LimitFileHandleRejected,
 	LimitAdmissionRejected,
+	LimitRequestBackpressure,
+	LimitHandshakeDelayed,
+	LimitHandshakeRefused,
 }
 
 // ResourceMetrics is told every time a limit of the server is reached. The
@@ -137,11 +159,13 @@ var limitKinds = [numLimits]LimitKind{
 // OnLimit is called synchronously on the goroutine that reached the limit,
 // once per refused or dropped thing, and must not block: increment a
 // counter. transport is "opc.tcp", "opc.wss", "opc.https" or
-// "opcua+uajson" for LimitConnectionRefused, LimitConnectionEvicted and
-// LimitRequestRefused, and empty for the other kinds. For the queue kinds it
-// is called with locks of the subscription held: it may call
-// [Server.ResourceUsage], which takes none of them, but no other method of
-// the Server. A panicking OnLimit is recovered and logged.
+// "opcua+uajson" for LimitConnectionRefused, LimitConnectionEvicted,
+// LimitRequestRefused and LimitRequestBackpressure, and LimitHandshakeDelayed
+// and LimitHandshakeRefused of OpenSecureChannel and TLS handshakes, and empty
+// for the other kinds and for those of CreateSession and ActivateSession. For
+// the queue kinds it is called with locks of the subscription held: it may
+// call [Server.ResourceUsage], which takes none of them, but no other method
+// of the Server. A panicking OnLimit is recovered and logged.
 type ResourceMetrics interface {
 	OnLimit(kind LimitKind, transport string)
 }
@@ -241,6 +265,12 @@ type ResourceUsage struct {
 	// queues of the sessions for a notification.
 	QueuedPublishRequests int
 
+	// RequestsInFlight are the requests of all transports received and not
+	// answered yet (WithMaxRequestsInFlight), RequestBytesInFlight about the
+	// memory they hold (WithMaxRequestBytesInFlight).
+	RequestsInFlight     int
+	RequestBytesInFlight int64
+
 	// Subscriptions are all subscriptions (WithMaxSubscriptions), the
 	// OrphanedSubscriptions of them those whose session has ended: they
 	// live until their lifetime expires or a client transfers them.
@@ -248,6 +278,11 @@ type ResourceUsage struct {
 	OrphanedSubscriptions int
 	// MonitoredItems are those of all subscriptions (WithMaxMonitoredItems).
 	MonitoredItems int
+	// QueuedBytes is about how many bytes the subscriptions hold together,
+	// those whose session ended included: queues, items and the messages
+	// kept for Republish. QueuedBytesLimit is WithMaxQueuedBytes.
+	QueuedBytes      int64
+	QueuedBytesLimit int64
 
 	// The continuation points the sessions hold together.
 	BrowseContinuationPoints  int
@@ -279,6 +314,7 @@ func (s *Server) ResourceUsage() ResourceUsage {
 	if wj != nil {
 		u.UAJSONConnections = wj.count()
 	}
+	u.RequestsInFlight, u.RequestBytesInFlight = s.inflight.usage()
 
 	sessions := s.sb.all()
 	live := make(map[*session]bool, len(sessions))
@@ -297,6 +333,7 @@ func (s *Server) ResourceUsage() ResourceUsage {
 	if s.diag != nil {
 		u.MonitoredItems = s.diag.itemCount()
 	}
+	u.QueuedBytes, u.QueuedBytesLimit = s.queuedBytes()
 
 	if s.view != nil {
 		u.BrowseContinuationPoints = s.view.store().len()
