@@ -2514,6 +2514,80 @@ func LDSSkipServerURICheck() LDSOption
 
 LDSSkipServerURICheck accepts a registration on a secured channel whose ServerUri is not the application URI of the certificate the channel was opened with. Without it an application can only register (and unregister) itself. It still needs a channel opened with a client certificate: a channel without one (opc.https, opcua+uajson) is treated like one without security, see LDSAllowInsecureRegistration.
 
+### type LimitKind
+
+```go
+type LimitKind string
+```
+
+LimitKind names what the server did when one of its limits was reached: it refused something, or made room by dropping something older. The values are stable strings, suited as metric labels.
+
+```go
+const (
+	// LimitConnectionRefused: a new connection was refused because the
+	// server has as many as WithMaxConnections allows and none can make
+	// room (opc.tcp and opc.wss: Bad_TcpServerTooBusy).
+	LimitConnectionRefused LimitKind = "connection_refused"
+	// LimitConnectionEvicted: a connection without a session (opc.tcp,
+	// opc.wss) or without a request (opc.https, opcua+uajson) was closed to
+	// make room for a new one.
+	LimitConnectionEvicted LimitKind = "connection_evicted"
+	// LimitSessionRejected: CreateSession failed with Bad_TooManySessions.
+	LimitSessionRejected LimitKind = "session_rejected"
+	// LimitSessionReclaimed: an activated session whose secure channel was
+	// gone was closed to make room for a new one (WithMaxSessions).
+	LimitSessionReclaimed LimitKind = "session_reclaimed"
+	// LimitPendingSessionEvicted: a session that was not activated was
+	// closed to make room for a new one (WithMaxSessions).
+	LimitPendingSessionEvicted LimitKind = "pending_session_evicted"
+	// LimitSubscriptionRejected: CreateSubscription failed, or a
+	// TransferSubscriptions result was, Bad_TooManySubscriptions.
+	LimitSubscriptionRejected LimitKind = "subscription_rejected"
+	// LimitMonitoredItemRejected: an item of CreateMonitoredItems got
+	// Bad_TooManyMonitoredItems.
+	LimitMonitoredItemRejected LimitKind = "monitored_item_rejected"
+	// LimitContinuationPointRejected: an operation of Browse or HistoryRead
+	// got Bad_NoContinuationPoints, or a QueryFirst got Bad_OutOfMemory
+	// because its continuation point did not fit
+	// WithMaxContinuationPointBytesPerSession or WithMaxContinuationPointBytes.
+	LimitContinuationPointRejected LimitKind = "continuation_point_rejected"
+	// LimitContinuationPointEvicted: a continuation point of an earlier
+	// Browse, QueryFirst or HistoryRead of the session was freed to make
+	// room for a new one.
+	LimitContinuationPointEvicted LimitKind = "continuation_point_evicted"
+	// LimitPublishRequestEvicted: a queued Publish request was answered
+	// with Bad_TooManyPublishRequests to make room for a new one.
+	LimitPublishRequestEvicted LimitKind = "publish_request_evicted"
+	// LimitQueueOverflow: a full queue of a monitored item dropped a
+	// notification (the overflow of MonitoringQueueOverflowCount and
+	// EventQueueOverflowCount), or the queue of the events an application
+	// sends on a subscription's EventNotifyChannel dropped its oldest.
+	LimitQueueOverflow LimitKind = "queue_overflow"
+	// LimitQueueStarved: a data monitored item reported Bad_OutOfMemory
+	// instead of a value: the queue budget (WithMaxQueuedPerSession) had no
+	// room for it.
+	LimitQueueStarved LimitKind = "queue_starved"
+	// LimitRetransmissionDiscarded: the retransmission queue of a session
+	// was full and dropped its oldest NotificationMessage before it was
+	// acknowledged.
+	LimitRetransmissionDiscarded LimitKind = "retransmission_discarded"
+	// LimitRequestRefused: a request on opc.https or opcua+uajson was
+	// refused before it was served: too many requests being read (HTTP
+	// 503), a body above 2 MiB (HTTP 413), or too many requests of its
+	// client waiting to be served (Bad_ResourceUnavailable).
+	LimitRequestRefused LimitKind = "request_refused"
+	// LimitFileHandleRejected: Open of a FileType object failed with
+	// Bad_TooManyOperations: it has FileConfig.MaxHandles open.
+	LimitFileHandleRejected LimitKind = "file_handle_rejected"
+	// LimitAdmissionRejected: a request was refused because accepting it
+	// would exceed a resource budget of the server. No limit of the server
+	// counts it yet; it is reserved for budgets that span the server.
+	LimitAdmissionRejected LimitKind = "admission_rejected"
+)
+```
+
+The kinds of limits the server counts. Each is counted once per refused or dropped thing: a CreateMonitoredItems request of which 10 items are refused counts 10 LimitMonitoredItemRejected.
+
 ### type LimitState
 
 ```go
@@ -4381,6 +4455,28 @@ At the limit a new connection takes the place of the one that has been unused lo
 
 The default is 1000. Zero or a negative value selects the default. A limit below that of the sessions (WithMaxSessions) keeps clients out that could have one.
 
+#### func WithMaxContinuationPointBytes
+
+```go
+func WithMaxContinuationPointBytes(n int) Option
+```
+
+WithMaxContinuationPointBytes sets about how many bytes of memory the Browse and Query continuation points of all sessions may hold together. A new point that does not fit frees those of earlier requests of its own session only, as WithMaxContinuationPointBytesPerSession describes, and is refused as there when that is not enough.
+
+The default is 128 MiB. Zero or a negative value selects the default.
+
+#### func WithMaxContinuationPointBytesPerSession
+
+```go
+func WithMaxContinuationPointBytesPerSession(n int) Option
+```
+
+WithMaxContinuationPointBytesPerSession sets about how many bytes of memory the Browse continuation points of one session may hold, and as many its Query continuation points: a Browse point keeps the References not yet returned, a Query point the nodes not yet looked at and the ContentFilter.
+
+A Browse or QueryFirst whose new point does not fit frees those of earlier requests of the session, the oldest first, as for the number of points (Part 4 §7.9). When that is not enough, nothing is freed: the Browse operation is Bad\_NoContinuationPoints, "all continuation points have been allocated" (Part 4 Table 179), and the QueryFirst is Bad\_OutOfMemory, "Not enough memory to complete the operation" (Part 4 Table 178). The other operations of the Browse go on. A BrowseNext or QueryNext is never refused: its new point holds less than the one it continues.
+
+The default is 16 MiB, the References of a node with about 200000 of them. Zero or a negative value selects the default.
+
 #### func WithMaxMonitoredItems
 
 ```go
@@ -4451,9 +4547,21 @@ The default is 4194304, 256 MiB of large values. Zero or a negative value select
 func WithMaxSessions(n int) Option
 ```
 
-WithMaxSessions sets how many sessions the server keeps at a time, activated or not. CreateSession fails with Bad\_TooManySessions when the server has that many (Part 4 §5.7.2.3); a session that is closed or times out frees its place. The limit is published as ServerCapabilities.MaxSessions (Part 5 §6.3.2).
+WithMaxSessions sets how many sessions the server keeps at a time, activated or not. A session that is closed or times out frees its place. At the limit a CreateSession closes the oldest session that is not activated, of any SecureChannel: "the Server shall close the oldest Session that is not activated before reaching the maximum number of supported Sessions" (OPC 10000-4 §5.7.2). Without one it closes a session whose SecureChannel is gone (see docs/security.md), and without that it fails with Bad\_TooManySessions (Part 4 §5.7.2.3). An activated session on an open SecureChannel is never closed for a new one. The limit is published as ServerCapabilities.MaxSessions (Part 5 §6.3.2).
 
 The default is 100. Zero or a negative value selects the default.
+
+#### func WithMaxSubscriptionLifetime
+
+```go
+func WithMaxSubscriptionLifetime(d time.Duration) Option
+```
+
+WithMaxSubscriptionLifetime sets the longest lifetime the server grants a subscription: CreateSubscription and ModifySubscription revise the requested parameters so that RevisedPublishingInterval × RevisedLifetimeCount is at most d. "The Server should attempt to honour the Client request for this parameter, but may negotiate this value up or down to meet its own constraints" (Part 4 §5.14.2.2, §5.14.3.2): the LifetimeCount is lowered first, then the MaxKeepAliveCount, so that the LifetimeCount stays at least three times the MaxKeepAliveCount, and the PublishingInterval when even the smallest counts take longer than d.
+
+A subscription whose session is closed without DeleteSubscriptions, or times out, stays for this lifetime with its queues and the NotificationMessages that wait for an acknowledgement (Part 4 §5.14.1.1); the server never deletes it earlier. The option bounds that commitment when it is made. The lifetime of a durable subscription (SetSubscriptionDurable, WithDurableSubscriptions) has its own limit and is not bounded by d.
+
+The default is one hour. Zero or a negative value selects the default; a value below 30 ms, three of the fastest publishing intervals, is taken as 30 ms.
 
 #### func WithMaxSubscriptions
 
@@ -4475,13 +4583,23 @@ WithMaxSubscriptionsPerSession sets how many subscriptions one session may own. 
 
 The default is 64. Zero or a negative value selects the default.
 
+#### func WithMaxUnactivatedSessionsPerChannel
+
+```go
+func WithMaxUnactivatedSessionsPerChannel(n int) Option
+```
+
+WithMaxUnactivatedSessionsPerChannel sets how many sessions that are not activated yet one SecureChannel keeps: created with CreateSession, without a successful ActivateSession. A CreateSession on a channel that has that many closes the one of them created first; the client of the session that was closed gets Bad\_SessionIdInvalid for its ActivateSession. Activated sessions of the channel neither count nor are closed for it, and the sessions still count against WithMaxSessions. The sessions of opc.https and of UA JSON over opc.wss, whose clients share one virtual channel per security policy, are bounded by WithMaxSessions only.
+
+The default is 4. Zero or a negative value selects the default.
+
 #### func WithMetrics
 
 ```go
 func WithMetrics(m ServerMetrics) Option
 ```
 
-WithMetrics sets a metrics callback handler for the server. All methods are called synchronously; implementations must be non-blocking.
+WithMetrics sets a metrics callback handler for the server. All methods are called synchronously; implementations must be non-blocking. If m also implements [ResourceMetrics](#type-resourcemetrics), it is told about every limit the server reaches (see [Server.ResourceUsage](#func-server-resourceusage)).
 
 #### func WithModelChangeEvents
 
@@ -5485,6 +5603,62 @@ type Rejection struct {
 
 Rejection describes a request of a client that the server refused, for [SessionObserver.OnRejected](#func-sessionobserver-onrejected).
 
+### type ResourceMetrics
+
+```go
+type ResourceMetrics interface {
+	OnLimit(kind LimitKind, transport string)
+}
+```
+
+ResourceMetrics is told every time a limit of the server is reached. The value given to [WithMetrics](#func-withmetrics) receives the calls if it implements this interface as well as [ServerMetrics](#type-servermetrics); a ServerMetrics without OnLimit is used as before.
+
+OnLimit is called synchronously on the goroutine that reached the limit, once per refused or dropped thing, and must not block: increment a counter. transport is "opc.tcp", "opc.wss", "opc.https" or "opcua+uajson" for LimitConnectionRefused, LimitConnectionEvicted and LimitRequestRefused, and empty for the other kinds. For the queue kinds it is called with locks of the subscription held: it may call [Server.ResourceUsage](#func-server-resourceusage), which takes none of them, but no other method of the Server. A panicking OnLimit is recovered and logged.
+
+### type ResourceUsage
+
+```go
+type ResourceUsage struct {
+	// SecureChannels are those of opc.tcp, opc.wss and reverse connections,
+	// which WithMaxConnections bounds together.
+	SecureChannels int
+	// HTTPSConnections and UAJSONConnections are the connections of
+	// opc.https and of opcua+uajson, each bounded by WithMaxConnections.
+	HTTPSConnections  int
+	UAJSONConnections int
+
+	// Sessions are those the server keeps (WithMaxSessions), the
+	// UnactivatedSessions of them created and not activated yet.
+	Sessions            int
+	UnactivatedSessions int
+	// QueuedPublishRequests are the Publish requests that wait in the
+	// queues of the sessions for a notification.
+	QueuedPublishRequests int
+
+	// Subscriptions are all subscriptions (WithMaxSubscriptions), the
+	// OrphanedSubscriptions of them those whose session has ended: they
+	// live until their lifetime expires or a client transfers them.
+	Subscriptions         int
+	OrphanedSubscriptions int
+	// MonitoredItems are those of all subscriptions (WithMaxMonitoredItems).
+	MonitoredItems int
+
+	// The continuation points the sessions hold together.
+	BrowseContinuationPoints  int
+	QueryContinuationPoints   int
+	HistoryContinuationPoints int
+	// ContinuationPointBytes is about how many bytes the Browse and Query
+	// continuation points hold together (WithMaxContinuationPointBytes).
+	ContinuationPointBytes int64
+
+	// Rejected counts, by kind, how often a limit was reached since the
+	// server was created. It has every LimitKind, and is a copy.
+	Rejected map[LimitKind]uint64
+}
+```
+
+ResourceUsage is what the server holds of the resources its limits bound, at one moment, and how often each limit was reached since the server was created. The counts are taken one after the other while the server runs, so they need not add up exactly.
+
 ### type ReverseConnect
 
 ```go
@@ -5967,6 +6141,9 @@ type Server struct {
 	// view and query hold the Browse and Query continuation points, which
 	// are released with their session (sessionRemoved).
 
+	// cpMemory is what the Browse and Query continuation points of all
+	// sessions hold (WithMaxContinuationPointBytes).
+
 	// eventItems tracks event-monitored-item filter state.
 
 	// alarms holds the conditions (Part 9).
@@ -5980,6 +6157,10 @@ type Server struct {
 	// historian provides optional HistoryRead support (nil = unsupported).
 
 	// historyCPs binds opaque HistoryRead continuation points to sessions.
+	// historyCPsNow is the same registry for ResourceUsage, which does not
+	// take histMu (setHistoryCPs).
+
+	// limits counts the limits the server reached (ResourceUsage).
 
 	// histEventsAll marks the notifiers whose event history stores whole
 	// events (EnableEventHistory without a filter), keyed by NodeID.String().
@@ -6629,6 +6810,14 @@ ReservePubSubIDs reserves WriterGroupIds and DataSetWriterIds for the session of
 
 It returns Bad\_NotSupported when the server has no PubSub information model ([WithPubSub](#func-withpubsub)) and Bad\_SessionIDInvalid without a session.
 
+#### func (Server) ResourceUsage
+
+```go
+func (s *Server) ResourceUsage() ResourceUsage
+```
+
+ResourceUsage returns what the server holds of the resources its limits bound, and how often each limit was reached. It is safe for concurrent use, also from [ResourceMetrics.OnLimit](#func-resourcemetrics-onlimit).
+
 #### func (Server) ReverseConnects
 
 ```go
@@ -7017,7 +7206,11 @@ const (
 	// the session to make room for a new one: the session's secure channel
 	// had closed and its client had not come back (WithMaxSessions), or the
 	// user identity token of the session expired and its endpoint does not
-	// offer the Anonymous one (Part 4 §7.40.6).
+	// offer the Anonymous one (Part 4 §7.40.6). A session that was not
+	// activated and is closed for a new one (WithMaxSessions,
+	// WithMaxUnactivatedSessionsPerChannel) ends for this reason too, in the
+	// diagnostics and the audit events; the SessionObserver is not told
+	// about sessions that were never activated.
 	SessionClosedByServer
 )
 ```
@@ -7300,6 +7493,9 @@ type SubscriptionService struct {
 	// closed is set while the server is shut down: a CreateSubscription
 	// request that is still being handled then must not start a
 	// subscription that nothing would stop. Guarded by Mu.
+
+	// owners are the subscriptions of Subs and their sessions, for
+	// ResourceUsage.
 
 }
 ```

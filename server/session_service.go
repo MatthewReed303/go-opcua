@@ -105,18 +105,23 @@ func (s *SessionService) CreateSession(ctx context.Context, sc *uasc.SecureChann
 		}
 	}
 
-	// New session. The server keeps a bounded number of sessions; closed
-	// and timed-out ones have left the broker and do not count
-	// (Part 4 §5.7.2: Bad_TooManySessions). A full server closes the
-	// session whose secure channel has been gone longest to make room.
-	sess, reclaimed := s.srv.sb.newSessionWithin(s.srv.cfg.sessionLimit(), s.srv.cb.channelOpen)
+	// New session. The server keeps a bounded number of sessions, and of
+	// sessions that are not activated per channel; closed and timed-out ones
+	// have left the broker and do not count (Part 4 §5.7.2:
+	// Bad_TooManySessions). The oldest session that is not activated, and
+	// else the session whose secure channel has been gone longest, makes
+	// room (newSessionWithin).
+	sess, _ := s.srv.sb.newSessionWithin(sessionAdmission{
+		limit:                 s.srv.cfg.sessionLimit(),
+		unactivatedPerChannel: s.srv.cfg.unactivatedSessionsPerChannelLimit(),
+		channelOpen:           s.srv.cb.channelOpen,
+		sc:                    sc,
+		channelID:             requestChannelID(ctx),
+	})
 	if sess == nil {
 		s.srv.cfg.logger.Warn("CreateSession rejected: too many sessions", "max_sessions", s.srv.cfg.sessionLimit())
+		s.srv.limitHit(limSessionRejected, "", 1)
 		return nil, ua.StatusBadTooManySessions
-	}
-	sess.channelID.Store(requestChannelID(ctx))
-	if reclaimed != nil {
-		s.srv.cfg.logger.Info("session closed to make room: its secure channel is gone", "session_id", reclaimed.ID, "max_sessions", s.srv.cfg.sessionLimit())
 	}
 
 	// Ensure session timeout is reasonable
@@ -130,9 +135,6 @@ func (s *SessionService) CreateSession(ctx context.Context, sc *uasc.SecureChann
 	_, _ = rand.Read(nonce) // never fails
 	sess.serverNonce = nonce
 	sess.clientNonce = req.ClientNonce
-	if sc != nil {
-		sess.channel.Store(sc)
-	}
 
 	sess.remoteCertificate = clientCert
 	sess.applicationURI = clientApplicationURI(req)
@@ -421,7 +423,14 @@ func (s *SessionService) ActivateSession(ctx context.Context, sc *uasc.SecureCha
 	}
 	sess.touch()
 	sess.failedActivations.Store(0)
-	reactivated := sess.activated.Swap(true)
+	// A new session may have taken the place of one that was not activated
+	// while this request was handled (WithMaxSessions,
+	// WithMaxUnactivatedSessionsPerChannel).
+	reactivated, kept := s.srv.sb.activate(sess)
+	if !kept {
+		s.srv.cfg.logger.Info("ActivateSession rejected: the session was closed")
+		return nil, ua.StatusBadSessionIDInvalid
+	}
 	s.srv.observeSessionActivated(sc, sess, reactivated)
 	if reactivated {
 		// "A Server shall re-evaluate the permissions of all MonitoredItems
@@ -455,8 +464,11 @@ func (s *SessionService) countFailedActivation(sess *session, err error) {
 		!errors.Is(err, ua.StatusBadIdentityTokenInvalid) {
 		return
 	}
-	if sess.failedActivations.Add(1) == maxFailedActivations {
-		s.srv.closeKeepingSubscriptions(sess, slog.LevelWarn, "too many user identity tokens of a session were refused: the session is closed")
+	if sess.failedActivations.Add(1) == maxFailedActivations &&
+		s.srv.closeKeepingSubscriptions(sess, slog.LevelWarn, "too many user identity tokens of a session were refused: the session is closed") {
+		// Closed because of the errors of its ActivateSession requests:
+		// SessionAbortCount (diagnostics.go, sessionAborted).
+		s.srv.diag.sessionAborted()
 	}
 }
 
@@ -836,6 +848,7 @@ func (s *Server) queuePublishRequest(sess *session, pr PubReq) {
 		s.cfg.logger.Warn("too many publish requests: answering the oldest with Bad_TooManyPublishRequests")
 		s.faultPublishRequest(old, pr.Channel, ua.StatusBadTooManyPublishRequests)
 	}
+	s.limitHit(limPublishRequestEvicted, "", len(evicted))
 }
 
 // cancelPublishRequests answers the Publish requests queued on sess whose

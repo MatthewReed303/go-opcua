@@ -30,6 +30,10 @@ type SubscriptionService struct {
 	// request that is still being handled then must not start a
 	// subscription that nothing would stop. Guarded by Mu.
 	closed bool
+
+	// owners are the subscriptions of Subs and their sessions, for
+	// ResourceUsage.
+	owners subOwners
 }
 
 // nextSubscriptionID returns an id that is not in use. Ids are handed out
@@ -100,6 +104,9 @@ func (s *SubscriptionService) deleteSubscription(id uint32) *Subscription {
 func (s *SubscriptionService) removeNeedsLock(id uint32) *Subscription {
 	sub := s.Subs[id]
 	delete(s.Subs, id)
+	if sub != nil {
+		s.owners.remove(sub)
+	}
 	return sub
 }
 
@@ -143,6 +150,8 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, sc *uasc.S
 		return nil, ua.StatusBadSessionIDInvalid
 	}
 
+	rejected := 0
+	defer func() { s.srv.limitHit(limSubscriptionRejected, "", rejected) }() // after s.Mu
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	if s.closed {
@@ -151,6 +160,7 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, sc *uasc.S
 	// Bad_TooManySubscriptions: the server or the session has reached its
 	// maximum number of subscriptions (Part 4 §5.14.2.3).
 	if len(s.Subs) >= s.srv.cfg.subscriptionLimit() || s.subscriptionsOfLocked(sess) >= s.srv.cfg.subscriptionsPerSessionLimit() {
+		rejected = 1
 		return nil, ua.StatusBadTooManySubscriptions
 	}
 
@@ -162,6 +172,7 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, sc *uasc.S
 		req.RequestedPublishingInterval,
 		req.RequestedLifetimeCount,
 		req.RequestedMaxKeepAliveCount,
+		s.srv.cfg.subscriptionLifetimeLimit(),
 	)
 
 	sub := NewSubscription()
@@ -177,6 +188,7 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, sc *uasc.S
 	sub.publishingEnabled = req.PublishingEnabled
 
 	s.Subs[newsubid] = sub
+	s.owners.set(sub, sess)
 	sub.running = true
 	sub.Start()
 
@@ -228,12 +240,20 @@ func (s *SubscriptionService) ModifySubscription(ctx context.Context, sc *uasc.S
 		}, nil
 	}
 
+	// A durable subscription has the lifetime limit of
+	// WithDurableSubscriptions, not that of WithMaxSubscriptionLifetime.
+	durable := sub.durable.Load()
+	limit := s.srv.cfg.subscriptionLifetimeLimit()
+	if durable {
+		limit = noLifetimeLimit
+	}
 	pi, lifetime, keepalive := reviseSubscriptionParams(
 		req.RequestedPublishingInterval,
 		req.RequestedLifetimeCount,
 		req.RequestedMaxKeepAliveCount,
+		limit,
 	)
-	if sub.durable.Load() {
+	if durable {
 		lifetime = s.srv.cfg.durable.reviseDurableLifetime(req.RequestedLifetimeCount, pi, keepalive)
 	}
 	// Apply revised values on the modify request so the subscription goroutine
@@ -646,6 +666,8 @@ type transferred struct {
 // transfer moves the subscriptions of req to the session requester on sc and
 // returns the results and the subscriptions that left another session.
 func (s *SubscriptionService) transfer(req *ua.TransferSubscriptionsRequest, requester *session, sc *uasc.SecureChannel) (_ []*ua.TransferResult, left []transferred) {
+	rejected := 0
+	defer func() { s.srv.limitHit(limSubscriptionRejected, "", rejected) }() // after the locks
 	items := s.srv.MonitoredItemService
 	if items != nil {
 		items.Mu.Lock() // taken before s.Mu, as CreateMonitoredItems does
@@ -694,6 +716,7 @@ func (s *SubscriptionService) transfer(req *ua.TransferSubscriptionsRequest, req
 			results[i] = &ua.TransferResult{
 				StatusCode: ua.StatusBadTooManySubscriptions,
 			}
+			rejected++
 			continue
 		}
 		owned++
@@ -920,7 +943,8 @@ type Subscription struct {
 }
 
 // Subscription parameter revision policy (Part 4 §5.14.2.2). Peers may choose
-// different numbers; this stack enforces a stable, documented clamp and the
+// different numbers; this stack enforces a stable, documented clamp, the
+// maximum lifetime of WithMaxSubscriptionLifetime and the
 // LifetimeCount ≥ 3 × MaxKeepAliveCount constraint.
 const (
 	minPublishingIntervalMS = 10.0
@@ -931,9 +955,27 @@ const (
 	maxLifetimeCount        = uint32(100_000)
 )
 
-// reviseSubscriptionParams clamps publishing interval / keepalive / lifetime
-// and enforces RevisedLifetimeCount >= 3 × RevisedMaxKeepAliveCount.
-func reviseSubscriptionParams(pi float64, lifetime, keepalive uint32) (float64, uint32, uint32) {
+// noLifetimeLimit is the maxLifetimeMS of reviseSubscriptionParams for a
+// durable subscription, whose lifetime has its own limit
+// (reviseDurableLifetime).
+var noLifetimeLimit = math.Inf(1)
+
+// reviseSubscriptionParams clamps publishing interval / keepalive / lifetime,
+// keeps the lifetime, publishing interval × lifetime count, within
+// maxLifetimeMS (WithMaxSubscriptionLifetime) and enforces
+// RevisedLifetimeCount >= 3 × RevisedMaxKeepAliveCount ("The lifetime of the
+// Subscription shall be a minimum of three times the keep-alive interval
+// negotiated by the Server", Part 4 §5.14.2.2).
+//
+// The server "may negotiate this value up or down to meet its own
+// constraints" for the publishing interval and the keep-alive count (Part 4
+// §5.14.2.2, §5.14.3.2): when the lifetime count that fits is too small for
+// three keep-alive counts, the keep-alive count is lowered; when not even
+// the smallest counts fit (a publishing interval above a third of the
+// maximum lifetime), the publishing interval is lowered to that third.
+// maxLifetimeMS is at least 3 × minPublishingIntervalMS
+// (subscriptionLifetimeLimit), or noLifetimeLimit.
+func reviseSubscriptionParams(pi float64, lifetime, keepalive uint32, maxLifetimeMS float64) (float64, uint32, uint32) {
 	if math.IsNaN(pi) || pi < minPublishingIntervalMS {
 		pi = minPublishingIntervalMS
 	}
@@ -951,6 +993,24 @@ func reviseSubscriptionParams(pi float64, lifetime, keepalive uint32) (float64, 
 	}
 	if lifetime > maxLifetimeCount {
 		lifetime = maxLifetimeCount
+	}
+	// The smallest counts, a LifetimeCount of 3, take three publishing
+	// intervals; whole milliseconds keep 3 × pi within the limit exactly.
+	if most := math.Floor(maxLifetimeMS / 3); pi > most {
+		pi = max(most, minPublishingIntervalMS)
+	}
+	// The most publishing intervals that fit, at least the smallest count:
+	// the division may round up to a count one too many.
+	fit := math.Floor(maxLifetimeMS / pi)
+	if fit*pi > maxLifetimeMS {
+		fit--
+	}
+	fit = max(fit, float64(minLifetimeCount))
+	if fit < float64(lifetime) {
+		lifetime = uint32(fit)
+	}
+	if most := math.Floor(fit / 3); most < float64(keepalive) {
+		keepalive = uint32(most)
 	}
 	minLife := keepalive * 3
 	if lifetime < minLife {

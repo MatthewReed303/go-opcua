@@ -150,8 +150,12 @@ the client did not send, no internal error text, peer address or secret.
 
 ### What is not tracked
 
-`SessionAbortCount` stays 0: a session outlives the loss of its secure
-channel and ends by CloseSession or timeout. The arrays have no variable per
+`SessionAbortCount` counts the sessions "closed due to errors" (Part 5
+§12.9): those the server closes after too many refused user identity tokens
+in a row. A session outlives the loss of its secure channel, so that is not
+counted; nor are the sessions the server closes for other reasons (a full
+server reclaiming one, an expired user identity token, `Server.CloseSession`,
+shutdown), which the definition does not name. The arrays have no variable per
 element (Part 5 lets a server omit them). Publish responses sent after the request
 waited (the usual case) carry no DiagnosticInfos.
 
@@ -435,28 +439,66 @@ The core capacities of a server, as the ConformanceUnit Documentation - Core
 Capacities of OPC 10000-7 asks an application to document them. An
 application that changes a default documents its own value.
 
-| Capacity | Default | Option | Published as |
-|---|---|---|---|
-| SecureChannels | 1000, one per connection of `opc.tcp` and `opc.wss`, as many connections of `opc.https`, and of `opcua+uajson` (docs/security.md); 8 in use per reverse connect target | `WithMaxConnections`, `ReverseConnectMaxConnections` | |
-| Requests of one SecureChannel in flight | 256; with that many the server reads no further request of the channel until one is answered (a queued Publish request does not count). On `opc.https` and `opcua+uajson`, whose clients share a channel, 256 of one Session, and of the requests without an activated Session of one network address; as many again wait, and more are refused with `Bad_ResourceUnavailable` | | |
-| Request message | 2 MiB (`uacp.DefaultServerACK.MaxMessageSize`), receive buffer 65535 bytes, 512 chunks | `uacp.DefaultServerACK` | MaxStringLength, MaxByteStringLength |
-| Variant array | 65535 elements over all dimensions (`ua.MaxVariantArrayLength`) | `ua.MaxVariantArrayLength` | MaxArrayLength |
-| Sessions | 100 | `WithMaxSessions` | MaxSessions |
-| Browse continuation points | 10 per Session | `WithMaxBrowseContinuationPoints` | MaxBrowseContinuationPoints |
-| Query continuation points | 5 per Session | `WithMaxQueryContinuationPoints` | MaxQueryContinuationPoints |
-| History continuation points | 100 per Session | | MaxHistoryContinuationPoints |
-| Subscriptions | 1024 in all, 64 per Session | `WithMaxSubscriptions`, `WithMaxSubscriptionsPerSession` | MaxSubscriptions, MaxSubscriptionsPerSession |
-| Publish requests | max(100, MaxSubscriptionsPerSession + 1) queued per Session; the oldest is answered `Bad_TooManyPublishRequests` | follows `WithMaxSubscriptionsPerSession` | |
-| MonitoredItems | 100000 in all, 20000 per Session, 10000 per Subscription | `WithMaxMonitoredItems`, `WithMaxMonitoredItemsPerSession`, `WithMaxMonitoredItemsPerSubscription` | MaxMonitoredItems, MaxMonitoredItemsPerSubscription |
-| Retransmission queue | 2 × the Publish requests per Session, at least 200 NotificationMessages, shared by the Subscriptions of the Session; the oldest sent is dropped | follows `WithMaxSubscriptionsPerSession` | |
-| Queue of a sampled (data) MonitoredItem | 100; up to 10000 in a durable Subscription | `WithDurableSubscriptions` | MaxMonitoredItemsQueueSize (the larger) |
-| Queue of an event MonitoredItem | 1000 for QueueSize 0, at most 10000 | | |
-| Queues and raw values of all MonitoredItems | 4194304 fields per Session, half of it per Subscription (a data value is two, 64 bytes of a large one a field more) | `WithMaxQueuedPerSession` | |
-| QueryFirst | 100 NodeTypes, 1000 DataToReturn in all; about 1 MiB of values in a response | | |
-| `MemoryFile` | 16 MiB | `MemoryFile.MaxSize` | |
-| `MemoryDirectory` | 4096 files and directories, 64 MiB of files | `MemoryDirectory.MaxEntries`, `MaxBytes`, `MaxFileSize` | |
-| Values of one history of the `Historian` | 16 MiB, or 64 bytes for each value of `EnableNode` | `Historian.SetMaxBytes` | |
-| Operations per call | 32 per service; SubscriptionIds: as many as Subscriptions, at least 1024 | `WithOperationLimits` | OperationLimits |
+| Capacity | Default | Option | Published as | Counted as |
+|---|---|---|---|---|
+| SecureChannels | 1000, one per connection of `opc.tcp` and `opc.wss`, as many connections of `opc.https`, and of `opcua+uajson` (docs/security.md); 8 in use per reverse connect target | `WithMaxConnections`, `ReverseConnectMaxConnections` | | `connection_refused`, `connection_evicted` with the transport; gauges `SecureChannels`, `HTTPSConnections`, `UAJSONConnections` |
+| Requests of one SecureChannel in flight | 256; with that many the server reads no further request of the channel until one is answered (a queued Publish request does not count). On `opc.https` and `opcua+uajson`, whose clients share a channel, 256 of one Session, and of the requests without an activated Session of one network address; as many again wait, and more are refused with `Bad_ResourceUnavailable` | | | `request_refused` (`opc.https`, `opcua+uajson`), also for HTTP 503 and 413 |
+| Request message | 2 MiB (`uacp.DefaultServerACK.MaxMessageSize`), receive buffer 65535 bytes, 512 chunks | `uacp.DefaultServerACK` | MaxStringLength, MaxByteStringLength | |
+| Variant array | 65535 elements over all dimensions (`ua.MaxVariantArrayLength`) | `ua.MaxVariantArrayLength` | MaxArrayLength | |
+| Sessions | 100; at the limit the oldest session that is not activated is closed for a new one (OPC 10000-4 §5.7.2) | `WithMaxSessions` | MaxSessions | `session_rejected`; `session_reclaimed` (activated), `pending_session_evicted` (not activated); gauges `Sessions`, `UnactivatedSessions` |
+| Sessions that are not activated | 4 per SecureChannel (not on `opc.https` and `opcua+uajson`, whose clients share a channel); the oldest of the channel is closed for a new one | `WithMaxUnactivatedSessionsPerChannel` | | `pending_session_evicted`; gauge `UnactivatedSessions` |
+| Browse continuation points | 10 per Session | `WithMaxBrowseContinuationPoints` | MaxBrowseContinuationPoints | `continuation_point_rejected`, `continuation_point_evicted`; gauge `BrowseContinuationPoints` |
+| Query continuation points | 5 per Session | `WithMaxQueryContinuationPoints` | MaxQueryContinuationPoints | `continuation_point_evicted`; gauge `QueryContinuationPoints` |
+| History continuation points | 100 per Session | | MaxHistoryContinuationPoints | `continuation_point_rejected`, `continuation_point_evicted`; gauge `HistoryContinuationPoints` |
+| Memory of the Browse and Query continuation points | about 16 MiB per Session for each of the two (the References or nodes not yet returned, and the ContentFilter of a Query), 128 MiB in all; a new point that does not fit without the earlier ones of its Session is refused, a BrowseNext or QueryNext never is | `WithMaxContinuationPointBytesPerSession`, `WithMaxContinuationPointBytes` | | `continuation_point_rejected`, `continuation_point_evicted` |
+| Subscriptions | 1024 in all, 64 per Session | `WithMaxSubscriptions`, `WithMaxSubscriptionsPerSession` | MaxSubscriptions, MaxSubscriptionsPerSession | `subscription_rejected`; gauges `Subscriptions`, `OrphanedSubscriptions` |
+| Lifetime of a Subscription | 1 hour, PublishingInterval × LifetimeCount; a durable Subscription: 24 hours | `WithMaxSubscriptionLifetime`, `WithDurableSubscriptions` | | gauge `OrphanedSubscriptions` |
+| Publish requests | max(100, MaxSubscriptionsPerSession + 1) queued per Session; the oldest is answered `Bad_TooManyPublishRequests` | follows `WithMaxSubscriptionsPerSession` | | `publish_request_evicted`; gauge `QueuedPublishRequests` |
+| MonitoredItems | 100000 in all, 20000 per Session, 10000 per Subscription | `WithMaxMonitoredItems`, `WithMaxMonitoredItemsPerSession`, `WithMaxMonitoredItemsPerSubscription` | MaxMonitoredItems, MaxMonitoredItemsPerSubscription | `monitored_item_rejected`; gauge `MonitoredItems` |
+| Retransmission queue | 2 × the Publish requests per Session, at least 200 NotificationMessages, shared by the Subscriptions of the Session; the oldest sent is dropped. The 10 newest are kept as they were sent; older ones in their UA Binary encoding (see below) | follows `WithMaxSubscriptionsPerSession` | | `retransmission_discarded` |
+| Queue of a sampled (data) MonitoredItem | 100; up to 10000 in a durable Subscription | `WithDurableSubscriptions` | MaxMonitoredItemsQueueSize (the larger) | `queue_overflow` |
+| Queue of an event MonitoredItem | 1000 for QueueSize 0, at most 10000 | | | `queue_overflow`, once per EventQueueOverflowEventType event |
+| Queues and raw values of all MonitoredItems | 4194304 fields per Session, half of it per Subscription (a data value is two, 64 bytes of a large one a field more) | `WithMaxQueuedPerSession` | | `queue_overflow`, `queue_starved` |
+| QueryFirst | 100 NodeTypes, 1000 DataToReturn in all; about 1 MiB of values in a response | | | |
+| `MemoryFile` | 16 MiB | `MemoryFile.MaxSize` | | |
+| `MemoryDirectory` | 4096 files and directories, 64 MiB of files | `MemoryDirectory.MaxEntries`, `MaxBytes`, `MaxFileSize` | | |
+| Values of one history of the `Historian` | 16 MiB, or 64 bytes for each value of `EnableNode` | `Historian.SetMaxBytes` | | |
+| Operations per call | 32 per service; SubscriptionIds: as many as Subscriptions, at least 1024 | `WithOperationLimits` | OperationLimits | |
+| Handles of a FileType object | 32 | `FileConfig.MaxHandles` | | `file_handle_rejected` |
+
+"Counted as" names the `server.LimitKind` of `Server.ResourceUsage().Rejected`
+and of `ResourceMetrics.OnLimit`, and the gauges of `ResourceUsage`
+([Observability](../OBSERVABILITY.md#resource-limits)).
+
+A sent NotificationMessage stays in the retransmission queue until the
+client acknowledges it or the queue overflows (OPC 10000-4 §5.14.1.1). The
+10 newest messages of a Session are kept as they were sent. Once 10 newer
+ones are queued, a message is encoded once more and kept as its UA Binary
+encoding, which takes about a fifth of the memory: with small values (an
+Int64 and two timestamps), about 43 bytes for each notification kept,
+against about 221 bytes decoded. A full queue of 200 messages of 1 MiB each
+takes about 200 MiB instead of about 1 GiB. Republish decodes the message
+again, after the access rights are checked again, and the client receives
+the same encoding as the first time. A message is kept decoded when the
+decoder of the library would not take its encoding back the same way (an
+array of more than `ua.MaxVariantArrayLength` elements, a ByteString of
+length zero, a structure of a type that is not registered, for instance).
+
+The encoding costs CPU only for clients that leave more than 10 messages of
+a Session unacknowledged: each further message is encoded twice, which
+about doubles the CPU time of the Publish responses of such a Session. A
+client that acknowledges its messages with its next Publish requests costs
+nothing more.
+
+A Subscription whose Session is closed without DeleteSubscriptions, or
+times out, stays with its queues and unacknowledged NotificationMessages
+until its lifetime expires (OPC 10000-4 §5.14.1.1): no memory limit deletes
+it earlier. The server bounds that lifetime where it grants it, in
+CreateSubscription and ModifySubscription (see
+[Subscription Lifecycle](#subscription-lifecycle)): one hour by default, the
+default MaxSubscriptionLifetime of UA-.NETStandard. A longer lifetime is a
+deliberate choice of the application, `WithMaxSubscriptionLifetime(d)`; the
+counts alone would allow 100000 intervals of an hour, more than 11 years.
 
 The ServerCapabilities Properties are those of OPC 10000-5 §6.3.2;
 [security.md](security.md#session-and-subscription-limits-server) says how
@@ -2048,13 +2090,43 @@ the range the item reports `BadIndexRangeNoData` until it does.
 ### Subscription Lifecycle
 
 The server manages subscriptions with these services:
-- **CreateSubscription** / **ModifySubscription** — revise publishing interval; enforce `LifetimeCount >= 3 × MaxKeepAliveCount`
+- **CreateSubscription** / **ModifySubscription** — revise publishing interval; enforce `LifetimeCount >= 3 × MaxKeepAliveCount`; keep the lifetime, PublishingInterval × LifetimeCount, within the maximum (below)
 - **CreateMonitoredItems** — client adds nodes (or event notifiers) to watch
 - **Publish** — notifications, keepalives, `MoreNotifications` (the rest goes out at once with the next Publish request, Part 4 §5.14.1.2), ACK / AvailableSequenceNumbers; the first message, a keep-alive if there is nothing to report, at the end of the first publishing interval; a keep-alive that is due without a Publish request answers the next one at once
 - **SetPublishingMode** — pause holds queues; resume delivers queued windows
 - **SetMonitoringMode** — Disabled / Sampling / Reporting per item
 - **Republish** / **TransferSubscriptions** — retransmission and ownership transfer, to a session of the same user ([Sessions and SecureChannels](security.md#sessions-and-securechannels-server)); `sendInitialValues` repeats the last value of every reporting data item without a queued one
 - **DeleteSubscriptions** — remove subscriptions; lifetime expiry also removes idle subs: after LifetimeCount publishing intervals without a Publish request and without a Service call of the session that names the subscription (Part 4 §5.14.1.1)
+
+**Revision of the parameters.** "The Server should attempt to honour the
+Client request for this parameter, but may negotiate this value up or down
+to meet its own constraints" (OPC 10000-4 §5.14.2.2 and §5.14.3.2, for the
+publishing interval and the keep-alive count), and "The lifetime of the
+Subscription shall be a minimum of three times the keep-alive interval
+negotiated by the Server". The server revises in this order:
+
+1. The PublishingInterval to 10 ms … 1 hour (0, negative or NaN: 10 ms), the
+   MaxKeepAliveCount to 1 … 10000, the LifetimeCount to 3 … 100000.
+2. The lifetime to the maximum of `WithMaxSubscriptionLifetime`, one hour by
+   default. A PublishingInterval above a third of the maximum is lowered to
+   that third, in whole milliseconds, as even the smallest counts take three
+   intervals; then the LifetimeCount to the intervals that fit, and the
+   MaxKeepAliveCount to a third of them.
+3. The LifetimeCount up to three MaxKeepAliveCounts.
+
+| Requested (interval, LifetimeCount, MaxKeepAliveCount) | Revised, with the default of one hour |
+|---|---|
+| 1 s, 600, 10 | 1 s, 600, 10 |
+| 1 s, 10000, 10 | 1 s, 3600, 10 |
+| 1 s, 10000, 3000 | 1 s, 3600, 1200 |
+| 1 min, 3000, 1000 | 1 min, 60, 20 |
+| 1 hour, 100, 10 | 20 min, 3, 1 |
+| 100 ms, 10000, 3000 (the client defaults of this library) | 100 ms, 10000, 3000 |
+
+`WithMaxSubscriptionLifetime(0)` or a negative value is the default; values
+below 30 ms, three of the fastest intervals, are 30 ms. The option is read
+when the server is made: it changes no Subscription that exists. A durable
+Subscription is not bounded by it (below).
 
 ### Methods of the Server Object
 
@@ -2090,6 +2162,18 @@ the same user takes it over with TransferSubscriptions. It does not survive a
 restart of the server, which Part 4 §6.8 asks for ("Store MonitoredItem settings
 and queues"); see [LIMITATIONS.md](../LIMITATIONS.md). A library choice, as
 Part 4 leaves the numbers to the profiles of OPC 10000-7.
+
+The maximum of `WithMaxSubscriptionLifetime` applies to the Subscription
+until it becomes durable: CreateSubscription and ModifySubscription before
+SetSubscriptionDurable revise to it. SetSubscriptionDurable then sets the
+LifetimeCount from the hours, up to `MaxLifetimeInHours`, with the
+PublishingInterval and MaxKeepAliveCount the Subscription has. A later
+ModifySubscription of the durable Subscription revises the PublishingInterval
+and MaxKeepAliveCount as in step 1 only, and the LifetimeCount up to the
+count of `MaxLifetimeInHours`, not to `WithMaxSubscriptionLifetime`: durable mode is there "to allow much longer
+lifetimes and queue sizes than for normal Subscriptions" (Part 4 §6.8). A
+`WithMaxSubscriptionLifetime` above `MaxLifetimeInHours` gives normal
+Subscriptions the longer lifetime.
 
 ```go
 srv, _ := server.New(

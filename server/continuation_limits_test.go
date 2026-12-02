@@ -101,13 +101,20 @@ func TestContinuationPointsPerRequest(t *testing.T) {
 	var freed []int
 	c := newCPStore[int]()
 	c.onFree = func(n int) { freed = append(freed, n) }
+	var q *cpRequest[int]
+	store := func(n int) []byte {
+		t.Helper()
+		tok, ok := q.store(n, 0)
+		require.True(t, ok, "no byte limit")
+		return tok
+	}
 
-	q := c.begin("a", 3)
-	a1, a2 := q.store(1), q.store(2)
+	q = c.begin("a", 3)
+	a1, a2 := store(1), store(2)
 	require.False(t, q.full())
-	a3 := q.store(3)
+	a3 := store(3)
 	require.True(t, q.full())
-	other := c.begin("b", 3).store(10)
+	other, _ := c.begin("b", 3).store(10, 0)
 
 	// A request that continues 2 and begins others.
 	q = c.begin("a", 3)
@@ -121,20 +128,20 @@ func TestContinuationPointsPerRequest(t *testing.T) {
 	_, ok = q.take(a2)
 	require.False(t, ok, "used")
 	require.False(t, q.full())
-	a4 := q.store(4)
+	a4 := store(4)
 	require.Equal(t, []int{1}, freed, "the oldest")
 	require.False(t, q.full())
-	a5 := q.store(5)
+	a5 := store(5)
 	require.Equal(t, []int{1, 3}, freed)
 	require.True(t, q.full(), "the place of the operation that goes on is kept")
 	q.settle()
 	require.False(t, q.full())
-	a6 := q.store(6)
+	a6 := store(6)
 	require.True(t, q.full())
 	require.Equal(t, []int{1, 3}, freed)
 
 	// More than the limit frees nothing of the response.
-	a7 := q.store(7)
+	a7 := store(7)
 	require.Equal(t, []int{1, 3}, freed)
 	q = c.begin("a", 3)
 	for _, tok := range [][]byte{a1, a3} {
@@ -162,6 +169,7 @@ func TestContinuationPointsPerRequest(t *testing.T) {
 // for any remaining operations" (Part 4 §7.9).
 func TestBrowse_NoContinuationPoints(t *testing.T) {
 	srv := newTestServer()
+	r := recordLimits(srv)
 	srv.cfg.maxBrowseContinuationPoints = 2
 	svc := &ViewService{srv: srv}
 	srv.view = svc
@@ -180,6 +188,9 @@ func TestBrowse_NoContinuationPoints(t *testing.T) {
 	}
 	require.Equal(t, []ua.StatusCode{ua.StatusOK, ua.StatusBadNodeIDUnknown, ua.StatusOK,
 		ua.StatusBadNoContinuationPoints, ua.StatusBadNoContinuationPoints}, got)
+	requireLimit(t, srv, r, LimitContinuationPointRejected, "", 2)
+	requireLimit(t, srv, r, LimitContinuationPointEvicted, "", 1)
+	require.Equal(t, 2, srv.ResourceUsage().BrowseContinuationPoints)
 	require.Equal(t, ua.StatusBadContinuationPointInvalid, browseNext(t, svc, hdr, earlier))
 
 	// BrowseNext keeps to the RequestedMaxReferencesPerNode of the Browse

@@ -137,6 +137,9 @@ type Server struct {
 	// are released with their session (sessionRemoved).
 	view  *ViewService
 	query *QueryService
+	// cpMemory is what the Browse and Query continuation points of all
+	// sessions hold (WithMaxContinuationPointBytes).
+	cpMemory cpMemory
 
 	// eventItems tracks event-monitored-item filter state.
 	eventItems *eventItemRegistry
@@ -154,7 +157,13 @@ type Server struct {
 	historian HistoryProvider
 
 	// historyCPs binds opaque HistoryRead continuation points to sessions.
-	historyCPs *historyCPRegistry
+	// historyCPsNow is the same registry for ResourceUsage, which does not
+	// take histMu (setHistoryCPs).
+	historyCPs    *historyCPRegistry
+	historyCPsNow atomic.Pointer[historyCPRegistry]
+
+	// limits counts the limits the server reached (ResourceUsage).
+	limits *limitCounters
 
 	// histEventsAll marks the notifiers whose event history stores whole
 	// events (EnableEventHistory without a filter), keyed by NodeID.String().
@@ -291,6 +300,12 @@ type serverConfig struct {
 	maxSessions                int
 	maxSubscriptions           int
 	maxSubscriptionsPerSession int
+	// maxUnactivatedSessionsPerChannel is the limit of
+	// WithMaxUnactivatedSessionsPerChannel. Zero selects the default.
+	maxUnactivatedSessionsPerChannel int
+	// maxSubscriptionLifetime is the limit of WithMaxSubscriptionLifetime
+	// (session_limits.go). Zero or negative selects the default.
+	maxSubscriptionLifetime time.Duration
 
 	// The monitored item and continuation point limits of
 	// monitored_item_limits.go and continuation_points.go. Zero selects the
@@ -301,6 +316,8 @@ type serverConfig struct {
 	maxMonitoredItemsPerSubscription int
 	maxBrowseContinuationPoints      int
 	maxQueryContinuationPoints       int
+	maxContinuationPointBytes        int
+	maxContinuationPointBytesSession int
 
 	// query enables the Query service set (WithQuery).
 	query bool
@@ -479,7 +496,6 @@ func New(opts ...Option) (*Server, error) {
 		callPrivileges:   make(map[string]CallPrivilege),
 		eventItems:       newEventItemRegistry(),
 		alarms:           newAlarmManager(),
-		historyCPs:       newHistoryCPRegistry(nil),
 		namespaces: []NameSpace{
 			NewNameSpace("http://opcfoundation.org/UA/"), // ns:0
 		},
@@ -502,6 +518,8 @@ func New(opts ...Option) (*Server, error) {
 	s.unstarted.Store(true)
 
 	s.publishNamespaces()
+	s.limits = newLimitCounters(cfg.metrics, cfg.logger)
+	s.setHistoryCPs(nil)
 	s.disc = newDiscoveryManager(s)
 	s.ps.defaultPub = cfg.pubsubPublisherID()
 	s.registerAlarmMethods()
@@ -588,6 +606,7 @@ func New(opts ...Option) (*Server, error) {
 	s.diag.bind()
 	s.sb.idNamespace = s.diag.sessionNamespace
 	s.sb.removed = s.sessionRemoved
+	s.sb.limitHit = s.limitHit
 	s.sb.publishQueue = publishQueueSize(cfg.subscriptionsPerSessionLimit())
 
 	if cfg.pubsub != nil && s.PubSub() == nil {
@@ -636,7 +655,6 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 		callPrivileges:   make(map[string]CallPrivilege),
 		eventItems:       newEventItemRegistry(),
 		alarms:           newAlarmManager(),
-		historyCPs:       newHistoryCPRegistry(nil),
 		namespaces:       nil, // caller fills this in
 		status: &ua.ServerStatusDataType{
 			StartTime:      time.Now(),
@@ -645,6 +663,8 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 			ShutdownReason: &ua.LocalizedText{},
 		},
 	}
+	s.limits = newLimitCounters(cfg.metrics, cfg.logger)
+	s.setHistoryCPs(nil)
 	s.disc = newDiscoveryManager(s)
 	s.ps.defaultPub = cfg.pubsubPublisherID()
 	s.registerAlarmMethods()
@@ -652,6 +672,7 @@ func newServerNoNS(opts ...Option) (*Server, error) {
 	s.auditing.Store(cfg.auditing)
 	s.diag = newServerDiagnostics(s, !cfg.diagnosticsOff)
 	s.sb.removed = s.sessionRemoved
+	s.sb.limitHit = s.limitHit
 	return s, nil
 }
 
@@ -980,6 +1001,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.cb.localIdentity = s.cfg.localIdentity
 	s.cb.onRequest = func(sc *uasc.SecureChannel, hdr *ua.RequestHeader) { s.sb.touchToken(hdr.AuthenticationToken, sc) }
 	s.cb.maxChannels, s.cb.assigned = s.cfg.connectionLimit(), s.sb.assignedChannels
+	s.cb.limits = s.limits
 	s.cb.checkTLSPeer = func(c *uacp.Conn) error { return s.push.checkTLSPeer(c.PeerCertificates()) }
 	s.cb.channelOpened = s.channelOpened
 	s.cb.channelClosed = s.channelClosed
@@ -1004,7 +1026,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mctx, cancel := context.WithCancel(ctx)
 	s.cancelMonitor = cancel
 
-	go s.acceptAndRegister(mctx, s.l)
+	go s.acceptAndRegister(withTransport(mctx, transportTCP), s.l)
 	s.serveTransports(mctx)
 	if s.push != nil && s.push.alarms != nil {
 		s.push.alarms.start()

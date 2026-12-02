@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"testing"
 	"time"
@@ -96,7 +97,8 @@ func TestCreateSession_TooManySessions(t *testing.T) {
 // the server-wide subscription limits (Part 4 §5.14.2:
 // Bad_TooManySubscriptions) and that a deleted subscription frees its place.
 func TestCreateSubscription_TooManySubscriptions(t *testing.T) {
-	srv, newSession := limitServer(t, WithMaxSubscriptions(3), WithMaxSubscriptionsPerSession(2))
+	r := &limitRecorder{}
+	srv, newSession := limitServer(t, WithMaxSubscriptions(3), WithMaxSubscriptionsPerSession(2), WithMetrics(r))
 	a, err := newSession()
 	require.NoError(t, err)
 	b, err := newSession()
@@ -113,6 +115,7 @@ func TestCreateSubscription_TooManySubscriptions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = createSubscription(srv, b)
 	require.ErrorIs(t, err, ua.StatusBadTooManySubscriptions, "server-wide")
+	requireLimit(t, srv, r, LimitSubscriptionRejected, "", 2)
 
 	resp, err := srv.SubscriptionService.DeleteSubscriptions(context.Background(), scNone(), &ua.DeleteSubscriptionsRequest{
 		RequestHeader: a, SubscriptionIDs: []uint32{subA},
@@ -127,7 +130,8 @@ func TestCreateSubscription_TooManySubscriptions(t *testing.T) {
 // does not move more subscriptions into a session than
 // WithMaxSubscriptionsPerSession allows.
 func TestTransferSubscriptions_PerSessionLimit(t *testing.T) {
-	srv, newSession := limitServer(t, WithMaxSubscriptionsPerSession(2))
+	r := &limitRecorder{}
+	srv, newSession := limitServer(t, WithMaxSubscriptionsPerSession(2), WithMetrics(r))
 	from, err := newSession()
 	require.NoError(t, err)
 	to, err := newSession()
@@ -152,6 +156,10 @@ func TestTransferSubscriptions_PerSessionLimit(t *testing.T) {
 	require.Equal(t, ua.StatusBadNothingToDo, results[0].StatusCode, "a subscription the session owns already")
 	require.Equal(t, ua.StatusOK, results[1].StatusCode)
 	require.Equal(t, ua.StatusBadTooManySubscriptions, results[2].StatusCode)
+	requireLimit(t, srv, r, LimitSubscriptionRejected, "", 1)
+	u := srv.ResourceUsage()
+	require.Equal(t, 3, u.Subscriptions)
+	require.Zero(t, u.OrphanedSubscriptions)
 
 	srv.SubscriptionService.Mu.Lock()
 	sub := srv.SubscriptionService.Subs[s2]
@@ -199,14 +207,15 @@ func TestServerCapabilities_SessionLimits(t *testing.T) {
 	}
 }
 
-// TestSessionBroker_ReclaimsAbandoned: a full broker makes room by closing
-// the least recently used session whose secure channel is closed, and then
-// the least recently used one on a virtual channel (id 0) that has been idle
-// for virtualIdleReclaim. Sessions on open channels are never closed for it.
+// TestSessionBroker_ReclaimsAbandoned: a broker full of activated sessions
+// makes room by closing the least recently used session whose secure channel
+// is closed, and then the least recently used one on a virtual channel (id 0)
+// that has been idle for virtualIdleReclaim. Activated sessions on open
+// channels are never closed for it.
 func TestSessionBroker_ReclaimsAbandoned(t *testing.T) {
 	var removed []*session
 	var reasons []SessionCloseReason
-	sb := &sessionBroker{s: map[string]*session{}, removed: func(s *session, r SessionCloseReason) {
+	sb := &sessionBroker{s: map[string]*session{}, logger: slog.New(slog.DiscardHandler), removed: func(s *session, r SessionCloseReason) {
 		removed = append(removed, s)
 		reasons = append(reasons, r)
 	}}
@@ -214,10 +223,11 @@ func TestSessionBroker_ReclaimsAbandoned(t *testing.T) {
 	isOpen := func(id uint32) bool { return open[id] }
 	add := func(channelID uint32) *session {
 		t.Helper()
-		s, reclaimed := sb.newSessionWithin(4, isOpen)
+		s, reclaimed := sb.newSessionWithin(sessionAdmission{limit: 4, channelOpen: isOpen})
 		require.NotNil(t, s)
 		require.Nil(t, reclaimed)
 		s.channelID.Store(channelID)
+		s.activated.Store(true)
 		return s
 	}
 	virtual := add(0)
@@ -231,28 +241,30 @@ func TestSessionBroker_ReclaimsAbandoned(t *testing.T) {
 	live.touchAt(now.Add(-time.Hour))
 
 	// Every channel open: full.
-	s, reclaimed := sb.newSessionWithin(4, isOpen)
+	s, reclaimed := sb.newSessionWithin(sessionAdmission{limit: 4, channelOpen: isOpen})
 	require.Nil(t, s)
 	require.Nil(t, reclaimed)
 
 	// Channels 1 and 2 close: the session used least recently goes.
 	open[1], open[2] = false, false
-	s, reclaimed = sb.newSessionWithin(4, isOpen)
+	s, reclaimed = sb.newSessionWithin(sessionAdmission{limit: 4, channelOpen: isOpen})
 	require.NotNil(t, s)
 	require.Same(t, older, reclaimed)
 	require.Equal(t, []SessionCloseReason{SessionClosedByServer}, reasons)
 	require.Equal(t, []*session{older}, removed)
 	s.channelID.Store(4)
+	s.activated.Store(true)
 	open[4] = true
 
-	s, reclaimed = sb.newSessionWithin(4, isOpen)
+	s, reclaimed = sb.newSessionWithin(sessionAdmission{limit: 4, channelOpen: isOpen})
 	require.NotNil(t, s)
 	require.Same(t, newer, reclaimed)
 	s.channelID.Store(5)
+	s.activated.Store(true)
 	open[5] = true
 
 	// Only the virtual session and live ones are left: full again.
-	s, reclaimed = sb.newSessionWithin(4, isOpen)
+	s, reclaimed = sb.newSessionWithin(sessionAdmission{limit: 4, channelOpen: isOpen})
 	require.Nil(t, s)
 	require.Nil(t, reclaimed)
 	require.Equal(t, 4, sb.count())
@@ -261,20 +273,21 @@ func TestSessionBroker_ReclaimsAbandoned(t *testing.T) {
 	// cannot be told from one that left: it goes, before the live one used
 	// even less recently.
 	virtual.lastActivity.Store(int64(now.Add(-virtualIdleReclaim - time.Second).Sub(monoEpoch)))
-	s, reclaimed = sb.newSessionWithin(4, isOpen)
+	s, reclaimed = sb.newSessionWithin(sessionAdmission{limit: 4, channelOpen: isOpen})
 	require.NotNil(t, s)
 	require.Same(t, virtual, reclaimed)
 	s.channelID.Store(6)
 	open[6] = true
-
 }
 
 // TestCreateSession_ReclaimsSessionOfClosedChannel: the SecureChannelId of a
 // session is that of its CreateSession request, also when the channel closed
 // before the request was handled. The client of such a session never got the
-// response, so the session is never activated; a full server reclaims it.
+// response, so the session is never activated; a full server reclaims it
+// (as the oldest session that is not activated, Part 4 §5.7.2).
 func TestCreateSession_ReclaimsSessionOfClosedChannel(t *testing.T) {
-	srv, _ := limitServer(t, WithMaxSessions(1))
+	r := &limitRecorder{}
+	srv, _ := limitServer(t, WithMaxSessions(1), WithMetrics(r))
 	sessions := &SessionService{srv: srv}
 	create := func(channelID uint32) (*ua.CreateSessionResponse, error) {
 		ctx := context.WithValue(context.Background(), secureChannelIDKey{}, channelID)
@@ -298,9 +311,25 @@ func TestCreateSession_ReclaimsSessionOfClosedChannel(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, srv.sb.peek(first.AuthenticationToken), "the session of the closed channel was reclaimed")
 	require.NotNil(t, srv.sb.peek(second.AuthenticationToken))
+	requireLimit(t, srv, r, LimitPendingSessionEvicted, "", 1)
+	requireLimit(t, srv, r, LimitSessionReclaimed, "", 0)
+	require.Equal(t, 1, srv.ResourceUsage().UnactivatedSessions)
 
-	// A virtual channel (0) never closes: its session stays, the server is full.
+	// A virtual channel (0) never closes: its activated session stays, the
+	// server is full.
 	srv.sb.peek(second.AuthenticationToken).channelID.Store(0)
+	srv.sb.peek(second.AuthenticationToken).activated.Store(true)
 	_, err = create(4713)
 	require.ErrorIs(t, err, ua.StatusBadTooManySessions)
+	requireLimit(t, srv, r, LimitSessionRejected, "", 1)
+
+	// An activated session of a closed channel is reclaimed as well.
+	srv.sb.peek(second.AuthenticationToken).channelID.Store(4712)
+	srv.sb.peek(second.AuthenticationToken).activated.Store(true)
+	_, err = create(4714)
+	require.NoError(t, err)
+	require.Nil(t, srv.sb.peek(second.AuthenticationToken))
+	requireLimit(t, srv, r, LimitSessionReclaimed, "", 1)
+	requireLimit(t, srv, r, LimitPendingSessionEvicted, "", 1)
+	requireLimit(t, srv, r, LimitAdmissionRejected, "", 0)
 }
