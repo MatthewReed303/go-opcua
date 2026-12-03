@@ -3,7 +3,7 @@
 ## v1.53.0
 
 **Date:** 2026-12-04
-**Previous release:** v1.52.4
+**Previous release:** v1.52.3
 
 The client and the server validate the uses of the application instance certificate of
 their peer, the step Certificate Usage of OPC 10000-4 §6.1.3 Table 100, against OPC
@@ -78,6 +78,24 @@ refused: check [docs/upgrading.md](docs/upgrading.md#to-v1530) before the upgrad
 
 ### Fixed
 
+- pubsub/security: a write of the `SecurityGroupStore` by `AddSecurityGroup`,
+  `RemoveSecurityGroup`, `InvalidateKeys` or `ForceKeyRotation` that returns an error,
+  panics or ends its goroutine (`runtime.Goexit`) leaves the SecurityGroups and their keys
+  as they were, as before, and now also records that the store may not hold them, as
+  `UpdateConfiguration` already did. `SettleUpdate` writes all SecurityGroups again; it did
+  nothing after such a change. The next change writes them together with itself, and is
+  not made while the store refuses. A restart from either state the store may hold gives
+  every SecurityGroup SecurityTokenIds after those of every key that was handed out.
+- pubsub/security: while the `SecurityGroupStore` may not hold the SecurityGroups,
+  `KeyPusher.ConnectSecurityGroup` and an `UpdateConfiguration` that changes only push
+  targets write them first, and return `Bad_InternalError` without a change when the store
+  refuses that: a push target is connected only to a SecurityGroup the store holds.
+- pubsub/security: the same for the `PushTargetStore` of a `KeyPusher`: a write by
+  `AddPushTarget`, `RemovePushTarget`, `AddFolder`, `RemoveFolder`, `ConnectSecurityGroup`
+  or `DisconnectSecurityGroup` that does not return nil is written again by `SettleUpdate`
+  or the next change.
+- pubsub/security: a `PushTargetStore` that panics or ends its goroutine while
+  `NewKeyPusher` restores it leaves no function registered with the `KeyService`.
 - interop: the self-signed certificate of the discovery peer has keyCertSign (Table 50).
 
 ---
