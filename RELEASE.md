@@ -7,6 +7,135 @@
 
 The interop suite runs against opcua-interop v0.24.0 and adds o6-python 3.1.1 as a peer.
 
+The UA XML decoder accepts the content of an XmlElement and the XML body of an
+ExtensionObject exactly when the UA XML encoder writes it. Check
+[docs/upgrading.md](docs/upgrading.md#to-v1520) before the upgrade.
+
+A client subscription can hand its notifications to the application through a bounded
+queue of its own, so that a consumer that falls behind no longer holds up the other
+subscriptions of the client: what does not fit is dropped by an explicitly chosen policy
+and counted. Without it nothing changes: the client waits for the channel, as it always
+did, and the documentation now says so
+([client guide](docs/client-guide.md#delivery-to-the-channel)).
+
+The server calls no code of the application with a lock of its subscriptions, its sessions
+or its resource accounting held: `ResourceMetrics.OnLimit` is told after the fact, on a
+goroutine of its own, and the filters of MonitoredItems are checked against the address
+space before the subscriptions are locked. An `OnLimit` that blocks, panics or ends its
+goroutine holds up no request, subscription or connection. Check
+[docs/upgrading.md](docs/upgrading.md#to-v1520) before the upgrade.
+
+### Breaking
+
+- ua: `DecodeXML` refuses the content of an XmlElement, and the body of an ExtensionObject
+  whose type is not registered, that `EncodeXML` refuses: one with a declaration
+  (`<!DOCTYPE …>`, `<!ENTITY …>` or any other `<!…>` that is not a comment or a CDATA
+  section) or an XML declaration (`<?xml …?>`). The document is `Bad_DecodingError`. The
+  content of an XmlElement is an element (OPC 10000-6 §5.3.1.9) and the Body of an
+  ExtensionObject holds a single element (§5.3.1.16); a declaration is part of neither.
+  Such a value was decoded and could not be encoded in UA XML again. This holds in every
+  place that holds one: a Variant, an array or matrix, a DataValue, an ExtensionObject in
+  an ExtensionObject and the fields of a structure. A NodeSet2 Value that holds one is not
+  imported, as other Values that cannot be decoded: `ImportNodeSetXML` logs a warning and
+  the Variable has no value. Text, comments, CDATA sections, processing instructions and
+  whole elements are accepted as before, and the body of an unknown type is kept and
+  written back unchanged. UA Binary and UA JSON carry an XmlElement as text and do not
+  parse it, as before. No option restores the earlier behaviour: it accepted values that
+  the library cannot write in the encoding they were read from.
+- server: CloseAndUpdate and AddCertificate of a TrustList whose certificate group has the
+  Purpose ApplicationCertificateType (push management, and the TrustList objects of
+  `ServeTrustList`), and UpdateCertificate, check the uses of each certificate: the step
+  Certificate Usage of Part 4 §6.1.3 Table 100, which these Methods run with the rest of
+  the validation (Part 12 §7.8.2.5, §7.8.2.6, §7.10.5). An application instance
+  certificate needs the keyUsage of Part 6 §6.2.2 Table 50 (RSA digitalSignature,
+  nonRepudiation, keyEncipherment and dataEncipherment; ECC digitalSignature; self-signed
+  also keyCertSign) and, RSA, the extendedKeyUsage serverAuth or clientAuth (serverAuth
+  for the certificate of the server itself; anyExtendedKeyUsage too). A CA certificate
+  needs keyCertSign and cRLSign (Part 6 §6.2.4 Table 52 with RFC 5280 §4.2.1.3). "This
+  error may be suppressed unless the Certificate indicates that the usage is mandatory":
+  a critical extension that lacks a use refuses the certificate with
+  `Bad_CertificateUseNotAllowed`, or `Bad_CertificateIssuerUseNotAllowed` for an issuer
+  in its chain, and so does a CA keyUsage without keyCertSign, critical or not (RFC 5280
+  §6.1.4 (n)). The TrustList, a transaction and the staged changes stay as they were.
+  A non-critical extension that lacks a use, or a missing extension, is ignored as
+  Part 12 demands ("All suppressible errors shall be ignored; however, they may be
+  logged as warnings"), logged at Warn and audited as an AuditCertificateMismatchEventType
+  with Status TRUE. The certificates of the user and HTTPS groups, whose rules Part 12
+  does not define, are not checked; nor is the SecureChannel. Who is affected: servers
+  with `WithPushManagement` or `ServeTrustList` whose managers push certificates with a
+  critical keyUsage or extendedKeyUsage that lacks what the tables ask, among them
+  self-signed certificates without keyCertSign made with Go, which marks keyUsage
+  critical. Trust lists that the application sets (`PushManagement.TrustList`,
+  `SetGroupTrustList`, `SetClientTrustList`) and the certificates the library makes are
+  not affected. See [docs/upgrading.md](docs/upgrading.md#to-v1520).
+- server: `ResourceMetrics.OnLimit` is called after the limit was reached, counted and
+  the locks were released, on a goroutine of the server for it, one call at a time in the
+  order the limits were reached. It was called on the goroutine that reached the limit,
+  for the queue kinds with locks of the subscription held. When it runs now the refusal is
+  made, `ResourceUsage().Rejected` counts it, and the response with the refused status may
+  have been sent; it may come after `Server.Close` returned, for limits reached before.
+  It may call any method of the server. While it does not return, up to 1024 reports wait
+  and the calls beyond them are dropped and counted (`Server.LimitReportsDropped`);
+  `Rejected` counts every limit. No option restores the synchronous call: it ran code of
+  the application under the locks of the protocol, and one that did not return held them
+  for good. Consumers: an `OnLimit` that increments counters, as OBSERVABILITY.md shows,
+  needs nothing. One that reads the state of the server at the moment of the limit, or
+  blocks to slow the server down, sees the later state and slows nothing. opcuactl and
+  opcua-interop do not implement `ResourceMetrics`.
+
+### Added
+
+- client: `SubscriptionParameters.Delivery` and `DeliveryQueueSize`, and
+  `SubscriptionBuilder.DeliveryQueue(size, policy)`. With `DeliveryDropNewest` or
+  `DeliveryDropOldest` and a positive size, the subscription has a queue of that many
+  notifications and one goroutine that hands them to its channel in the order received;
+  the client never waits for the channel, and drops the newest or the oldest notification
+  when the queue is full. The goroutine ends with `Subscription.Cancel` and `Client.Close`,
+  which wait for it. A size of 0 or less with such a policy, or a size with the default
+  `DeliveryBlock`, is an error of `Subscribe`: no queue is unbounded. Acknowledgements,
+  sequence numbers, Republish and the recovery after a reconnect do not depend on the
+  delivery; a notification the queue drops is not reported to the server or as a lost
+  NotificationMessage. A channel the application closed is recovered from and logged on
+  the goroutine of the queue.
+- client: `Subscription.DeliveryStats` with `DeliveryStats` (`Queued`, `Delivered`,
+  `Dropped`, `Discarded`) and `DeliveryPolicy.String`. The first drop of a subscription is
+  logged at Warn.
+- server: `Server.LimitReportsDropped`, the number of `OnLimit` calls not made because
+  1024 reports already waited for an `OnLimit` that did not return.
+
+### Changed
+
+- server: the errors that certificate management ignores when it validates a certificate
+  (CloseAndUpdate, AddCertificate, UpdateCertificate) are logged at Warn also with
+  auditing off; they were logged with the audit events only.
+
+### Fixed
+
+- server: the DataChangeFilter of CreateMonitoredItems and ModifyMonitoredItems is checked
+  against its Variable (the DataType, the Value and the EURange that a value function or a
+  `NameSpace` of the application gives), and an EventFilter against the types of the
+  NameSpaces, before the MonitoredItems are locked and without the lock of the request.
+  They were checked with both held, so a value function that called back into the
+  subscriptions (`ChangeNotification`, `EmitEvent`) did not return, and a slow one held up
+  the publishing of every subscription. An item deleted between the check and the change
+  is `Bad_MonitoredItemIdInvalid`, as before.
+- server: the logger is called after the lock of the subscriptions, of the sessions or of
+  the secure channels is released when DeleteSubscriptions deletes a subscription, a
+  session is looked up or closed with an unknown AuthenticationToken, and a channel is
+  registered or one is closed to make room. A handler that panicked there left the lock
+  held, and one that was slow held up the requests of every session.
+
+### Documentation
+
+- `Client.Subscribe` said that a notification that does not fit in the channel is dropped
+  and counted. The client waits for the channel instead, and meanwhile processes no
+  Publish response of any of its subscriptions; nothing is dropped or counted. The godoc,
+  API.md, the client guide (core capacities and
+  [delivery to the channel](docs/client-guide.md#delivery-to-the-channel)), ERRORS.md and
+  [OBSERVABILITY.md](OBSERVABILITY.md#subscription-delivery-client) describe what it does.
+- The callbacks of the application that the server still calls with a lock held, and
+  why, are listed in [SECURITY.md](SECURITY.md#callbacks-of-the-application).
+
 ### Tests
 
 - Interop: the adapter images are those of opcua-interop v0.24.0, each pinned by the digest
@@ -14,6 +143,11 @@ The interop suite runs against opcua-interop v0.24.0 and adds o6-python 3.1.1 as
   (`interop/testdata/ledger-o6-python.json`). o6 is a Python layer over open62541 and not
   independent of it: its rows show that go-opcua works with that layer, not with a second
   independent implementation ([INTEROP.md](INTEROP.md#go-opcua--o6-python)).
+- `TestSecurityEventsGuarded` (internal/secobs) checks from the source of the server, the
+  client, PubSub and pubsub/sks that every security event is built or prepared only behind
+  an observer guard, with fixtures of each accepted guard and of its absence; it found that
+  the Puller of pubsub/sks prepared the GetSecurityKeys events for a runtime without a
+  `SecurityObserver`, which it no longer does (`sks.Config.ReportTo` nil reports nothing).
 
 ---
 
