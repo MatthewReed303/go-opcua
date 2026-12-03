@@ -1302,30 +1302,13 @@ func (s *SecureChannel) handleOpenSecureChannelRequest(reqID uint32, svc ua.Requ
 	if s.cfg.ClientCertificateValidator != nil &&
 		req.SecurityMode != ua.MessageSecurityModeNone &&
 		len(s.cfg.RemoteCertificate) > 0 {
-		if verr := s.cfg.ClientCertificateValidator(s.cfg.RemoteCertificate); verr != nil {
+		if verr := s.validateClientCertificate(req, &hooked); verr != nil {
 			sc := ua.StatusBadCertificateUntrusted
 			if status, ok := verr.(ua.StatusCode); ok {
 				sc = status
 			}
 			s.cfg.Logger.Warn("client certificate rejected at OpenSecureChannel", "error", verr)
-			// Part 6 §6.7.2/§7.1.5: a failed OpenSecureChannel is reported with
-			// a transport-level Error message, after which the connection is
-			// closed. For the first one no SecurityToken has been issued yet,
-			// so a ServiceFault secured with the (not yet established)
-			// symmetric keys could not be decoded by the client; a channel
-			// whose renewal is refused ends as well, as applications "shall
-			// never communicate with another application that they do not
-			// trust" (Part 4 §6.1.3).
-			if hook := s.cfg.OpenSecureChannelHook; hook != nil {
-				hook(req, sc)
-				hooked = true
-			}
-			// "If this check fails on the Server side, the error
-			// Bad_SecurityChecksFailed shall be reported back to the Client"
-			// (Part 4 §6.1.3 Table 100); the hook and the log have the detail.
-			s.c.SendError(trustlist.ServiceStatus(sc))
-			_ = s.c.Close()
-			return sc
+			return s.refuseClientCertificate(req, sc, &hooked)
 		}
 	}
 
@@ -1521,14 +1504,33 @@ func (s *SecureChannel) scheduleRenewal(instance *channelInstance) {
 
 // checkServerCertificate has the RenewalCertificateValidator check the
 // server certificate before a renewal. If it is refused the channel closes.
-func (s *SecureChannel) checkServerCertificate() error {
+// A validator that panics or ends the goroutine (runtime.Goexit) refuses it.
+func (s *SecureChannel) checkServerCertificate() (err error) {
 	if s.cfg.RenewalCertificateValidator == nil || s.cfg.SecurityMode == ua.MessageSecurityModeNone {
 		return nil
 	}
-	err := s.cfg.RenewalCertificateValidator(s.serverCert)
-	if err == nil {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		cause := errors.ErrCallbackExited
+		if r := recover(); r != nil {
+			cause = fmt.Errorf("%w: %v", errors.ErrCallbackPanicked, r)
+		}
+		err = s.refuseRenewal(cause)
+	}()
+	verr := s.cfg.RenewalCertificateValidator(s.serverCert)
+	returned = true
+	if verr == nil {
 		return nil
 	}
+	return s.refuseRenewal(verr)
+}
+
+// refuseRenewal closes the channel whose server certificate the
+// RenewalCertificateValidator refused for err, and reports it.
+func (s *SecureChannel) refuseRenewal(err error) error {
 	err = fmt.Errorf("opcua: security token renewal refused: %w", err)
 	select {
 	case <-s.closing:
@@ -2306,6 +2308,59 @@ func mergeChunks(chunks []*MessageChunk) []byte {
 		b = append(b, c.Data...)
 	}
 	return b
+}
+
+// validateClientCertificate asks the ClientCertificateValidator about the
+// certificate of the OpenSecureChannel request req. A validator that panics
+// refuses it with Bad_InternalError. One that ends the goroutine
+// (runtime.Goexit) refuses it too: nothing after the call runs then, so the
+// refusal is made here, before the goroutine ends.
+func (s *SecureChannel) validateClientCertificate(req *ua.OpenSecureChannelRequest, hooked *bool) (err error) {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		if r := recover(); r != nil {
+			s.cfg.Logger.Error("the ClientCertificateValidator panicked: the OpenSecureChannel request is refused",
+				"panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			err = ua.StatusBadInternalError
+			return
+		}
+		s.cfg.Logger.Error("the ClientCertificateValidator ended its goroutine (runtime.Goexit): the OpenSecureChannel request is refused")
+		_ = s.refuseClientCertificate(req, ua.StatusBadInternalError, hooked)
+	}()
+	err = s.cfg.ClientCertificateValidator(s.cfg.RemoteCertificate)
+	returned = true
+	return err
+}
+
+// refuseClientCertificate refuses the OpenSecureChannel request req for its
+// client certificate with sc: it tells the OpenSecureChannelHook, sends the
+// Error message and closes the connection.
+func (s *SecureChannel) refuseClientCertificate(req *ua.OpenSecureChannelRequest, sc ua.StatusCode, hooked *bool) error {
+	// Part 6 §6.7.2/§7.1.5: a failed OpenSecureChannel is reported with a
+	// transport-level Error message, after which the connection is closed.
+	// For the first one no SecurityToken has been issued yet, so a
+	// ServiceFault secured with the (not yet established) symmetric keys
+	// could not be decoded by the client; a channel whose renewal is refused
+	// ends as well, as applications "shall never communicate with another
+	// application that they do not trust" (Part 4 §6.1.3).
+	if hook := s.cfg.OpenSecureChannelHook; hook != nil {
+		*hooked = true
+		hook(req, sc)
+	}
+	// "If this check fails on the Server side, the error
+	// Bad_SecurityChecksFailed shall be reported back to the Client" (Part 4
+	// §6.1.3 Table 100); the hook and the log have the detail. A validator
+	// that failed did not complete the check.
+	sent := trustlist.ServiceStatus(sc)
+	if sc == ua.StatusBadInternalError {
+		sent = ua.StatusBadSecurityChecksFailed
+	}
+	s.c.SendError(sent)
+	_ = s.c.Close()
+	return sc
 }
 
 // statusOf returns the status an OpenSecureChannel request failed with: the
