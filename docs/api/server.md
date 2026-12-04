@@ -3035,8 +3035,15 @@ type MethodCaller struct {
 	ClientCertificate []byte
 	// ClientApplicationURI is the ApplicationUri of the ApplicationDescription
 	// the client sent with CreateSession (Part 4 §5.7.2), whether or not the
-	// server keeps diagnostics; "" without a session.
+	// server keeps diagnostics; "" without a session. It identifies the
+	// client application only when ClientTrusted is true: on a channel
+	// without security any client may send any ApplicationUri.
 	ClientApplicationURI string
+	// ClientTrusted is [Session.ClientTrusted] of the session: the client
+	// certificate, which carries ClientApplicationURI, was validated in
+	// CreateSession on a secure channel with a SecurityPolicy other than
+	// None.
+	ClientTrusted bool
 	// SpanContext is the SpanContextDataType the client passed in the
 	// AdditionalHeader of the request header (OPC 10000-26 §5.6.4, OPC
 	// 10000-4 §7.32): the trace the LogRecords of the call belong to. Nil
@@ -6406,6 +6413,11 @@ type SecurityKeyService struct {
 	// and are in progress: the last one ends what Close began. Under life.
 
 	// of a closed service, see Close
+	// limitLogged is when refusals at the limits of ks were logged last
+	// (UnixNano), see limitLog.
+
+	// folderRefusals are the AddSecurityGroupFolder refused at the limit
+	// of pubsubsec.WithMaxSecurityGroupFolders.
 
 	// SecurityGroupId -> SecurityGroup node
 	// escaped folder path -> SecurityGroupFolder node
@@ -6977,7 +6989,7 @@ EnableSecurityKeyService makes the server a Security Key Service (Part 14 §8) f
 
 Every SecurityGroup of ks gets a SecurityGroupType node below PublishSubscribe.SecurityGroups (or the SecurityGroupFolder of its SecurityGroupFolder path) with the properties SecurityGroupId, KeyLifetime, SecurityPolicyUri, MaxFutureKeyCount and MaxPastKeyCount; nodes follow groups added or removed later through ks. A folder stays when the last SecurityGroup in it is removed.
 
-AddSecurityGroup adjusts a MaxPastKeyCount + MaxFutureKeyCount above 65534 (see pubsubsec.SecurityGroupConfig) and a KeyLifetime below 100 ms or above 292 years to the limit, and takes a KeyLifetime of 0 as 1 hour, a MaxFutureKeyCount of 0 as 2 and a null or empty SecurityPolicyUri as that of PubSub-Aes256-CTR, the first of the SupportedSecurityPolicyUris of PublishSubscribe.SecurityGroups (§8.5.1).
+AddSecurityGroup adjusts a MaxPastKeyCount + MaxFutureKeyCount above 65534 (see pubsubsec.SecurityGroupConfig) and a KeyLifetime below 100 ms or above 292 years to the limit, and takes a KeyLifetime of 0 as 1 hour, a MaxFutureKeyCount of 0 as 2 and a null or empty SecurityPolicyUri as that of PubSub-Aes256-CTR, the first of the SupportedSecurityPolicyUris of PublishSubscribe.SecurityGroups (§8.5.1). Above the limits of ks (pubsubsec.Limits) AddSecurityGroup, AddSecurityGroupFolder, AddPushTarget and AddPushTargetFolder are Bad\_ResourceUnavailable and add nothing; the server logs such refusals at Warn, at most once a minute.
 
 GetSecurityKeys and GetSecurityGroup only run over an encrypted channel (§8.3.2), the other methods, which carry no keys, over a Sign channel too ("at least a signed communication channel", §8.4.2, §8.4.3, §8.5.2, §8.5.3; Bad\_SecurityModeInsufficient); all of them only for callers the Authorizer of ks allows (Bad\_UserAccessDenied). Call it once, before Start.
 
@@ -7187,7 +7199,7 @@ RegisterAuditedMethod is RegisterSerialMethod for a Method that modifies the Add
 func (s *Server) RegisterHandler(typeID uint16, h Handler)
 ```
 
-RegisterHandler allows you to overwrite a handler before you call start.
+RegisterHandler sets h as the handler of the service whose request has the binary encoding NodeId typeID in namespace 0, in place of the handler of the server or one registered before. It is for a server that has not started: Start registers the server's own handlers only for the services that have none. After Start the server keeps its handlers for as long as it exists, started again included, and RegisterHandler logs a warning and changes nothing: the requests are served concurrently with it.
 
 #### func (Server) RegisterMethod
 
@@ -7653,7 +7665,7 @@ Session is the session a request came in on, as an [AccessController](#type-acce
 func (h *Session) ClientApplicationURI() string
 ```
 
-ClientApplicationURI returns the ApplicationUri of the ApplicationDescription the client sent with CreateSession (Part 4 §5.7.2), whether or not the server keeps diagnostics; "" for a nil Session or a client that sent none.
+ClientApplicationURI returns the ApplicationUri of the ApplicationDescription the client sent with CreateSession (Part 4 §5.7.2), whether or not the server keeps diagnostics; "" for a nil Session or a client that sent none. Only when [Session.ClientTrusted](#func-session-clienttrusted) reports true does it identify the client application: on a channel without security any client may send any ApplicationUri.
 
 #### func (Session) ClientCertificate
 
@@ -7662,6 +7674,14 @@ func (h *Session) ClientCertificate() []byte
 ```
 
 ClientCertificate returns the application instance certificate (DER) the client sent in CreateSession; nil without one, and nil on a session with SecurityPolicy None, where the server ignores it (Part 4 §5.7.2.2).
+
+#### func (Session) ClientTrusted
+
+```go
+func (h *Session) ClientTrusted() bool
+```
+
+ClientTrusted reports whether the session was created on a secure channel with a SecurityPolicy other than None and the server's trust list or [ClientCertificateValidator](#type-clientcertificatevalidator) accepted the client certificate in CreateSession, which carries the ApplicationUri of the client (Part 4 §5.7.2.1). It is false for a nil Session, on SecurityPolicy None, and with [WithInsecureAcceptUntrustedClientCertificates](#func-withinsecureacceptuntrustedclientcertificates), which validates nothing.
 
 #### func (Session) ID
 
