@@ -102,6 +102,9 @@ type channelBroker struct {
 	// maxChannels is how many channels the broker keeps (0: no limit), and
 	// assigned returns those that have a session.
 	maxChannels int
+	// sourceShare is how many channels the connections of one source may
+	// have (WithMaxConnectionsPerSource), 0 for no share.
+	sourceShare int
 	assigned    func() map[*uasc.SecureChannel]bool
 
 	// refusing is how many refused connections wait for their client to read why.
@@ -118,8 +121,8 @@ type channelBroker struct {
 	// channel, its result and that of the validation of the client
 	// certificate, channelClosed about the end of a channel that was opened
 	// (session_audit.go).
-	channelOpened func(sc *uasc.SecureChannel, id uint32, req *ua.OpenSecureChannelRequest, status ua.StatusCode, check certCheck)
-	channelClosed func(id uint32)
+	channelOpened func(sc *uasc.SecureChannel, id uint32, req *ua.OpenSecureChannelRequest, status ua.StatusCode, check certCheck) (closeChannel bool)
+	channelClosed func(id uint32, none bool)
 	// channelSecurity and channelEndedSecurity report the same to the
 	// SecurityObserver with the id of the connection; nil without one.
 	channelSecurity      func(conn uint32, sc *uasc.SecureChannel, id uint32, req *ua.OpenSecureChannelRequest, status ua.StatusCode)
@@ -245,6 +248,8 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	// The hook runs on the goroutine that reads the channel, after sc is set.
 	var sc *uasc.SecureChannel
 	var opened bool
+	// end is how the end of the channel is audited.
+	end := channelEnd{}
 	if hook := c.channelOpened; hook != nil {
 		cfg.OpenSecureChannelHook = func(req *ua.OpenSecureChannelRequest, status ua.StatusCode) {
 			if status == ua.StatusOK {
@@ -253,8 +258,18 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 			if report := c.channelSecurity; report != nil {
 				report(conn.ID(), sc, secureChannelID, req, status)
 			}
-			hook(sc, secureChannelID, req, status, check)
+			closeChannel := hook(sc, secureChannelID, req, status, check)
 			check = certCheck{}
+			if status == ua.StatusOK && req != nil && req.RequestType != ua.SecurityTokenRequestTypeRenew {
+				end.none = isNoneChannel(sc)
+			}
+			if closeChannel {
+				// A channel with None beyond WithUnauthenticatedAuditRate:
+				// its OpenSecureChannel and its end are in a summary.
+				end.quiet = true
+				c.limits.hit(limUnauthenticatedRefused, transportOf(ctx), 1)
+				w.close()
+			}
 		}
 	}
 
@@ -276,6 +291,7 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	w = newChannelWriter(sc, conn, c.logger, c.writeTimeout, c.maxPending)
 	w.sent = c.responseSent
 	w.transport = transportOf(ctx)
+	w.source, w.opened = auditSource(conn.RemoteAddr()), time.Now()
 	if c.inflight != nil {
 		w.inflight = &inflightRequests{lim: c.inflight}
 	}
@@ -290,11 +306,16 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 		_ = conn.Close()
 		return io.EOF
 	}
-	victim, victimID, room := c.makeRoomLocked(assigned)
+	victim, victimID, room, ofSource := c.makeRoomLocked(assigned, w.source, w.opened)
 	if !room {
 		c.mu.Unlock()
-		c.logger.Warn("connection refused: too many channels", "remote_addr", conn.RemoteAddr(), "max_connections", c.maxChannels)
-		c.limits.hit(limConnectionRefused, transportOf(ctx), 1)
+		if ofSource {
+			c.logger.Warn("connection refused: too many channels from its source", "remote_addr", conn.RemoteAddr(), "max_connections_per_source", c.sourceShare)
+			c.limits.hit(limConnectionSourceRefused, transportOf(ctx), 1)
+		} else {
+			c.logger.Warn("connection refused: too many channels", "remote_addr", conn.RemoteAddr(), "max_connections", c.maxChannels)
+			c.limits.hit(limConnectionRefused, transportOf(ctx), 1)
+		}
 		c.refuseBusy(ctx, conn)
 		return ua.StatusBadTCPServerTooBusy
 	}
@@ -323,7 +344,7 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 			}
 		}()
 	}
-	defer c.channelEnded(sc, w, secureChannelID, &opened)
+	defer c.channelEnded(sc, w, secureChannelID, &opened, &end)
 	if victim != nil {
 		c.limits.hit(limConnectionEvicted, victim.transport, 1)
 	}
@@ -341,9 +362,16 @@ func (c *channelBroker) RegisterConn(ctx context.Context, conn *uacp.Conn, local
 	return ctx.Err()
 }
 
+// channelEnd is how the end of a channel is audited: none is whether it was
+// opened with the security policy None, quiet whether its end is in a
+// summary rather than audited (channelOpened).
+type channelEnd struct {
+	none, quiet bool
+}
+
 // channelEnded forgets a channel of RegisterConn that ended. opened reports
 // whether it was opened.
-func (c *channelBroker) channelEnded(sc *uasc.SecureChannel, w *channelWriter, secureChannelID uint32, opened *bool) {
+func (c *channelBroker) channelEnded(sc *uasc.SecureChannel, w *channelWriter, secureChannelID uint32, opened *bool, end *channelEnd) {
 	defer c.wg.Done()
 	sc.ReleaseTokens()
 
@@ -361,8 +389,8 @@ func (c *channelBroker) channelEnded(sc *uasc.SecureChannel, w *channelWriter, s
 	w.close()
 	<-w.exited
 	_ = sc.Close()
-	if *opened && c.channelClosed != nil {
-		c.channelClosed(secureChannelID)
+	if *opened && !end.quiet && c.channelClosed != nil {
+		c.channelClosed(secureChannelID, end.none)
 	}
 }
 

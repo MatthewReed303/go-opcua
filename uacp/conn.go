@@ -226,7 +226,7 @@ type Listener struct {
 	closeOnce sync.Once
 
 	mu      sync.Mutex
-	pending map[*net.TCPConn]time.Time // connections in handshake, and since when
+	pending map[*net.TCPConn]pendingConn // connections in handshake
 
 	// maxPending is how many connections may be in the handshake.
 	maxPending int
@@ -292,7 +292,7 @@ func listen(ctx context.Context, hostport, endpoint string, ack *Acknowledge) (*
 		endpoint: endpoint,
 		ready:    make(chan acceptResult),
 		closed:   make(chan struct{}),
-		pending:  make(map[*net.TCPConn]time.Time),
+		pending:  make(map[*net.TCPConn]pendingConn),
 
 		maxPending: maxHandshakes,
 	}, nil
@@ -354,11 +354,9 @@ func (l *Listener) acceptLoop() {
 			continue
 		}
 
+		DetectDeadPeer(c)
 		l.mu.Lock()
-		if len(l.pending) >= l.maxPending {
-			l.dropOldestLocked()
-		}
-		l.pending[c] = time.Now()
+		l.admitLocked(c, SourceOf(c.RemoteAddr()), time.Now())
 		l.mu.Unlock()
 		go l.handshake(c)
 	}
@@ -369,17 +367,84 @@ func (l *Listener) acceptLoop() {
 // for others.
 const maxHandshakes = 256
 
+// handshakeShareDivisor makes the share of a source of the handshakes: an
+// eighth of maxHandshakes (SourceOf).
+const handshakeShareDivisor = 8
+
+// pendingConn is a connection in the handshake: where it comes from
+// (SourceOf) and since when.
+type pendingConn struct {
+	source string
+	since  time.Time
+}
+
+// admitLocked adds c, of source, to the connections in the handshake, making
+// room for it if there are maxPending of them.
+// The peers of one source have a share of the handshakes, so that they cannot
+// take the place of the handshakes of others: room is made from the source
+// of c if it has its share or more, else from the source with the most
+// handshakes, by closing its oldest one. The caller holds l.mu.
+func (l *Listener) admitLocked(c *net.TCPConn, source string, now time.Time) {
+	if len(l.pending) >= l.maxPending {
+		from := source
+		if l.pendingOfLocked(source) < max(1, l.maxPending/handshakeShareDivisor) {
+			from = l.largestSourceLocked()
+		}
+		l.dropOldestLocked(from)
+	}
+	l.pending[c] = pendingConn{source: source, since: now}
+}
+
+// largestSourceLocked returns the source with the most connections in the
+// handshake, the one whose oldest is the oldest on a tie. The caller holds
+// l.mu.
+func (l *Listener) largestSourceLocked() string {
+	n := make(map[string]int)
+	oldest := make(map[string]time.Time)
+	for _, p := range l.pending {
+		n[p.source]++
+		if o, ok := oldest[p.source]; !ok || p.since.Before(o) {
+			oldest[p.source] = p.since
+		}
+	}
+	var best string
+	for src, k := range n {
+		if best == "" || k > n[best] || k == n[best] && oldest[src].Before(oldest[best]) {
+			best = src
+		}
+	}
+	return best
+}
+
+// pendingOfLocked returns how many connections from source are in the
+// handshake. The caller holds l.mu.
+func (l *Listener) pendingOfLocked(source string) int {
+	n := 0
+	for _, p := range l.pending {
+		if p.source == source {
+			n++
+		}
+	}
+	return n
+}
+
 // errTooManyHandshakes is the error of a connection that dropOldestLocked closed.
 var errTooManyHandshakes = stderrors.New("uacp: connection closed in the handshake: too many of them")
 
-// dropOldestLocked closes the connection that has been in the handshake
-// longest. The caller holds l.mu.
-func (l *Listener) dropOldestLocked() {
+// dropOldestLocked closes the connection of source that has been in the
+// handshake longest, if there is one. The caller holds l.mu.
+func (l *Listener) dropOldestLocked(source string) {
 	var oldest *net.TCPConn
-	for c, since := range l.pending {
-		if oldest == nil || since.Before(l.pending[oldest]) {
+	for c, p := range l.pending {
+		if p.source != source {
+			continue
+		}
+		if oldest == nil || p.since.Before(l.pending[oldest].since) {
 			oldest = c
 		}
+	}
+	if oldest == nil {
+		return
 	}
 	delete(l.pending, oldest)
 	_ = oldest.Close()
