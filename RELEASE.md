@@ -1,5 +1,24 @@
 # go-opcua Releases
 
+## Unreleased
+
+### Fixed
+
+- server: a monitored item whose MonitoringMode SetMonitoringMode changes from
+  Disabled to Sampling or Reporting takes a sample of its value at once and reports
+  it as its first sample, whatever its filter: "When a MonitoredItem is enabled (i.e.
+  when the MonitoringMode is changed from DISABLED to SAMPLING or REPORTING) or it is
+  created in the enabled state, the Server shall report the first sample as soon as
+  possible" (Part 4 §5.13.1.3). Only an aggregate item did; any other waited for the
+  next change of its value, so a client that creates a triggering item Disabled,
+  makes its links (SetTriggering) and then enables it, so that no first sample is
+  published before the links exist, got neither the triggering item's first sample
+  nor those of the items it triggers (§5.13.1.6). Event items are not sampled and are
+  unchanged. `TestSetMonitoringMode_EnabledItemReportsFirstSample` (`server`) fails
+  without the fix.
+
+---
+
 ## v1.55.0
 
 **Date:** 2026-12-07
