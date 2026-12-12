@@ -247,6 +247,26 @@ func (as *NodeNameSpace) Attribute(id *ua.NodeID, attr ua.AttributeID) *ua.DataV
 // attributeOf is Attribute of the node n, which an operation found for id
 // (nil for none).
 func (as *NodeNameSpace) attributeOf(n *Node, id *ua.NodeID, attr ua.AttributeID) *ua.DataValue {
+	return as.attributeWith(n, id, attr, valueOf{})
+}
+
+// ownAttributeOf is attributeOf when the Value and the DataType of n come from
+// a value function of the server, which returns at once. ok is false, and
+// nothing is called, when the function is the application's: it is then read
+// without the locks of the server (readAttribute, lockValue).
+func (as *NodeNameSpace) ownAttributeOf(n *Node, id *ua.NodeID, attr ua.AttributeID) (dv *ua.DataValue, ok bool) {
+	if n == nil {
+		return as.attributeWith(n, id, attr, valueOf{}), true
+	}
+	val, app := n.valueFunc()
+	if app {
+		return nil, false
+	}
+	return as.attributeWith(n, id, attr, valueOf{val: val, pinned: true}), true
+}
+
+// attributeWith is attributeOf with the Value of n from value.
+func (as *NodeNameSpace) attributeWith(n *Node, id *ua.NodeID, attr ua.AttributeID, value valueOf) *ua.DataValue {
 	if n == nil {
 		return &ua.DataValue{
 			EncodingMask:    ua.DataValueServerTimestamp | ua.DataValueStatusCode,
@@ -312,10 +332,12 @@ func (as *NodeNameSpace) attributeOf(n *Node, id *ua.NodeID, attr ua.AttributeID
 			cp.Value = ua.MustVariant(int32(x))
 			a = &AttrValue{Value: &cp}
 		}
+	case ua.AttributeIDValue:
+		a, err = n.attributeValue(value.of(n))
 	case ua.AttributeIDDataType:
 		a, err = n.Attribute(attr)
 		if err == nil {
-			if dt := variableDataType(n, a.Value); dt != nil {
+			if dt := variableDataTypeOf(n, a.Value, value); dt != nil {
 				a = &AttrValue{Value: DataValueFromValue(dt)}
 			}
 		}
@@ -360,6 +382,11 @@ func (as *NodeNameSpace) attributeOf(n *Node, id *ua.NodeID, attr ua.AttributeID
 // current value, the same way MapNamespace does. Other stored
 // ExpandedNodeIds are reported as the plain NodeId they wrap.
 func variableDataType(n *Node, stored *ua.DataValue) *ua.NodeID {
+	return variableDataTypeOf(n, stored, valueOf{})
+}
+
+// variableDataTypeOf is variableDataType with the Value of n from value.
+func variableDataTypeOf(n *Node, stored *ua.DataValue, value valueOf) *ua.NodeID {
 	if n.NodeClass() != ua.NodeClassVariable || stored == nil || stored.Value == nil {
 		return nil
 	}
@@ -370,7 +397,7 @@ func variableDataType(n *Node, stored *ua.DataValue) *ua.NodeID {
 	if en.NodeID.Namespace() != 0 || en.NodeID.IntID() != id.VariableNode {
 		return en.NodeID
 	}
-	if dv := n.Value(); dv != nil {
+	if dv := value.of(n); dv != nil {
 		return variantDataType(dv.Value)
 	}
 	return ua.NewNumericNodeID(0, id.BaseDataType)
@@ -525,6 +552,15 @@ func (as *NodeNameSpace) setAttributeOf(n *Node, id *ua.NodeID, attr ua.Attribut
 	if n == nil {
 		return ua.StatusBadNodeIDUnknown
 	}
+	return as.setAttributeKnowing(n, id, attr, val, valueOf{})
+}
+
+// setAttributeKnowing is setAttributeOf with the Value before from before
+// (Node.setAttributeKnowing).
+func (as *NodeNameSpace) setAttributeKnowing(n *Node, id *ua.NodeID, attr ua.AttributeID, val *ua.DataValue, before valueOf) ua.StatusCode {
+	if n == nil {
+		return ua.StatusBadNodeIDUnknown
+	}
 
 	// AccessLevel and UserAccessLevel govern the Value Attribute only (Part 3
 	// §5.6.2, §8.57). The other Attributes are governed by the WriteMask
@@ -536,9 +572,9 @@ func (as *NodeNameSpace) setAttributeOf(n *Node, id *ua.NodeID, attr ua.Attribut
 		}
 	}
 
-	err := n.SetAttribute(attr, val)
+	err := n.setAttributeKnowing(attr, val, before)
 	if attr == ua.AttributeIDValue && err == error(ua.StatusBadTypeMismatch) && n.takesOtherValue(val.Value) {
-		n.setOtherValue(val)
+		n.setOtherValue(val, before)
 		err = nil
 	}
 	if err != nil {
