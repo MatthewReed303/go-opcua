@@ -42,6 +42,9 @@ type PubSub struct {
 	// subscriptions) collected under mu; unlock runs them after releasing
 	// it, in order.
 	pending []func()
+	// asked are the answers of the options the call that holds mu asked
+	// before it took mu: application code.
+	asked   asked
 	enabled bool
 	running bool
 	closed  bool
@@ -169,9 +172,18 @@ func New(cfg *ua.PubSubConfigurationDataType, opts ...Option) (*PubSub, error) {
 	p.root = base{id: Root, kind: KindPubSub, name: "PublishSubscribe", enabled: cfg.Enabled, state: ua.PubSubStateDisabled}
 	p.enabled = cfg.Enabled
 
+	// The options are application code: asked before the lock.
+	fields := make([][]*ua.FieldMetaData, len(cfg.PublishedDataSets))
+	for i, pds := range cfg.PublishedDataSets {
+		fields[i] = p.resolveFields(pds)
+	}
+	ks := p.defaultKeyServices()
 	p.lock()
 	defer p.unlock()
-	for _, pds := range cfg.PublishedDataSets {
+	p.asked = asked{keyDefaults: ks}
+	defer func() { p.asked = asked{} }()
+	for i, pds := range cfg.PublishedDataSets {
+		p.asked.fields = fields[i]
 		if _, err := p.addPublishedDataSetLocked(pds); err != nil {
 			return nil, err
 		}
@@ -312,6 +324,7 @@ func (p *PubSub) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	uris := p.namespaceArray()
 	p.lock()
 	defer p.unlock()
 	if p.closed {
@@ -327,7 +340,7 @@ func (p *PubSub) Start(ctx context.Context) error {
 		p.running = false
 		p.reconcileLocked()
 	}
-	p.fillAllNamespaces()
+	p.fillAllNamespaces(uris)
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	p.running = true
 	runCtx := p.ctx
