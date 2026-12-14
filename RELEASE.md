@@ -1,5 +1,36 @@
 # go-opcua Releases
 
+## v1.78.1
+
+**Date:** 2026-12-14
+**Previous release:** v1.78.0
+
+### Changed
+
+- pubsub: the JSON ActionMetaData and ActionResponder announcements of a
+  Responder on a broker are encoded after the runtime released its lock, so
+  the `WithNamespaceArray` function is no longer called with it held
+  ([design](docs/design/callback-isolation.md), WS5). It is asked once for
+  the announcements sent together. An announcement that cannot be encoded is
+  logged as "Action discovery message failed", with the connection and the
+  writer, like the UADP ones, and the others still go out. A NamespaceArray
+  that panics or ends the goroutine (`runtime.Goexit`) there is counted and
+  the announcements go out without it.
+
+### Tests
+
+- `TestActionAnnouncementsOffLock` (`pubsub`): the NamespaceArray of a JSON
+  Responder on a broker calls the runtime while its announcements are
+  encoded.
+- `TestActionAnnouncementEncodeFails` (`pubsub`): an announcement that cannot
+  be encoded is skipped and the next one is sent.
+- `TestV5MaximumQoSResend` (`internal/mqtt`) no longer hangs when the client
+  resends more often than the test reads, on a slow runner.
+- The servers of the `uafx/fxcm` end-to-end tests listen on a port outside
+  the ephemeral range: one restarted on its port no longer finds it taken.
+
+---
+
 ## v1.78.0
 
 **Date:** 2026-12-14
