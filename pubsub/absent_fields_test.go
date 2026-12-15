@@ -28,15 +28,19 @@ func TestAbsentFieldsOfANetworkMessage(t *testing.T) {
 		return []byte(`{"MessageId":"x","MessageType":"ua-data","PublisherId":"7","Messages":[` +
 			strings.TrimSuffix(strings.Repeat(`{"DataSetWriterId":1,"Payload":{}},`, n), ",") + `]}`)
 	}
+	// taken counts the DataSets the reader took: those of this size can
+	// fill its delivery lane (maxLaneBytes) faster than the handler takes
+	// them.
+	taken := func() uint64 { return uint64(len(rec.dataSets())) + counters(t, sub).DataSetsDropped }
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	bus.inject(url, "", payload(100))
-	require.Eventually(t, func() bool { return counters(t, sub).DecodeErrors+uint64(len(rec.dataSets())) == 100 }, 20*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return counters(t, sub).DecodeErrors+taken() == 100 }, 20*time.Second, time.Millisecond)
 	runtime.ReadMemStats(&after)
-	require.Len(t, rec.dataSets(), maxAbsentFields/mdFields)
+	require.Equal(t, uint64(maxAbsentFields/mdFields), taken())
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(256<<20))
 	bus.inject(url, "", payload(1))
-	require.Eventually(t, func() bool { return len(rec.dataSets()) == maxAbsentFields/mdFields+1 }, 20*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return taken() == maxAbsentFields/mdFields+1 }, 20*time.Second, time.Millisecond)
 
 	// A message that carries its fields has no bound.
 	dsm := &message.DataSetMessage{DataSetWriterID: 1, Type: message.DataSetMessageKeyFrame, Valid: true}
@@ -46,7 +50,7 @@ func TestAbsentFieldsOfANetworkMessage(t *testing.T) {
 	sub.lock()
 	sub.processDSM(sub.conns[0].rgs[0].readers[0], &message.NetworkMessage{Type: message.NetworkMessageDataSet}, dsm, encJSON, time.Now(), new(int))
 	sub.unlock()
-	require.Len(t, rec.dataSets(), maxAbsentFields/mdFields+2)
+	require.Eventually(t, func() bool { return taken() == maxAbsentFields/mdFields+2 }, 5*time.Second, time.Millisecond)
 }
 
 // TestReaderStreamFieldsBound: the fields the streams of a reader keep are
@@ -63,12 +67,13 @@ func TestReaderStreamFieldsBound(t *testing.T) {
 	now := time.Now()
 	send := func(pub uint64, typ message.DataSetMessageType) *ReceivedDataSet {
 		now = now.Add(time.Millisecond)
+		n := len(rec.dataSets())
 		sub.lock()
 		sub.processDSM(r, &message.NetworkMessage{Type: message.NetworkMessageDataSet, UADPMask: ua.UADPNetworkMessageContentMaskPublisherID, PublisherID: message.NewPublisherID(message.PublisherIDUInt16, pub)},
 			&message.DataSetMessage{DataSetWriterID: 1, Type: typ, Valid: true, Fields: []*message.Field{{Value: int32Value(1)}}}, encUADP, now, new(maxAbsentFields))
 		sub.unlock()
-		ds := rec.dataSets()
-		return ds[len(ds)-1]
+		ds := rec.wait(t, n+1)
+		return ds[n]
 	}
 	const kept = maxReaderFields / mdFields
 	for pub := range uint64(kept + 5) {
