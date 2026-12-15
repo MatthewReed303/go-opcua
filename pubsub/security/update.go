@@ -76,7 +76,16 @@ func (p *KeyPusher) CheckPushTarget(t PushTarget) error {
 // and the folders that were made for a push target stay. It returns ErrConfigurationChanged, and changes nothing, when what u changed
 // was changed again.
 func (ks *KeyService) UpdateConfiguration(p *KeyPusher, u ConfigurationUpdate) (undo func() error, err error) {
-	p, ch, unlock, err := ks.planUpdate(p, u)
+	if err := ks.acquire(); err != nil {
+		return nil, err
+	}
+	released := false
+	defer func() {
+		if !released {
+			ks.release()
+		}
+	}()
+	p, ch, unlock, err := ks.planUpdate(p, u, true)
 	if err != nil {
 		return nil, err
 	}
@@ -87,6 +96,8 @@ func (ks *KeyService) UpdateConfiguration(p *KeyPusher, u ConfigurationUpdate) (
 	if err != nil {
 		return nil, err
 	}
+	released = true
+	ks.release()
 	ks.tell(p, ch, done)
 	return func() error { return ks.undoUpdate(p, ch, done) }, nil
 }
@@ -95,7 +106,7 @@ func (ks *KeyService) UpdateConfiguration(p *KeyPusher, u ConfigurationUpdate) (
 // and stores it, and changes nothing: a caller that makes u as a part of more
 // prepares it with this.
 func (ks *KeyService) CheckUpdate(p *KeyPusher, u ConfigurationUpdate) error {
-	_, _, unlock, err := ks.planUpdate(p, u)
+	_, _, unlock, err := ks.planUpdate(p, u, false)
 	if err == nil {
 		unlock()
 	}
@@ -108,6 +119,10 @@ func (ks *KeyService) CheckUpdate(p *KeyPusher, u ConfigurationUpdate) error {
 // one, or a change of a SecurityGroup or push target alone. Which state the
 // store holds then is not known. It does nothing when all were written since.
 func (ks *KeyService) SettleUpdate(p *KeyPusher) error {
+	if err := ks.acquire(); err != nil {
+		return err
+	}
+	defer ks.release()
 	defer ks.lockWith(p)()
 	if err := ks.settledLocked(); err != nil {
 		return err
@@ -119,8 +134,9 @@ func (ks *KeyService) SettleUpdate(p *KeyPusher) error {
 }
 
 // planUpdate plans u with the KeyPusher p, nil if it has no part in it, and
-// returns with both locked unless it fails.
-func (ks *KeyService) planUpdate(p *KeyPusher, u ConfigurationUpdate) (_ *KeyPusher, _ *change, unlock func(), _ error) {
+// returns with both locked unless it fails. With write the caller has the
+// gate and makes the plan: a key change on time may write the store.
+func (ks *KeyService) planUpdate(p *KeyPusher, u ConfigurationUpdate, write bool) (_ *KeyPusher, _ *change, unlock func(), _ error) {
 	if p != nil && p.ks != ks {
 		return nil, nil, nil, fmt.Errorf("pubsub/security: the KeyPusher is of another KeyService: %w", ua.StatusBadInvalidArgument)
 	}
@@ -142,7 +158,7 @@ func (ks *KeyService) planUpdate(p *KeyPusher, u ConfigurationUpdate) (_ *KeyPus
 		}
 		p = nil // it has no part in the change of SecurityGroups any more
 	}
-	ch, err := ks.planLocked(p, u)
+	ch, err := ks.planLocked(p, u, write)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -206,7 +222,7 @@ func (p *KeyPusher) storedTargetLocked(uri string) *StoredTarget {
 	return t.stored()
 }
 
-func (ks *KeyService) planLocked(p *KeyPusher, u ConfigurationUpdate) (*change, error) {
+func (ks *KeyService) planLocked(p *KeyPusher, u ConfigurationUpdate, write bool) (*change, error) {
 	ch, now := newChange(), ks.now()
 	group := func(id string) *sksGroup {
 		if g, ok := ch.groups[id]; ok {
@@ -268,7 +284,7 @@ func (ks *KeyService) planLocked(p *KeyPusher, u ConfigurationUpdate) (*change, 
 			return nil, err
 		}
 		used = next
-		n, rekeyed, err := ks.modifiedLocked(g, cfg, now)
+		n, rekeyed, err := ks.modifiedLocked(g, cfg, now, write)
 		if err != nil {
 			return nil, err
 		}
@@ -363,11 +379,11 @@ func (p *KeyPusher) disconnectLocked(ch *change, gone func(id string) bool) {
 
 // modifiedLocked returns g with the configuration cfg; rekeyed is true when
 // its keys are invalidated (§6.2.12.2).
-func (ks *KeyService) modifiedLocked(g *sksGroup, cfg SecurityGroupConfig, now time.Time) (_ *sksGroup, rekeyed bool, _ error) {
+func (ks *KeyService) modifiedLocked(g *sksGroup, cfg SecurityGroupConfig, now time.Time, write bool) (_ *sksGroup, rekeyed bool, _ error) {
 	if _, err := cfg.check(); err != nil {
 		return nil, false, err
 	}
-	if err := ks.advanceLocked(g, now); err != nil {
+	if err := ks.advanceLocked(g, now, write); err != nil {
 		return nil, false, err
 	}
 	last := g.entries[len(g.entries)-1].id
@@ -441,6 +457,12 @@ func (ks *KeyService) commitStoredLocked(p *KeyPusher, ch *change) (*madeChange,
 		return ks.storeLocked(groups, removed)
 	}
 	oldRemoved, removed := ks.removed, ks.removedAfter(groups)
+	// The lock of p is released while the SecurityGroups are written only
+	// when the change has no push targets: those are made as planned.
+	if len(ch.targets) == 0 {
+		ks.heldP = p
+		defer func() { ks.heldP = nil }()
+	}
 	if err := store(groups, removed); err != nil {
 		return nil, err
 	}
@@ -565,6 +587,10 @@ func (ks *KeyService) tellRekeyed(securityGroupID string) {
 func (ks *KeyService) undoUpdate(p *KeyPusher, ch *change, done *madeChange) error {
 	var back *change
 	undone, err := func() (*madeChange, error) {
+		if err := ks.acquire(); err != nil {
+			return nil, err
+		}
+		defer ks.release()
 		defer ks.lockWith(p)()
 		var err error
 		if back, err = ks.planUndoLocked(p, ch, done); err != nil {
@@ -593,7 +619,7 @@ func (ks *KeyService) planUndoLocked(p *KeyPusher, ch *change, done *madeChange)
 		case before == nil:
 			back.groups[id] = nil
 		case cur != nil && !ch.replaced[id]:
-			g, rekeyed, err := ks.modifiedLocked(cur, before.cfg, now)
+			g, rekeyed, err := ks.modifiedLocked(cur, before.cfg, now, true)
 			if err != nil {
 				return nil, err
 			}
@@ -602,7 +628,7 @@ func (ks *KeyService) planUndoLocked(p *KeyPusher, ch *change, done *madeChange)
 			// The time since is that of the SecurityTokenIds the group
 			// would have had.
 			g := *before
-			if err := ks.advanceLocked(&g, now); err != nil {
+			if err := ks.advanceLocked(&g, now, false); err != nil { // a copy: no write
 				return nil, err
 			}
 			n, err := ks.newGroup(before.cfg, NextTokenID(g.entries[len(g.entries)-1].id), now)
