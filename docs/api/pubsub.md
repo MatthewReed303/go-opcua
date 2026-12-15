@@ -84,6 +84,12 @@ const (
 Default content masks, used when a group or writer has no message settings.
 
 ```go
+const DefaultDataSourceTimeout = 10 * time.Second
+```
+
+DefaultDataSourceTimeout is how long a read of the DataSource may take without [WithDataSourceTimeout](#func-withdatasourcetimeout).
+
+```go
 const DefaultJSONDecompressionLimit = 16 << 20
 ```
 
@@ -135,7 +141,7 @@ ErrActionTimeout is wrapped by the error of a call that got no Done response wit
 var ErrCallbackExited = errors.New("pubsub: application code ended a goroutine of the runtime (runtime.Goexit)")
 ```
 
-ErrCallbackExited is the error ([Status.LastError](#func-status-lasterror), [Event.Err](#func-event-err)) of a connection or a writer group whose goroutine application code ended with runtime.Goexit, which recover does not see: an event handler, a DataSource, a KeySource, a transport or a hook of the options. The component is in Error for the RetryInterval ([WithRetryInterval](#func-withretryinterval)) and then starts again, with a new transport; what it held (pending Action responses, chunks being reassembled) is dropped. Counters.CallbackExits counts these ends.
+ErrCallbackExited is the error ([Status.LastError](#func-status-lasterror), [Event.Err](#func-event-err)) of a connection or a writer group whose goroutine application code ended with runtime.Goexit, which recover does not see: an event handler, a KeySource, a transport or a hook of the options. The component is in Error for the RetryInterval ([WithRetryInterval](#func-withretryinterval)) and then starts again, with a new transport; what it held (pending Action responses, chunks being reassembled) is dropped. Counters.CallbackExits counts these ends.
 
 ```go
 var ErrClosed = errors.New("pubsub: runtime closed")
@@ -833,6 +839,11 @@ type Counters struct {
 	// DataSetHandlers because those of their reader fell too far behind
 	// (WithDataSetHandler).
 	DataSetsDropped uint64
+	// DataSourceTimeouts counts publish cycles with a read of the DataSource
+	// that did not end within WithDataSourceTimeout, its own or one still
+	// running that it waited for: its fields are Bad or have their
+	// SubstituteValues.
+	DataSourceTimeouts uint64
 	// StateChanges counts state transitions.
 	StateChanges uint64
 	// Panics counts panics the runtime recovered from: in an application
@@ -933,6 +944,8 @@ type DataSource interface {
 DataSource reads the values of PublishedDataItems for the publisher.
 
 ReadPublishedData returns one DataValue per variable, in order. It honours the AttributeId and the IndexRange of the PublishedVariableDataType; the runtime applies the SubstituteValue to Bad values itself. A missing value is reported with a Bad status, not by leaving the slot nil.
+
+It is called on a goroutine of its own, before the publish cycle takes its lock, one read at a time per writer group; the reads of a cycle share a deadline ([WithDataSourceTimeout](#func-withdatasourcetimeout)); a cycle that finds a read still running waits for it first. A read that does not end in time yields Bad fields (BadNoData, or their SubstituteValues), counted in Counters.DataSourceTimeouts. One that panics or ends its goroutine yields Bad fields for its cycle. It returns when its context ends: Close does not wait for a read that does not.
 
 ### type DataSourceFunc
 
@@ -1529,6 +1542,14 @@ func WithDataSource(ds DataSource) Option
 ```
 
 WithDataSource sets the source of the values of PublishedDataItems.
+
+#### func WithDataSourceTimeout
+
+```go
+func WithDataSourceTimeout(d time.Duration) Option
+```
+
+WithDataSourceTimeout sets how long the reads of the DataSource of a publish cycle may take together: their context ends then, and the fields of a read that did not return are Bad (BadNoData) or have their SubstituteValues. The next cycles of its writer group wait for a late read, within their own deadline, before they read again. The cycle waits for the reads, also past the offsets of a group with a schedule; a timeout longer than the PublishingInterval delays the cycles of a slow source. 0 is DefaultDataSourceTimeout.
 
 #### func WithDataTypeEncodings
 

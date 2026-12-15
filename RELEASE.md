@@ -1,5 +1,41 @@
 # go-opcua Releases
 
+## v1.81.0
+
+**Date:** 2026-12-15
+**Previous release:** v1.80.0
+
+### Breaking
+
+- pubsub: the DataSource is read before the publish cycle takes the lock
+  that serialises the cycles of a writer group, on a goroutine of its own
+  with a deadline ([design](docs/design/callback-isolation.md) §10, WS5).
+  - The new `WithDataSourceTimeout` (default `DefaultDataSourceTimeout`,
+    10 s) bounds the reads of a cycle together: one that does not return in
+    time gives its fields Bad values (BadNoData, or their SubstituteValues),
+    the behaviour of a source that fails. The next cycles of its group wait
+    for it, within their own deadline, before they read again. Close does
+    not wait for a read that ignores its context.
+  - The cycles with such a read are counted in the new
+    `Counters.DataSourceTimeouts` and reported once by a warning until a
+    cycle reads in time. A group with a schedule keeps the timeout below its
+    PublishingInterval.
+  - A DataSource that ends its goroutine (`runtime.Goexit`) gives Bad fields
+    for its cycle and no longer puts the writer group in Error
+    (`ErrCallbackExited`).
+
+  See [upgrading](docs/upgrading.md#to-v1810).
+
+### Tests
+
+- `TestPresampleTimeout`, `TestPresampleCanceled`,
+  `TestPublishLayoutResamples` (`pubsub`).
+- `TestDataSourceGoexit` expects the group to go on publishing;
+  `TestPublishLayoutEnds` holds the cycle lock itself, as the source is no
+  longer read under it.
+
+---
+
 ## v1.80.0
 
 **Date:** 2026-12-15

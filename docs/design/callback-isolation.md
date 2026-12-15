@@ -110,7 +110,10 @@ lane per reader (`pubsub/delivery.go`), with the number dropped before a
 DataSet in `ReceivedDataSet.Gap` (the gap marker of events). v1.80.0 calls the
 `TargetWriter` on a write lane per reader with a deadline
 (`pubsub/target_lane.go`): a late or saturated write fails explicitly, and
-none overtakes one still running for its reader.
+none overtakes one still running for its reader. v1.81.0 reads the
+`DataSource` before the cycle takes `pubMu`, on a goroutine of its own with a
+deadline (`pubsub/source.go`): a late read gives Bad fields, as a failing
+source did.
 The rest of WS4b (application NameSpaces in the modules of the server, the
 server's own serial modules, data providers and Close), the rest of WS5 and
 workstreams 6b to 8 are not implemented yet.
@@ -536,7 +539,7 @@ resources in `kinds.go`:
 | `MonitoredItemService.runSampler` (`server/monitored_item_filter.go:712`), one `time.AfterFunc` for the whole server | `ValueFunc` of sampled nodes | sampling stops for every subscription |
 | `Subscription.run`, `channelWriter.run` | event filters, `ValueFunc` through `takeSample` | the publishing of that subscription or channel stops |
 | `channelBroker` / `uasc` dispatcher, `serveConn` | transport reads and writes, certificate validation | the channel stops |
-| PubSub `runConnection`, `runWriterGroup`, `runReceiver` | `DataSetHandler`, `TargetWriter`, `EventHandler` (receive goroutine), `DataSource` (writer group, under `pubMu`) | the connection or writer group stops publishing or receiving |
+| PubSub `runConnection`, `runWriterGroup`, `runReceiver` | `DataSetHandler`, `TargetWriter`, `EventHandler` (receive goroutine), `DataSource` (writer group, under `pubMu`; v1.81.0: its own goroutine, before `pubMu`) | the connection or writer group stops publishing or receiving |
 | Client `monitor`, publish loop, `deliverReceived` with `DeliveryBlock` | notification delivery, state handlers (blocking `stateCh` send, `client.go:1481`) | publishing and Republish stop for every subscription of the client |
 | `tokenSource` busy flag | the application's token source | identity renewal stops |
 | `secobs.Queue` (`internal/secobs/queue.go`) | the observer | nothing: bounded queue, drops counted (the precedent) |

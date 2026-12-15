@@ -20,6 +20,15 @@ import (
 // the AttributeId and the IndexRange of the PublishedVariableDataType; the
 // runtime applies the SubstituteValue to Bad values itself. A missing value
 // is reported with a Bad status, not by leaving the slot nil.
+//
+// It is called on a goroutine of its own, before the publish cycle takes its
+// lock, one read at a time per writer group; the reads of a cycle share a
+// deadline ([WithDataSourceTimeout]); a cycle that finds a read still
+// running waits for it first. A read that does not end in time yields Bad
+// fields (BadNoData, or their SubstituteValues), counted in
+// Counters.DataSourceTimeouts. One that
+// panics or ends its goroutine yields Bad fields for its cycle. It returns
+// when its context ends: Close does not wait for a read that does not.
 type DataSource interface {
 	ReadPublishedData(ctx context.Context, vars []*ua.PublishedVariableDataType) []*ua.DataValue
 }
@@ -149,6 +158,7 @@ type options struct {
 	keyCredentials     []func(resourceURI string) []KeyCredential
 	retryInterval      time.Duration
 	targetWriteTimeout time.Duration
+	dataSourceTimeout  time.Duration
 	codecs             func(encoding) codec
 	diagLevel          ua.DiagnosticsLevel
 	reassembly         *uadp.ReassemblerOptions
@@ -369,6 +379,18 @@ func WithRetryInterval(d time.Duration) Option {
 // [DefaultTargetWriteTimeout].
 func WithTargetWriteTimeout(d time.Duration) Option {
 	return func(o *options) { o.targetWriteTimeout = d }
+}
+
+// WithDataSourceTimeout sets how long the reads of the DataSource of a
+// publish cycle may take together: their context ends then, and the fields
+// of a read that did not return are Bad (BadNoData) or have their
+// SubstituteValues. The next cycles of its writer group wait for a late
+// read, within their own deadline, before they read again. The cycle waits
+// for the reads, also past the offsets of a group with a schedule; a
+// timeout longer than the PublishingInterval delays the cycles of a slow
+// source. 0 is [DefaultDataSourceTimeout].
+func WithDataSourceTimeout(d time.Duration) Option {
+	return func(o *options) { o.dataSourceTimeout = d }
 }
 
 // WithJSONDecompressionLimit sets the largest JSON NetworkMessage a

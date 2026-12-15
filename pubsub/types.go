@@ -158,6 +158,11 @@ type Counters struct {
 	// DataSetHandlers because those of their reader fell too far behind
 	// (WithDataSetHandler).
 	DataSetsDropped uint64
+	// DataSourceTimeouts counts publish cycles with a read of the DataSource
+	// that did not end within WithDataSourceTimeout, its own or one still
+	// running that it waited for: its fields are Bad or have their
+	// SubstituteValues.
+	DataSourceTimeouts uint64
 	// StateChanges counts state transitions.
 	StateChanges uint64
 	// Panics counts panics the runtime recovered from: in an application
@@ -240,6 +245,7 @@ func (c *Counters) add(o *Counters) {
 	c.BytesSent += o.BytesSent
 	c.BytesReceived += o.BytesReceived
 	c.DataSetsDropped += o.DataSetsDropped
+	c.DataSourceTimeouts += o.DataSourceTimeouts
 	c.DataSetMessagesSent += o.DataSetMessagesSent
 	c.DataSetMessagesReceived += o.DataSetMessagesReceived
 	c.KeepAlivesSent += o.KeepAlivesSent
