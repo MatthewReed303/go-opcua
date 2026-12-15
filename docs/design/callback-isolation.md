@@ -1521,7 +1521,17 @@ the key-validity list), and all groups are while a change writes a
 reservation before it commits (it may have copied others). The KeyPusher
 lock is released during the group write only when the change has no push
 targets: KeyPusher changes are not gated, so a planned target change must
-not interleave with them. Reads never write: a key change on time beyond the
+not interleave with them.
+
+v1.86.0 withdraws keys (`sksGroup.withdrawn`): `InvalidateKeys` and
+`RemoveSecurityGroup` set it on the live group before the write, so it is set
+whatever the outcome; `UpdateConfiguration` sets it on the live groups it
+removes, replaces or rekeys, just before its write (after planning, so a
+refused plan withdraws nothing). Only a written change that installs a new
+group (new keys) or removes it ends it. Modifications that keep the keys
+copy the group and keep the flag; `ForceKeyRotation` refuses it, since
+rotating to future keys that may have been invalidated would serve them.
+Keys handed out earlier (KeyRings, runtimes) are outside its reach. Reads never write: a key change on time beyond the
 reservation starts a background write (`writeReservations`, which reserves
 for the rotations due by then) and fails closed meanwhile. Half of the window
 triggers it early, so a healthy store is never reached. The push-target

@@ -133,6 +133,12 @@ var ErrKeyExpired = fmt.Errorf("pubsub/security: the key expired more than two k
 ErrKeyExpired is returned for a key that expired more than two KeyLifetimes ago (Part 14 §6.2.12.2 Table 89). It wraps ErrNoKeys.
 
 ```go
+var ErrKeysWithdrawn = fmt.Errorf("pubsub/security: the keys of the SecurityGroup are withdrawn: %w: %w", ErrNoKeys, ua.StatusBadInvalidState)
+```
+
+ErrKeysWithdrawn is the error of the keys of a SecurityGroup that InvalidateKeys or RemoveSecurityGroup withdrew before writing the store: none is handed out until such a write returns nil, also after a write that failed or whose outcome is not known (fail closed; repeat the change). It wraps ErrNoKeys and Bad\_InvalidState.
+
+```go
 var ErrNoKeys = errors.New("pubsub/security: no keys for this security token")
 ```
 
@@ -789,7 +795,7 @@ CurrentTokenID returns the token id of the current key of a group.
 func (ks *KeyService) ForceKeyRotation(securityGroupID string) error
 ```
 
-ForceKeyRotation makes the next key of a SecurityGroup its current key before the KeyLifetime of the current one ends (Part 14 §8.4.3): "The future keys of this SecurityGroup remain valid". The key that was current becomes a past key and a new future key is generated, as at a key change on time; the KeyLifetime of the new current key starts now. A KeyPusher pushes the keys to the push targets of the group. An unknown group is Bad\_NotFound.
+ForceKeyRotation makes the next key of a SecurityGroup its current key before the KeyLifetime of the current one ends (Part 14 §8.4.3): "The future keys of this SecurityGroup remain valid". The key that was current becomes a past key and a new future key is generated, as at a key change on time; the KeyLifetime of the new current key starts now. A KeyPusher pushes the keys to the push targets of the group. An unknown group is Bad\_NotFound; one whose keys are withdrawn is ErrKeysWithdrawn (its future keys may be invalid: InvalidateKeys gives it new ones).
 
 #### func (KeyService) GetSecurityKeys
 
@@ -811,7 +817,7 @@ It does not authorize the caller, see AuthorizedSecurityKeys. An unknown group i
 func (ks *KeyService) InvalidateKeys(securityGroupID string) error
 ```
 
-InvalidateKeys replaces the keys of a SecurityGroup (Part 14 §8.4.2): the current key and all future keys are invalid, and the new current key has the SecurityTokenId after the one of the last of them. The past keys are dropped as well ("InvalidateKeys makes all keys invalid immediately", §8.4.3). The KeyLifetime of the new current key starts now. A KeyPusher pushes the new keys to the push targets of the group. An unknown group is Bad\_NotFound.
+InvalidateKeys replaces the keys of a SecurityGroup (Part 14 §8.4.2): the current key and all future keys are invalid, and the new current key has the SecurityTokenId after the one of the last of them. The past keys are dropped as well ("InvalidateKeys makes all keys invalid immediately", §8.4.3). The KeyLifetime of the new current key starts now. A KeyPusher pushes the new keys to the push targets of the group. An unknown group is Bad\_NotFound. The keys are withdrawn before the store is written: none is handed out while it runs, nor after it failed (ErrKeysWithdrawn), until InvalidateKeys, repeated, writes new ones.
 
 #### func (KeyService) KeySource
 
@@ -851,7 +857,7 @@ OnChange registers a function called after a SecurityGroup was added, modified o
 func (ks *KeyService) RemoveSecurityGroup(securityGroupID string) error
 ```
 
-RemoveSecurityGroup deletes a SecurityGroup and its keys (Bad\_NotFound if there is none, Bad\_InternalError when the store of OpenKeyService refuses it).
+RemoveSecurityGroup deletes a SecurityGroup and its keys (Bad\_NotFound if there is none, Bad\_InternalError when the store of OpenKeyService refuses it). Its keys are withdrawn before the store is written ("invalid immediately after a SecurityGroup is removed", Part 14 §8.3.2): when the write fails the SecurityGroup stays without keys (ErrKeysWithdrawn) until the removal is repeated, or InvalidateKeys gives it new ones. After a restart it has new keys.
 
 #### func (KeyService) SecurityGroup
 

@@ -201,12 +201,16 @@ func TestOpenKeyService(t *testing.T) {
 		"rotate":     func() error { return ks.ForceKeyRotation("a") },
 	} {
 		err := change()
+		if name == "rotate" && errors.Is(err, ErrKeysWithdrawn) {
+			continue // after the refused removal or invalidation
+		}
 		require.ErrorIs(t, err, errStore, name)
 		require.Equal(t, ua.StatusBadInternalError, StatusCode(err), name)
 	}
 	require.Zero(t, events)
 	require.Equal(t, want, ks.SecurityGroups())
-	require.Equal(t, uint32(402+64+64+1), keys(ks, "a").FirstTokenID)
+	_, err = ks.GetSecurityKeys("a", 0, 0)
+	require.ErrorIs(t, err, ErrKeysWithdrawn, "by the refused removal or invalidation")
 	_, err = OpenKeyService(ctx, st)
 	require.ErrorIs(t, err, errStore)
 
