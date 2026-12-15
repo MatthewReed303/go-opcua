@@ -1,5 +1,49 @@
 # go-opcua Releases
 
+## v1.91.0
+
+**Date:** 2026-12-15
+**Previous release:** v1.90.0
+
+### Breaking
+
+- gds/gdsserver: the GDS calls its `Store` without its lock and without the
+  lock of the requests of the server, the fourth part of WS6b
+  ([design](docs/design/callback-isolation.md) §9.4).
+  - While a change writes the Store, the state is read, and the requests of
+    the server go on; a new CRL or revocation is seen then, and taken back
+    when the write fails. Another change waits for it at most
+    `Config.StoreWait` (new, default `DefaultStoreWait`, 10 s), and until
+    its request ends (Bad_Timeout), then fails with Bad_ServerTooBusy and
+    changes nothing: RegisterApplication,
+    UpdateApplication, UnregisterApplication, StartSigningRequest,
+    StartNewKeyPairRequest, FinishRequest, RevokeCertificate, an update of a
+    TrustList of a certificate group, and `GDS.ApproveRequest`, which
+    returns the new `ErrStoreBusy`. Before, they waited without bound,
+    and so did every request of the server.
+  - A CRL that is due is renewed by a read only when no change is being
+    written; otherwise the next read renews it.
+  - FinishRequest stores the application with the certificate as its
+    commit and records the request in the new
+    `IssuedCertificate.RequestID`. When the deletion of the request fails
+    after that, FinishRequest succeeds and the deletion is made again with
+    the next change of the requests, or after a restart, which treats a
+    request whose application still has its certificate as completed (one
+    whose certificate is gone ends with `RequestLifetime`). Before,
+    FinishRequest failed with Bad_InternalError and a second call issued
+    another certificate.
+
+  See [upgrading](docs/upgrading.md#to-v1910).
+
+### Tests
+
+- `TestStoreWithoutLock`, `TestCRLRenewalLeftForLater`,
+  `TestLoadCompletedRequest`, `TestLockChangeContext`,
+  `TestPruneDeleteFails` (`gds/gdsserver`); `TestStore_Failures` checks
+  the reconciliation.
+
+---
+
 ## v1.90.0
 
 **Date:** 2026-12-15
