@@ -1,5 +1,163 @@
 # go-opcua Releases
 
+## v1.93.0
+
+**Date:** 2026-12-15
+**Previous release:** v1.92.0
+
+### Breaking
+
+- client: no request is sent while a lock of the client is held, the first
+  part of WS7 ([design](docs/design/callback-isolation.md) §11.2). A call
+  that waited without bound for another one's request now waits only for
+  in-memory work, or as long as its context allows.
+  - `Client.LoadDataTypes`, `Client.DecodeExtensionObjects` and the
+    decoding of responses wait for a DataType resolution in progress until
+    their context ends, with the error of the context; before, they waited
+    without bound. A decoding that does not resolve (the publish loop
+    during a recovery) uses the DataTypes resolved so far instead of
+    failing with `Bad_ResourceUnavailable`, and `Client.DynamicTypes`
+    no longer waits for a resolution.
+  - An ActivateSession (a change of identity, a token renewal, the
+    reconnect) waits for another one of the session until its context
+    ends, with the error of the context, and sends nothing; before, it
+    waited without bound. A change of identity that needs an ephemeral
+    key of the server waits for an activation in progress the same way.
+  - `Subscription.Cancel` while the client recreates the subscription
+    returns nil at once: the recreation deletes the subscription it made
+    on the server (within the RequestTimeout, also when the recreation
+    is given up), tells the consumer nothing more, and fails with
+    `Bad_SubscriptionIdInvalid`. `Client.Subscribe` and the publish loop
+    no longer wait for the recreation of another subscription. A
+    publishing mode set while a subscription is recreated is applied to
+    the recreated one.
+  - The recovery's Republish requests no longer hold up the publish loop;
+    a message the publish loop delivered meanwhile (filling a gap) is not
+    delivered again.
+- client: the handlers of the application run off the client's own
+  goroutines and locks, the second part of WS7 (§11.2).
+  - `WithConnStateHandler`, `WithConnStateChan`,
+    `WithSubscriptionRecoveryHandler` and the handler of
+    `MonitorServerState` run in order on a goroutine of the client that
+    nothing waits for; before, the connection monitor ran them and waited.
+    The queue holds 64 events. A state change is never dropped: when the
+    queue is full it takes the place of the state change queued last (the
+    latest state wins) or of the oldest event; other events that do not fit
+    are dropped. Both are counted in the expvars `StateChangesCoalesced` and
+    `ObserverEventsDropped`. `Connect` and `Close` wait until the handlers
+    saw the state they leave the client in, as long as their context
+    allows and at most 10 s. A handler that ends its goroutine
+    (`runtime.Goexit`) no longer ends the connection: the next event runs
+    on a new goroutine. A client that reads the server state Shutdown
+    disconnects without waiting for the handler.
+  - The `OnUntrustedCertificate` handler runs on a goroutine of the
+    client, without `trustMu` held, and is waited for at most the new
+    `UntrustedCertificateWait` (default `DefaultUntrustedCertificateWait`,
+    30 s), then refuses the certificate with `Bad_Timeout`; at most 4 run
+    at a time (another certificate is refused with
+    `Bad_ResourceUnavailable`), and a cancelled context of `Connect` ends
+    the wait. A handler that ends its goroutine refuses
+    the certificate with `errors.ErrCallbackExited` instead of ending the
+    caller's goroutine. `SetTrustList` no longer waits for a handler: a
+    check made with the list it replaced runs again, and may ask the
+    handler again, at most 3 times (then the certificate is refused).
+  - A `RetryPolicy` whose `ShouldRetry` panics retries nothing; the panic
+    is logged.
+- client: the delivery of the notifications of a subscription is its own
+  (design §11.1), the third part of WS7.
+  - Every subscription has a delivery queue and a goroutine that decodes
+    the notifications (the types of new structures are resolved there, no
+    longer while the Publish responses are processed) and hands them to its
+    channel. With the default `DeliveryBlock` a consumer that does not keep
+    up no longer holds up the other subscriptions of the client. Its queue
+    holds `DeliveryQueueSize` NotificationMessages (0: four times the
+    headroom, 2 × `MaxPublishRequests` + 2; a size not larger than the
+    headroom is refused by `Subscribe`). When no more places than the
+    headroom are free, the client suspends the publishing of the
+    subscription on the server with SetPublishingMode, and enables it again
+    when the queue has drained to half of the room above the headroom,
+    unless the application disabled it; a SetPublishingMode that fails is
+    sent again with a back-off until it applies, and a keep-alive takes no
+    place in the queue. Its memory is the size times the largest message
+    (`MaxNotificationsPerPublish`). If the queue fills nevertheless,
+    the delivery fails: what it holds is discarded and counted, and the
+    subscription is deleted on the server. New: `DeliveryState`,
+    `Subscription.DeliveryState`, `DeliveryStats.Suspensions` and
+    `Failures`, `DeliveryEvent` and `WithDeliveryHandler`.
+  - With `DeliveryBlock` the errors of a subscription wait in one place of
+    their own (a later one replaces it, counted in `Dropped`), with no
+    goroutine per error.
+  - A suspended subscription is recreated with its publishing disabled; a
+    mode applied to a server subscription that was recreated meanwhile is
+    applied to the new one.
+- monitor: `Subscription` no longer holds its lock across
+  CreateMonitoredItems, ModifyMonitoredItems, DeleteMonitoredItems and
+  SetMonitoringMode: its other methods answer while one is under way.
+  An item whose removal is under way is not found any more
+  (`errors.ErrMonitoredItemNotFound` from a second removal and from
+  `ModifyMonitorItems`; skipped by `SetMonitoringModeForNodeIDs`); a
+  modification sent before the removal began gets the server's result
+  for a removed item. `RemoveNodeIDs` and `SetMonitoringModeForNodeIDs`
+  read the items under the lock (a data race before).
+- gds: `PullClient.Namespace` no longer holds the client's lock while it
+  looks the namespace index up; concurrent first calls each look it up.
+- uasc: a request waits for a token renewal in progress only as long as
+  its context allows (before: until the renewal ended). The RequestHeader
+  of a request is set before any lock of the channel is taken; its
+  Timestamp is taken again when the request no longer waits.
+- uasc: a custom `crypto.Signer` of the application instance key (one
+  that is not a key of the standard library or of the library's Ed448, an
+  HSM for example; the RSA policies need an `*rsa.PrivateKey`, as before)
+  signs the OpenSecureChannel
+  messages on a goroutine of its own, one call at a time per channel,
+  waited for at most the RequestTimeout (10 s without one). A panic or
+  `runtime.Goexit` of the signer fails the opening, a signer that does not
+  return fails it with Bad_Timeout and the next opening with
+  Bad_ResourceUnavailable until it returns, and a signature that the
+  certificate does not verify fails it too. The errors of a signature now
+  wrap their cause besides Bad_SecurityChecksFailed: test them with
+  `errors.Is`, which also matches the cause (Bad_Timeout of a signer that
+  does not return).
+- uafx: the Observers of an `fxcm.Manager` (`Options.Observer` and
+  `AddObserver`) are called on one goroutine of the Manager, in the order
+  of the Events, with no lock of the Manager held (before: on the
+  goroutine that reported the Event, under the Manager's locks). The
+  Events wait in a queue of 256; one that does not fit is dropped,
+  counted (`Manager.ObserverStats`) and logged: a slow Observer makes all
+  of them lose it, and `fxserver.ConnectionManager` then synchronizes its
+  sets again (the events of the transitions dropped are not reported).
+  `Close` called by an Observer does not wait for it. A `runtime.Goexit` of an
+  Observer no longer ends a goroutine of the Manager. New:
+  `Manager.FlushObservers` waits until the Events reported so far are
+  delivered; `fxserver.ConnectionManager` calls it before it applies
+  them, so that its nodes show a change when its Method returns. `Close`
+  delivers the queued Events, waiting at most the CallTimeout. The log
+  of a panic of an Observer has the type of its value, not the value.
+- uacp: a `net.Dialer` with a `Control` or `ControlContext` function (in
+  `Dialer`, `ReverseDialer` and the client's `Dialer` option) dials on a
+  goroutine of its own, waited for as long as the context and the
+  dialer's `Timeout` and `Deadline` allow (an error whose `Timeout`
+  reports true for a deadline); a connection that it returns after the
+  caller gave up is closed. While 4 dials of one `net.Dialer` that their
+  callers gave up still wait for its function, a further dial fails with
+  Bad_ResourceUnavailable; dials whose callers wait are not limited. A panic or `runtime.Goexit` of the function
+  fails the dial with Bad_InternalError.
+- uacp: the match function of `ReverseListener.Accept` and `AcceptSince`
+  runs on the caller's goroutine, without the lock of the listener: a
+  connection that arrives is kept as pending and every waiting caller
+  looks at it. When several callers want the same connection, the first
+  to look takes it, not the first to have started waiting. The function
+  may be called more than once for a connection, and by several callers
+  at a time. A connection a caller wants waits as pending until it takes
+  it, so it counts against `MaxPending` meanwhile and a later connection
+  of the same server replaces it.
+- client: the check of a server certificate from `GetEndpoints` without
+  security no longer holds the lock of the trust list; when
+  `SetTrustList` changes it meanwhile, the certificate is checked again
+  with the new list, at most 3 times, then the connection fails.
+
+---
+
 ## v1.92.0
 
 **Date:** 2026-12-15

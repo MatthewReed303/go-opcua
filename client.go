@@ -21,6 +21,7 @@ import (
 
 	"github.com/otfabric/go-opcua/errors"
 	"github.com/otfabric/go-opcua/id"
+	"github.com/otfabric/go-opcua/internal/callback"
 	"github.com/otfabric/go-opcua/internal/secobs"
 	"github.com/otfabric/go-opcua/internal/stats"
 	"github.com/otfabric/go-opcua/ua"
@@ -134,6 +135,12 @@ type Client struct {
 	// channel of opc.https it is for becoming that of the client.
 	trustMu sync.RWMutex
 
+	// decide runs the decisions of the UntrustedCertificateHandler, see
+	// askUntrusted; created on first use.
+	decideMu     sync.Mutex
+	decide       *callback.Executor
+	decideClosed bool
+
 	// sechanErr receives the errors of the current secure channel. Every
 	// secure channel gets its own channel (see Dial) so that an error of a
 	// channel that has already been replaced cannot be mistaken for an error
@@ -179,6 +186,10 @@ type Client struct {
 	// subscription. See createSubscription.
 	subCreating    atomic.Int32
 	subCreatesLost atomic.Int32
+
+	// beforeRegister, set by a test, runs in recreateCreate with subMux
+	// held, before the recreated subscription is registered.
+	beforeRegister func()
 
 	// namespacesOf is the session the cached NamespaceArray was read in.
 	namespacesOf atomic.Pointer[Session]
@@ -255,13 +266,12 @@ type Client struct {
 	mcancel func()
 
 	// monitorDone is closed when the connection monitor has stopped;
-	// monitorStarted tells whether it was ever started. inMonitorHandler is
-	// set while the monitor runs a user supplied handler and closeDone once
-	// Close has finished. See Close.
-	monitorDone      chan struct{}
-	monitorStarted   atomic.Bool
-	inMonitorHandler atomic.Bool
-	closeDone        atomic.Bool
+	// monitorStarted tells whether it was ever started, closeDone that Close
+	// has finished. See Close. The monitor runs no handler of the
+	// application: they run on the observer.
+	monitorDone    chan struct{}
+	monitorStarted atomic.Bool
+	closeDone      atomic.Bool
 
 	// timeout for sending PublishRequests
 	atomicPublishTimeout atomic.Value // time.Duration
@@ -274,6 +284,14 @@ type Client struct {
 
 	// stateFunc is an optional func for connection state changes. May be nil.
 	stateFunc func(ConnState)
+
+	// obs runs stateFunc, stateCh, recoveryFunc and the handler of
+	// MonitorServerState on a goroutine of its own; observerStop, closed by
+	// Close once it delivered Closed, ends a send to stateCh that nobody
+	// receives.
+	obs          *observer
+	observerStop chan struct{}
+	stopObserver sync.Once
 
 	// recoveryFunc is an optional func called after each subscription recovery
 	// attempt during automatic reconnect. May be nil.
@@ -375,10 +393,12 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		stateCh:      cfg.stateCh,
 		stateFunc:    cfg.stateFunc,
 		recoveryFunc: cfg.recoveryFunc,
+		observerStop: make(chan struct{}),
 	}
+	c.obs = newObserver(&c)
 	// The certificate of the server is validated again whenever the
 	// SecurityToken is renewed (OPC 10000-4 §6.1.7).
-	cfg.sechan.RenewalCertificateValidator = c.recheckPeer
+	cfg.sechan.RenewalCertificateValidator = func(der []byte) error { return c.recheckPeer(c.mctx, der) }
 	cfg.sechan.JSONEncodings = jsonEncodings{&c}
 	if cfg.dynamicTypes {
 		cfg.sechan.JSONTypes = c.jsonTypes
@@ -438,6 +458,9 @@ func (c *Client) Connect(ctx context.Context) error {
 	returned := false
 	defer c.connectExited(&returned)
 	err := c.connect(ctx)
+	// The state handler has seen the state Connect leaves the client in
+	// when it returns, unless ctx ended first.
+	c.drainObserver(ctx)
 	returned = true
 	return err
 }
@@ -459,11 +482,11 @@ func (c *Client) connect(ctx context.Context) error {
 		return errors.ErrAlreadyConnected
 	}
 
-	c.setState(ctx, Connecting)
+	c.setState(Connecting)
 	if err := c.Dial(ctx); err != nil {
 		stats.RecordError(err)
 		// nothing was established: do not leave the state at Connecting
-		c.setState(ctx, Closed)
+		c.setState(Closed)
 
 		return err
 	}
@@ -493,7 +516,7 @@ func (c *Client) connect(ctx context.Context) error {
 
 		return err
 	}
-	c.setState(ctx, Connected)
+	c.setState(Connected)
 
 	c.monitorOnce.Do(func() {
 		c.monitorStarted.Store(true)
@@ -531,7 +554,7 @@ func (c *Client) monitor(ctx context.Context) {
 	// Runs last: Close waits for it.
 	defer close(c.monitorDone)
 	defer c.mcancel()
-	defer c.setStateFromMonitor(ctx, Closed)
+	defer c.setState(Closed)
 	// Before Closed is reported: a monitor that did not return closes the
 	// connection.
 	returned := false
@@ -633,7 +656,7 @@ func (c *Client) monitorConnection(ctx context.Context) {
 			}
 
 			// tell the handler the connection is disconnected
-			c.setStateFromMonitor(ctx, Disconnected)
+			c.setState(Disconnected)
 			c.cfg.logger.Debug("monitor: disconnected")
 
 			if !c.cfg.sechan.AutoReconnect {
@@ -733,7 +756,7 @@ func (c *Client) monitorConnection(ctx context.Context) {
 							c.connMu.Unlock()
 						}
 
-						c.setStateFromMonitor(ctx, Reconnecting)
+						c.setState(Reconnecting)
 
 						// Not while the server shuts down, nor before it is
 						// expected back.
@@ -766,7 +789,7 @@ func (c *Client) monitorConnection(ctx context.Context) {
 					case restoreSession:
 						c.cfg.logger.Debug("monitor: action: restoreSession")
 
-						c.setStateFromMonitor(ctx, Reconnecting)
+						c.setState(Reconnecting)
 
 						s := c.Session()
 						if s == nil {
@@ -840,7 +863,7 @@ func (c *Client) monitorConnection(ctx context.Context) {
 					case recreateSession:
 						c.cfg.logger.Debug("monitor: action: recreateSession")
 
-						c.setStateFromMonitor(ctx, Reconnecting)
+						c.setState(Reconnecting)
 
 						// The client gives up on its session. Close it if the
 						// server still has it, or it occupies a place there
@@ -1007,7 +1030,7 @@ func (c *Client) monitorConnection(ctx context.Context) {
 								// next recovery tries again; its consumer knows.
 								continue
 							}
-							c.notifyRecoveryFromMonitor(recreatedEvent(subID, rec.recreatedDetail(subID), missing))
+							c.notifyRecovery(recreatedEvent(subID, rec.recreatedDetail(subID), missing))
 							activeSubs++
 						}
 
@@ -1029,7 +1052,7 @@ func (c *Client) monitorConnection(ctx context.Context) {
 						}
 
 						c.pause, c.returnAt = reconnectPause{}, time.Time{}
-						c.setStateFromMonitor(ctx, Connected)
+						c.setState(Connected)
 						action = none
 
 					case abortReconnect:
@@ -1080,9 +1103,9 @@ func (c *Client) Dial(ctx context.Context) error {
 		// reverse connect: wait for the server to connect to us
 		conn, endpoint, err = c.acceptReverse(ctx)
 	case ua.IsJSONTransportProfile(c.cfg.transportProfile):
-		return c.dialJSON()
+		return c.dialJSON(ctx)
 	case uasc.IsHTTPSEndpoint(c.endpointURL):
-		return c.dialHTTPS()
+		return c.dialHTTPS(ctx)
 	default:
 		d := c.cfg.dialer
 		if uacp.IsWebSocketEndpoint(c.endpointURL) && d.TLSConfig == nil && c.cfg.tlsConfig != nil {
@@ -1120,7 +1143,7 @@ func (c *Client) Dial(ctx context.Context) error {
 		_ = conn.Close()
 		return err
 	}
-	if err := c.installOpenedChannel(sc, conn, errCh); err != nil {
+	if err := c.installChannel(ctx, sc, errCh); err != nil {
 		_ = sc.Close()
 		_ = conn.Close()
 		c.setSecureChannel(nil)
@@ -1129,50 +1152,35 @@ func (c *Client) Dial(ctx context.Context) error {
 	return nil
 }
 
-// installOpenedChannel is installChannel for sc, opened on conn. When the
-// UntrustedCertificateHandler ends the goroutine (runtime.Goexit), sc and conn
-// are closed: the certificate was not accepted.
-func (c *Client) installOpenedChannel(sc *uasc.SecureChannel, conn *uacp.Conn, errCh chan error) error {
-	returned := false
-	defer func() {
-		if !returned {
-			_ = sc.Close()
-			_ = conn.Close()
-		}
-	}()
-	err := c.installChannel(sc, errCh)
-	returned = true
-	return err
-}
-
 // installChannel validates the server certificate configured with
 // SecurityFromEndpoint or RemoteCertificate and makes sc the channel of the
 // client. No request is sent on a channel whose server is not accepted: a
 // client that reconnects still has its session. SetTrustList either changes the
 // list before the check or finds sc to be the channel of the client.
-func (c *Client) installChannel(sc *uasc.SecureChannel, errCh chan error) error {
-	c.trustMu.RLock()
-	defer c.trustMu.RUnlock()
-	if err := c.checkPeerLocked(sc, errCh); err != nil {
+func (c *Client) installChannel(ctx context.Context, sc *uasc.SecureChannel, errCh chan error) error {
+	var verified bool
+	return c.withTrustList(func() (err error) {
+		verified, err = c.checkPeer(ctx)
 		return err
-	}
-	c.connMu.Lock()
-	c.sechanErr = errCh
-	c.connMu.Unlock()
-	c.setSecureChannel(sc)
-	return nil
+	}, func() {
+		c.recordPeer(sc, errCh, verified)
+		c.connMu.Lock()
+		c.sechanErr = errCh
+		c.connMu.Unlock()
+		c.setSecureChannel(sc)
+	})
 }
 
 // dialHTTPS sets up the channel to an opc.https endpoint (Part 6 §7.4).
 // Nothing goes over the network: HTTPS has no connection or secure
 // conversation to establish, each request is posted on its own.
-func (c *Client) dialHTTPS() error {
+func (c *Client) dialHTTPS(ctx context.Context) error {
 	errCh := make(chan error, 1)
 	sc, err := uasc.NewHTTPSChannel(c.endpointURL, c.httpsClient(), c.cfg.sechan, errCh)
 	if err != nil {
 		return err
 	}
-	return c.useDirectChannel(sc, errCh)
+	return c.useDirectChannel(ctx, sc, errCh)
 }
 
 // httpsClient returns the HTTP client of opc.https endpoints.
@@ -1187,7 +1195,7 @@ func (c *Client) httpsClient() *http.Client {
 // https-uajson (Part 6 §7.4.5) or wss-uajson (Part 6 §7.5.2). As for HTTPS
 // nothing goes over the network yet: the WebSockets of wss-uajson are
 // opened by the requests that need them.
-func (c *Client) dialJSON() error {
+func (c *Client) dialJSON(ctx context.Context) error {
 	profile := c.cfg.transportProfile
 	scheme, _, _ := strings.Cut(c.endpointURL, "://")
 	want := ua.TransportProfileScheme(profile)
@@ -1217,23 +1225,13 @@ func (c *Client) dialJSON() error {
 	// The NamespaceArray read on an earlier connection, until the session
 	// reads it again.
 	sc.SetNamespaces(c.Namespaces())
-	return c.useDirectChannel(sc, errCh)
+	return c.useDirectChannel(ctx, sc, errCh)
 }
 
 // useDirectChannel makes sc, a channel without UACP connection and secure
 // conversation, the channel of the client.
-func (c *Client) useDirectChannel(sc *uasc.SecureChannel, errCh chan error) error {
-	// A handler that ends the goroutine (runtime.Goexit) did not accept the
-	// certificate.
-	returned := false
-	defer func() {
-		if !returned {
-			_ = sc.Close()
-		}
-	}()
-	err := c.installDirectChannel(sc, errCh)
-	returned = true
-	if err != nil {
+func (c *Client) useDirectChannel(ctx context.Context, sc *uasc.SecureChannel, errCh chan error) error {
+	if err := c.installDirectChannel(ctx, sc, errCh); err != nil {
 		_ = sc.Close()
 		return err
 	}
@@ -1244,20 +1242,25 @@ func (c *Client) useDirectChannel(sc *uasc.SecureChannel, errCh chan error) erro
 // installDirectChannel checks the server certificates of sc and makes it the
 // channel of the client. SetTrustList either changes the list before the
 // checks or finds sc to be the channel of the client.
-func (c *Client) installDirectChannel(sc *uasc.SecureChannel, errCh chan error) error {
-	c.trustMu.RLock()
-	defer c.trustMu.RUnlock()
-	if err := c.checkPeerLocked(sc, errCh); err != nil {
-		return err
-	}
-	c.checkSessionLocked(sc, errCh)
-	c.connMu.Lock()
-	c.conn = nil
-	c.activeEndpoint = c.endpointURL
-	c.sechanErr = errCh
-	c.connMu.Unlock()
-	c.setSecureChannel(sc)
-	return nil
+func (c *Client) installDirectChannel(ctx context.Context, sc *uasc.SecureChannel, errCh chan error) error {
+	var verified bool
+	var session sessionCheck
+	return c.withTrustList(func() (err error) {
+		if verified, err = c.checkPeer(ctx); err != nil {
+			return err
+		}
+		session = c.checkSession(ctx)
+		return nil
+	}, func() {
+		c.recordPeer(sc, errCh, verified)
+		c.applySessionCheck(session, sc, errCh)
+		c.connMu.Lock()
+		c.conn = nil
+		c.activeEndpoint = c.endpointURL
+		c.sechanErr = errCh
+		c.connMu.Unlock()
+		c.setSecureChannel(sc)
+	})
 }
 
 // useRefetchedEndpoints makes eps, the endpoints the client fetched again
@@ -1400,39 +1403,29 @@ func (c *Client) Close(ctx context.Context) error {
 		defer c.cfg.logger.Settle()
 	}
 	defer c.secq.Close()
-	c.setState(ctx, Closed)
+	c.setState(Closed)
+	// The handlers have seen Closed when Close returns, unless ctx ended
+	// first; a send to the ConnStateChan that nobody receives ends then.
+	c.drainObserver(ctx)
+	c.closeDecisions(ctx)
+	if c.observerStop != nil {
+		c.stopObserver.Do(func() { close(c.observerStop) })
+	}
 
 	return nil
 }
 
 // waitForMonitor waits until the connection monitor has stopped, or ctx is
-// done. It returns immediately if the monitor was never started, and when it
-// is called from a handler (state or recovery handler) that the monitor
-// itself is running: waiting there would wait for itself.
+// done. It returns immediately if the monitor was never started. A handler
+// of the application may call it: the monitor never waits for one.
 func (c *Client) waitForMonitor(ctx context.Context) {
-	if !c.monitorStarted.Load() || c.inMonitorHandler.Load() {
+	if !c.monitorStarted.Load() {
 		return
 	}
 	select {
 	case <-c.monitorDone:
 	case <-ctx.Done():
 	}
-}
-
-// setStateFromMonitor is setState for the connection monitor. It marks the
-// time the state handler runs so that a handler may call Close.
-func (c *Client) setStateFromMonitor(ctx context.Context, s ConnState) {
-	c.inMonitorHandler.Store(true)
-	defer c.inMonitorHandler.Store(false)
-	c.setState(ctx, s)
-}
-
-// notifyRecoveryFromMonitor is notifyRecovery for the connection monitor,
-// see setStateFromMonitor.
-func (c *Client) notifyRecoveryFromMonitor(ev SubscriptionRecoveryEvent) {
-	c.inMonitorHandler.Store(true)
-	defer c.inMonitorHandler.Store(false)
-	c.notifyRecovery(ev)
 }
 
 // discardSession closes a session that was created on the server but could
@@ -1483,28 +1476,20 @@ func (c *Client) State() ConnState {
 	return c.atomicState.Load().(ConnState)
 }
 
-func (c *Client) setState(ctx context.Context, s ConnState) {
+// setState sets the state and queues it for the ConnStateHandler and the
+// ConnStateChan. It does not wait for them.
+func (c *Client) setState(s ConnState) {
 	c.atomicState.Store(s)
-	if c.stateCh != nil {
-		select {
-		case <-ctx.Done():
-		case c.stateCh <- s:
-		}
-	}
-	if c.stateFunc != nil {
-		c.callStateFunc(s)
-	}
+	c.obs.push(observerEvent{state: &s})
 	n := new(expvar.Int)
 	n.Set(int64(s))
 	stats.Client().Set("State", n)
 }
 
-// notifyRecovery delivers a SubscriptionRecoveryEvent to the registered
-// handler, if any. It is called synchronously from the reconnect goroutine.
+// notifyRecovery queues a SubscriptionRecoveryEvent for the registered
+// handler, if any. It does not wait for it.
 func (c *Client) notifyRecovery(ev SubscriptionRecoveryEvent) {
-	if c.recoveryFunc != nil {
-		c.callRecoveryFunc(ev)
-	}
+	c.obs.push(observerEvent{recovery: &ev})
 }
 
 // Namespaces returns the currently cached list of namespaces.
@@ -1653,11 +1638,16 @@ type Session struct {
 	// (ClientSecurityKeys.Session).
 	obsID uint64
 
-	// activateMu serializes the ActivateSession calls of the session: the
+	// activation serializes the ActivateSession calls of the session: the
 	// reconnect logic and the application can activate it at the same time,
 	// and each activation uses the nonce and the ephemeral key the previous
-	// one brought.
-	activateMu sync.Mutex
+	// one brought. It is held across the request, and waited for only as
+	// long as the context of the activation allows.
+	activation ctxGate
+
+	// keyMu guards serverEphemeralKey and ephemeralKeyPolicy, which are
+	// read outside an activation (lacksEphemeralKey).
+	keyMu sync.Mutex
 
 	// resp is the response to the CreateSession request which contains all
 	// necessary parameters to activate the session.
@@ -1812,7 +1802,7 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 		}
 
 		// Validate the server certificate from the CreateSession response.
-		if err := c.checkSessionPeer(sc, res.ServerCertificate); err != nil {
+		if err := c.checkSessionPeer(ctx, sc, res.ServerCertificate); err != nil {
 			mismatch = res.AuthenticationToken
 			return err
 		}
@@ -2018,10 +2008,20 @@ func serverEphemeralKey(sc *uasc.SecureChannel, policyURI string, hdr *ua.Respon
 	return key.PublicKey, nil
 }
 
+// setServerEphemeralKey keeps key, the server's ephemeral key for the
+// security policy policyURI, for the next activation.
+func (s *Session) setServerEphemeralKey(key []byte, policyURI string) {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	s.serverEphemeralKey, s.ephemeralKeyPolicy = key, policyURI
+}
+
 // takeServerEphemeralKey returns the server's ephemeral key for the security
 // policy policyURI, nil without one, and forgets it: a key protects a single
 // secret.
 func (s *Session) takeServerEphemeralKey(policyURI string) []byte {
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	if s.ephemeralKeyPolicy != policyURI {
 		return nil
 	}
@@ -2143,8 +2143,10 @@ func (c *Client) doActivateSession(ctx context.Context, s *Session, act activati
 // sendActivateSession activates the session s. outcome tells what became of
 // its identity on the server when there is an error.
 func (c *Client) sendActivateSession(ctx context.Context, s *Session, act activation) (outcome activationOutcome, err error) {
-	s.activateMu.Lock()
-	defer s.activateMu.Unlock()
+	if err := s.activation.acquire(ctx); err != nil {
+		return activationNotSent, err
+	}
+	defer s.activation.release()
 	if s.user.Load() != act.user {
 		return activationNotSent, errUserChanged
 	}
@@ -2282,7 +2284,7 @@ func (c *Client) sendActivateSession(ctx context.Context, s *Session, act activa
 			// (Part 6 §6.8.2).
 			if keyPolicy != "" {
 				if key, err := serverEphemeralKey(sc, keyPolicy, hdr, s.serverCertificate); err == nil && key != nil {
-					s.serverEphemeralKey, s.ephemeralKeyPolicy = key, keyPolicy
+					s.setServerEphemeralKey(key, keyPolicy)
 				}
 			}
 			return hdr.ServiceResult
@@ -2304,7 +2306,7 @@ func (c *Client) sendActivateSession(ctx context.Context, s *Session, act activa
 				return fmt.Errorf("opcua: server ephemeral key: %w", err)
 			}
 			if key != nil {
-				s.serverEphemeralKey, s.ephemeralKeyPolicy = key, keyPolicy
+				s.setServerEphemeralKey(key, keyPolicy)
 			}
 		}
 
@@ -2420,7 +2422,7 @@ func (c *Client) sendRetry(ctx context.Context, req ua.Request, h func(ua.Respon
 		if wasCancelled(ctx, err) {
 			return err
 		}
-		retry, delay := p.ShouldRetry(attempt, err)
+		retry, delay := c.callShouldRetry(p, attempt, err)
 		if !retry {
 			return err
 		}
@@ -2947,22 +2949,55 @@ func (c *Client) SetPublishingMode(ctx context.Context, publishingEnabled bool, 
 		SubscriptionIDs:   subscriptionIDs,
 	}
 
+	// The requests of the client for each of its subscriptions go one at a
+	// time (Subscription.modeGate), taken in the order of the ids.
+	subs := c.subscriptionsOf(subscriptionIDs)
+	for i, sub := range subs {
+		if err := sub.modeGate.acquire(ctx); err != nil {
+			for _, held := range subs[:i] {
+				held.modeGate.release()
+			}
+			return nil, err
+		}
+	}
+	defer func() {
+		for _, sub := range subs {
+			sub.modeGate.release()
+		}
+	}()
 	res, err := send[ua.SetPublishingModeResponse](ctx, c, req)
 	if err != nil {
 		return nil, err
 	}
 	// A subscription of this client that the server switched keeps the
 	// mode when it is recreated after a reconnect.
-	c.subMux.RLock()
 	for i, id := range subscriptionIDs {
 		if i < len(res.Results) && res.Results[i] == ua.StatusOK {
-			if sub, ok := c.subs[id]; ok {
-				sub.setPublishingEnabled(publishingEnabled)
+			for _, sub := range subs {
+				if sub.id() == id {
+					sub.setPublishingEnabled(id, publishingEnabled)
+				}
 			}
 		}
 	}
-	c.subMux.RUnlock()
 	return res, nil
+}
+
+// subscriptionsOf returns the subscriptions of the client among ids, each
+// once, in the order of their ids.
+func (c *Client) subscriptionsOf(ids []uint32) []*Subscription {
+	ids = slices.Clone(ids)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	c.subMux.RLock()
+	defer c.subMux.RUnlock()
+	var subs []*Subscription
+	for _, id := range ids {
+		if sub, ok := c.subs[id]; ok {
+			subs = append(subs, sub)
+		}
+	}
+	return subs
 }
 
 // AddNodes adds one or more nodes to the server address space.

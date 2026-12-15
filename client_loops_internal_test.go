@@ -103,7 +103,7 @@ func TestRepublishEnds(t *testing.T) {
 			}}, nil
 		},
 	}, SkipNamespaceUpdate())
-	res, err := c.sendRepublishRequestsUpTo(context.Background(), 20, &Subscription{SubscriptionID: 1, nextSeq: 1, c: c}, nil)
+	res, err := c.sendRepublishRequestsUpTo(context.Background(), 20, withQueue(&Subscription{SubscriptionID: 1, nextSeq: 1, c: c}), nil)
 	require.NoError(t, err)
 	require.Equal(t, 20, res.republishedCount)
 	require.True(t, res.gapDetected)
@@ -205,9 +205,9 @@ func TestCheckSessionPeerOfAnotherChannel(t *testing.T) {
 	old, now := channel(), channel()
 	c.recordPeer(now, errs, false)
 	p := c.peer.Load()
-	require.NoError(t, c.checkSessionPeer(old, nil))
+	require.NoError(t, c.checkSessionPeer(context.Background(), old, nil))
 	require.Same(t, p, c.peer.Load())
-	require.NoError(t, c.checkSessionPeer(now, nil))
+	require.NoError(t, c.checkSessionPeer(context.Background(), now, nil))
 	require.NotSame(t, p, c.peer.Load())
 	require.Same(t, now, c.peer.Load().sc)
 }
@@ -237,4 +237,46 @@ func TestRecordApplication(t *testing.T) {
 	tmpl.URIs = tmpl.URIs[1:]
 	c.recordApplication(issue())
 	require.Equal(t, "urn:a", c.cfg.certValidator.applicationURI(), "the first one counts")
+}
+
+// TestRepublishWithoutDeliverMu: the recovery does not hold deliverMu while
+// a Republish request is under way, and does not deliver a message that was
+// delivered meanwhile (by the gap filling of the publish loop).
+func TestRepublishWithoutDeliverMu(t *testing.T) {
+	t.Parallel()
+	header := newFakeTypes().header
+	var c *Client
+	sub := &Subscription{SubscriptionID: 1, nextSeq: 1, Notifs: make(chan *PublishNotificationData, 8)}
+	sub.delivery = newDeliveryQueue(sub, DeliveryBlock, 0, 22)
+	sub.appliedID, sub.appliedEnabled = sub.id(), true
+	free := make(chan bool, 1)
+	c = handlerClient(t, map[uint16]server.Handler{
+		id.RepublishRequestEncodingDefaultBinary: func(_ context.Context, _ *uasc.SecureChannel, r ua.Request, _ uint32) (ua.Response, error) {
+			seq := r.(*ua.RepublishRequest).RetransmitSequenceNumber
+			switch seq {
+			case 1:
+				ok := c.deliverMu.TryLock()
+				if ok {
+					c.deliverMu.Unlock()
+				}
+				free <- ok
+			case 2:
+				// delivered meanwhile
+				c.deliverMu.Lock()
+				sub.lastSeq, sub.nextSeq = 2, 3
+				c.deliverMu.Unlock()
+			default:
+				return nil, ua.StatusBadMessageNotAvailable
+			}
+			return &ua.RepublishResponse{ResponseHeader: header(r), NotificationMessage: &ua.NotificationMessage{SequenceNumber: seq}}, nil
+		},
+	}, SkipNamespaceUpdate())
+	sub.c = c
+	res, err := c.sendRepublishRequestsUpTo(context.Background(), 20, sub, nil)
+	require.NoError(t, err)
+	require.True(t, <-free, "deliverMu was held across the Republish request")
+	require.Equal(t, 1, res.republishedCount)
+	c.deliverMu.Lock()
+	require.Equal(t, uint32(3), sub.nextSeq)
+	c.deliverMu.Unlock()
 }

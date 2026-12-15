@@ -24,23 +24,20 @@ import (
 // NotificationMessage in the order received, and so are errors of the
 // subscription.
 //
-// By default ([DeliveryBlock]) the client waits until notifyCh takes each
-// notification, and until then processes no other Publish response, of this
-// subscription or another one of the client: a consumer that does not keep
-// up holds up every subscription of the client, and the server keeps the
-// NotificationMessages it is not asked for. No notification is dropped. The
-// wait ends when the subscription is cancelled or the client is closed. The
-// errors that Publish responses report for the subscription do not hold up
-// the client: they are handed to notifyCh one at a time, and an error that
-// arrives while one waits for notifyCh replaces the one waiting after it,
-// which is counted as dropped ([Subscription.DeliveryStats]). Give notifyCh a
-// buffer and read it promptly, or choose a delivery queue with
-// [SubscriptionParameters].Delivery and DeliveryQueueSize: one goroutine of
-// the subscription then hands the notifications to notifyCh, the client never
-// waits for it, and what does not fit in the queue is dropped by the chosen
-// policy and counted ([Subscription.DeliveryStats]). The goroutine ends with
-// [Subscription.Cancel] and [Client.Close]. Do not close notifyCh while the
-// subscription is in use. The client never closes it. If the application
+// The client queues the notifications of the subscription for one goroutine
+// of the subscription, which decodes them and hands them to notifyCh; the
+// client never waits for notifyCh, and a consumer that does not keep up holds
+// up only its own subscription. By default ([DeliveryBlock]) nothing is
+// dropped: when its queue runs short of room, the client suspends the
+// publishing of the subscription on the server, and enables it again when
+// the queue has drained; a queue that fills nevertheless fails the delivery,
+// and the subscription is deleted. With [SubscriptionParameters].Delivery and
+// DeliveryQueueSize a queue drops what does not fit by the chosen policy,
+// counted ([Subscription.DeliveryStats]). The errors that Publish responses
+// report for the subscription wait one at a time with DeliveryBlock: an error
+// that arrives while one waits replaces it, and is counted as dropped. The
+// goroutine ends with [Subscription.Cancel] and [Client.Close]. Do not close
+// notifyCh while the subscription is in use. The client never closes it. If the application
 // closes it anyway, the send that fails does not panic: the client logs an
 // error, discards that notification and the later ones (counted in
 // [Subscription.DeliveryStats]) and cancels the subscription as
@@ -69,7 +66,7 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 	if params == nil {
 		params = &SubscriptionParameters{}
 	}
-	if err := params.checkDelivery(); err != nil {
+	if err := params.checkDelivery(c.cfg.deliveryHeadroom()); err != nil {
 		return nil, err
 	}
 
@@ -114,10 +111,10 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 		nextSeq:                   1,
 		c:                         c,
 		cancelled:                 make(chan struct{}),
+		appliedID:                 res.SubscriptionID,
+		appliedEnabled:            true,
 	}
-	if params.Delivery != DeliveryBlock {
-		sub.delivery = newDeliveryQueue(sub, params.Delivery, params.DeliveryQueueSize)
-	}
+	sub.delivery = newDeliveryQueue(sub, params.Delivery, params.DeliveryQueueSize, c.cfg.deliveryHeadroom())
 
 	c.subMux.Lock()
 	defer c.subMux.Unlock()
@@ -132,9 +129,7 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 	c.subGen++
 	sub.session.Store(in)
 	c.updatePublishTimeoutNeedsSubMuxLock()
-	if sub.delivery != nil {
-		c.startDelivery(sub.delivery)
-	}
+	c.startDelivery(sub.delivery)
 
 	// Start the publish loop if it isn't already running. This is done while
 	// holding subMux, after the subscription is registered, so that it is
@@ -234,29 +229,43 @@ func (c *Client) partitionSubscriptions() (intact, broken []uint32) {
 // replace the previous one. err is set when the subscription could not be
 // recreated; missing is set when it was, but the server did not create all
 // of its triggering links again.
+//
+// subMux is held only to take the subscription out of the client and to put
+// it back, not across the round trips (DeleteSubscriptions,
+// CreateSubscription, CreateMonitoredItems, the triggering links). Meanwhile
+// the subscription is counted as being created (subCreating), so that a
+// Publish response for its new id is not taken for one a lost
+// CreateSubscription left behind, and a Cancel of it ends the recreation
+// (recreateCreate checks it under subMux when it registers the new id).
 func (c *Client) recreateSubscription(ctx context.Context, id uint32) (missing, err error) {
 	c.awaitGap(ctx, id)
 
 	c.subMux.Lock()
-	defer c.subMux.Unlock()
-
 	sub, ok := c.subs[id]
 	if !ok {
+		c.subMux.Unlock()
 		return nil, ua.StatusBadSubscriptionIDInvalid
 	}
-
-	_ = sub.recreateDelete(ctx)
 	// forgetSubscription pauses the publish loop when this was the last
 	// subscription. Resume after a successful recreate so standalone callers
 	// (outside the reconnect path) do not leave publishing permanently paused.
 	c.forgetSubscriptionNeedsSubMuxLock(ctx, id)
+	sub.outForRecreate = true
+	c.subCreating.Add(1)
+	c.subMux.Unlock()
+	defer c.subCreating.Add(-1)
+
+	_ = sub.recreateDelete(ctx)
 	if err := sub.recreateCreate(ctx); err != nil {
+		c.subMux.Lock()
+		sub.outForRecreate = false
 		// Do not lose the subscription: without an entry in c.subs no later
 		// recovery would ever try again and its consumer would silently
 		// stop receiving data. recreateCreate registers the subscription
 		// itself once the server has assigned a new id; if it failed before
-		// that, put it back under the id it is known by.
-		if _, ok := c.subs[sub.id()]; !ok {
+		// that, put it back under the id it is known by. A cancelled
+		// subscription stays gone.
+		if _, ok := c.subs[sub.id()]; !ok && !sub.cancelRequested {
 			c.subs[sub.id()] = sub
 			c.subGen++
 			stats.Subscription().Add("Count", 1)
@@ -265,10 +274,20 @@ func (c *Client) recreateSubscription(ctx context.Context, id uint32) (missing, 
 		// Whatever exists on the server now is incomplete (for example a
 		// subscription without its monitored items).
 		sub.needsRecreate = true
-		sub.notifyNotRecreated(ctx, err)
+		cancelled := sub.cancelRequested
+		c.subMux.Unlock()
+		// A cancelled subscription has nothing left on the server:
+		// recreateDelete deleted the old one, and recreateCreate the new
+		// one it registered or found cancelled. Its consumer is told
+		// nothing more.
+		if !cancelled {
+			sub.notifyError(&PublishNotificationData{SubscriptionID: sub.id(), Error: err})
+		}
 		return nil, err
 	}
+	c.subMux.Lock()
 	sub.needsRecreate = false
+	c.subMux.Unlock()
 	// A link the server refuses now would be refused by every later
 	// attempt as well: the subscription delivers without it rather than
 	// being recreated over and over.
@@ -396,10 +415,12 @@ func (c *Client) sendRepublishRequestsUpTo(ctx context.Context, limit int, sub *
 
 	// Republishing reads and advances the subscription's sequence numbers and
 	// delivers to its consumer, just like the publish loop does for a live
-	// PublishResponse. deliverMu keeps the two apart, see processResponse.
+	// PublishResponse. deliverMu keeps the two apart, see processResponse. It
+	// is not held across the Republish requests: a message is delivered only
+	// if the subscription still expects it when the response is there (the
+	// gap filling of the publish loop may have delivered it meanwhile, see
+	// republishForGap).
 	c.deliverMu.Lock()
-	defer c.deliverMu.Unlock()
-
 	// If our expected next sequence number isn't in the server's retransmission queue
 	// some notifications may have been lost. We log a warning and continue rather than
 	// failing because data loss during reconnection is expected per Part 4 §6.7.
@@ -408,12 +429,15 @@ func (c *Client) sendRepublishRequestsUpTo(ctx context.Context, limit int, sub *
 		result.gapDetected = true
 		c.observeLost(sub.id(), sub.nextSeq, firstAvailableAfter(availableSeq, sub.nextSeq)-1, "not in the retransmission queue of the server after a reconnect")
 	}
+	c.deliverMu.Unlock()
 
 	for range limit {
+		c.deliverMu.Lock()
 		req := &ua.RepublishRequest{
 			SubscriptionID:           sub.id(),
 			RetransmitSequenceNumber: sub.nextSeq,
 		}
+		c.deliverMu.Unlock()
 
 		c.cfg.logger.Debug("republishing subscription", "sub_id", req.SubscriptionID, "seq_num", req.RetransmitSequenceNumber)
 
@@ -471,14 +495,20 @@ func (c *Client) sendRepublishRequestsUpTo(ctx context.Context, limit int, sub *
 				return result, nil
 			}
 
-			// Process the republished notification and advance sequence number
-			c.notifySubscription(ctx, sub, res.NotificationMessage)
-			sub.lastSeq = res.NotificationMessage.SequenceNumber
-			sub.nextSeq = sub.lastSeq + 1
-			result.republishedCount++
-			c.cfg.logger.Debug("republished notification", "seq_num", res.NotificationMessage.SequenceNumber, "sub_id", sub.id())
+			// Process the republished notification and advance sequence
+			// number, unless it was delivered meanwhile.
+			c.deliverMu.Lock()
+			if sub.nextSeq == req.RetransmitSequenceNumber {
+				c.notifySubscription(sub, res.NotificationMessage)
+				sub.lastSeq = res.NotificationMessage.SequenceNumber
+				sub.nextSeq = sub.lastSeq + 1
+				result.republishedCount++
+				c.cfg.logger.Debug("republished notification", "seq_num", res.NotificationMessage.SequenceNumber, "sub_id", sub.id())
+			}
+			next := sub.nextSeq
+			c.deliverMu.Unlock()
 
-			if len(availableSeq) > 0 && !slices.Contains(availableSeq, sub.nextSeq) {
+			if len(availableSeq) > 0 && !slices.Contains(availableSeq, next) {
 				c.cfg.logger.Debug("republishing subscription complete", "sub_id", sub.id())
 				return result, nil
 			}
@@ -603,16 +633,18 @@ func (c *Client) markSilentSubscriptions() int {
 }
 
 // forgetSubscriptionOf removes sub from the client and returns the id it was
-// registered with.
-func (c *Client) forgetSubscriptionOf(ctx context.Context, sub *Subscription) uint32 {
+// registered with; recreated reports that recreateSubscription has it out of
+// the client right now.
+func (c *Client) forgetSubscriptionOf(ctx context.Context, sub *Subscription) (id uint32, recreated bool) {
 	c.subMux.Lock()
 	defer c.subMux.Unlock()
 
-	id := sub.id()
+	id = sub.id()
 	if c.subs[id] == sub {
 		c.forgetSubscriptionNeedsSubMuxLock(ctx, id)
 	}
-	return id
+	sub.cancelRequested = true
+	return id, sub.outForRecreate
 }
 
 func (c *Client) forgetSubscriptionNeedsSubMuxLock(ctx context.Context, id uint32) {
@@ -645,7 +677,7 @@ func (c *Client) notifySubscriptionOfError(ctx context.Context, subID uint32, er
 	if s == nil {
 		return
 	}
-	s.notifyError(ctx, &PublishNotificationData{Error: err})
+	s.notifyError(&PublishNotificationData{Error: err})
 }
 
 func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
@@ -653,54 +685,43 @@ func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
 	defer c.subMux.RUnlock()
 
 	for _, s := range c.subs {
-		s.notifyError(ctx, &PublishNotificationData{Error: err})
+		s.notifyError(&PublishNotificationData{Error: err})
 	}
 }
 
-func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, notif *ua.NotificationMessage) {
+func (c *Client) notifySubscription(sub *Subscription, notif *ua.NotificationMessage) {
 	// Note: Publish ACK results are already handled in handleAcksNeedsSubMuxLock().
 	// See https://github.com/otfabric/go-opcua/issues/337 for discussion.
+	sub.notify(notificationsOf(sub.id(), notif))
+}
 
+// notificationsOf returns the notifications of notif for the subscription
+// id, not decoded yet: the delivery queue decodes them.
+func notificationsOf(id uint32, notif *ua.NotificationMessage) []*PublishNotificationData {
 	if notif == nil {
-		sub.notify(ctx, &PublishNotificationData{
-			SubscriptionID: sub.id(),
-			Error:          errors.ErrEmptyResponse,
-		})
-		return
+		return []*PublishNotificationData{{SubscriptionID: id, Error: errors.ErrEmptyResponse}}
 	}
-
+	items := make([]*PublishNotificationData, 0, len(notif.NotificationData))
 	// Part 4, 7.26 NotificationMessage
 	for _, data := range notif.NotificationData {
 		// Part 4, 7.25 NotificationData parameters
-		if data == nil || data.Value == nil {
-			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.id(),
-				Error:          errors.ErrEmptyResponse,
-			})
+		if data == nil {
+			items = append(items, &PublishNotificationData{SubscriptionID: id, Error: errors.ErrEmptyResponse})
 			continue
 		}
-
 		switch v := data.Value.(type) {
+		case nil:
+			items = append(items, &PublishNotificationData{SubscriptionID: id, Error: errors.ErrEmptyResponse})
 		// Part 4, 7.25.2 DataChangeNotification parameter
 		// Part 4, 7.25.3 EventNotificationList parameter
 		// Part 4, 7.25.4 StatusChangeNotification parameter
 		case ua.Notification:
-			// The types of new structures are resolved in a session
-			// that is up; during a recovery the resolved ones are used.
-			c.decodeResponse(ctx, v, c.State() == Connected && !c.publishRecoveryInProgress())
-			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.id(),
-				Value:          v,
-			})
-
-		// Error
+			items = append(items, &PublishNotificationData{SubscriptionID: id, Value: v})
 		default:
-			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.id(),
-				Error:          fmt.Errorf("%w: %T", errors.ErrInvalidResponseType, data.Value),
-			})
+			items = append(items, &PublishNotificationData{SubscriptionID: id, Error: fmt.Errorf("%w: %T", errors.ErrInvalidResponseType, data.Value)})
 		}
 	}
+	return items
 }
 
 // The publish loop is controlled by a piece of state, publishPaused, rather
@@ -1281,7 +1302,7 @@ func (c *Client) recoverBrokenSubscriptions(ctx context.Context) {
 		c.subMux.Lock()
 		sub.recreated = time.Now()
 		c.subMux.Unlock()
-		c.notifyRecoveryFromMonitor(recreatedEvent(id,
+		c.notifyRecovery(recreatedEvent(id,
 			"subscription ended on the server (lifetime expired or deleted); recreated as new, previous notification history lost", missing))
 	}
 }

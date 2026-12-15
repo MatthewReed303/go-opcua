@@ -211,6 +211,7 @@ func TestUpdateComplete(t *testing.T) {
 		}
 	}))()
 	took := func(n string) []Transition {
+		require.NoError(t, m.FlushObservers(context.Background()))
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(transitions[n])
@@ -284,6 +285,7 @@ func TestUpdateComplete(t *testing.T) {
 		{Op: uafx.ElementReplace, Conf: named("D")},
 	}, true)
 	m.beforeCommit = nil
+	require.NoError(t, m.FlushObservers(ctx))
 	assert.True(t, applied, "%v", res)
 	assert.Equal(t, []error{nil, nil}, res)
 	assert.ElementsMatch(t, []string{"B", "C", "D", "N"}, names(m))

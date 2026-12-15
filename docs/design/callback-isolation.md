@@ -449,43 +449,43 @@ Generated. The R1 and R2 counts are of static and dispatch paths.
 | | Sites |
 |---|---:|
 | Application execution points | 898 |
-| Under an internal lock (static or dispatch path) | 176 |
-| On an essential worker (static or dispatch path) | 280 |
-| Violating R1 | 143 |
-| Violating R2 | 324 |
-| R1? (lock only on a function-value path, or reach possible; review) | 380 |
-| R2? (reach possible; review) | 50 |
-| Reach possible: application code only through an interface or function-value call inside the standard library | 102 |
+| Under an internal lock (static or dispatch path) | 134 |
+| On an essential worker (static or dispatch path) | 273 |
+| Violating R1 | 102 |
+| Violating R2 | 314 |
+| R1? (lock only on a function-value path, or reach possible; review) | 416 |
+| R2? (reach possible; review) | 48 |
+| Reach possible: application code only through an interface or function-value call inside the standard library | 101 |
 | Category hand classified (kinds.go) | 898 |
 
 ### By category
 
 | Category | Sites | R1 | R2 | Execution model |
 |---|---:|---:|---:|---|
-| authorization | 114 | 2 | 26 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
+| authorization | 114 | 1 | 25 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
 | configuration | 1 | 0 | 0 | none: runs on the application's goroutine while it builds or configures a component, before the component serves |
-| data provider | 417 | 110 | 167 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
-| notification | 46 | 0 | 17 | post-commit delivery outside every lock, ordered by commit sequence |
-| observational | 36 | 6 | 15 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
+| data provider | 418 | 85 | 168 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
+| notification | 47 | 0 | 14 | post-commit delivery outside every lock, ordered by commit sequence |
+| observational | 36 | 1 | 14 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
 | persistence | 65 | 4 | 8 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
-| transport | 219 | 21 | 91 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
+| transport | 217 | 11 | 85 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
 
 ### By remediation
 
 | Remediation | Sites |
 |---|---:|
-| isolated decision + revalidation | 101 |
-| isolated execution with deadline | 299 |
-| move out of lock; isolated decision + revalidation | 13 |
-| move out of lock; isolated execution with deadline | 118 |
-| move out of lock; observational lane | 6 |
+| isolated decision + revalidation | 103 |
+| isolated execution with deadline | 325 |
+| move out of lock; isolated decision + revalidation | 11 |
+| move out of lock; isolated execution with deadline | 93 |
+| move out of lock; observational lane | 1 |
 | move out of lock; staged persistence | 4 |
-| move out of lock; transport deadlines | 31 |
+| move out of lock; transport deadlines | 21 |
 | none (construction time) | 1 |
-| observational lane | 30 |
-| post-commit dispatch | 46 |
+| observational lane | 35 |
+| post-commit dispatch | 47 |
 | staged persistence | 61 |
-| transport deadlines | 188 |
+| transport deadlines | 196 |
 
 ### By workstream
 
@@ -494,9 +494,9 @@ Generated. The R1 and R2 counts are of static and dispatch paths.
 | 2 | 27 | 6 | 8 |
 | 3 | 5 | 0 | 0 |
 | 4 | 313 | 21 | 56 |
-| 5 | 134 | 7 | 64 |
+| 5 | 134 | 6 | 64 |
 | 6 | 105 | 25 | 36 |
-| 7 | 314 | 84 | 160 |
+| 7 | 314 | 44 | 150 |
 
 <!-- END generated -->
 
@@ -1926,6 +1926,94 @@ subscription on the server instead of blocking the client.
   trips. The round trip moves out, with a generation check after it. The
   recovery Republish loop no longer holds `deliverMu` across the network
   (`client_sub.go:396`).
+
+  v1.93.0 does this. `subMux`, `monitor.Subscription.mu`,
+  `gds.PullClient.mu` and `deliverMu` in the Republish loop are taken
+  for the in-memory steps only. A recreation takes the subscription out
+  of the client, counts it as being created, and checks for a `Cancel`
+  when it registers the new id. The Republish loop delivers a message
+  only if the subscription still expects it. Two serializations stay,
+  as gates (§4.1) waited for as long as the caller's context allows: the
+  ActivateSession calls of a session (`Session.activation`) and the
+  DataType resolutions (`dynamicTypes.gate`, which replaced holding
+  `dynamicTypes.mu` across Browse and Read). The resolution that
+  `notifySubscription` starts while `deliverMu` is held moves to the
+  per-subscription delivery of §11.1.
+
+  v1.93.0 implements §11.1 too: every subscription has a delivery queue
+  and goroutine, which decodes and resolves the types, off `deliverMu`;
+  `DeliveryBlock` suspends and resumes the publishing as above, and fails
+  when its queue fills. Deviations: the headroom and the queue bound are
+  counted in NotificationMessages, not in bytes too (a message is bounded
+  in bytes by the maximum message size of the secure channel), with the
+  bound of outstanding Publish requests (`MaxPublishRequests`), so the
+  headroom is not recomputed; the error of a subscription waits in its
+  own place, outside the queue and its headroom, and is delivered before
+  the queued messages; a keep-alive takes no place. The queue holds up to
+  its size of messages of the largest size the server sends (bounded by
+  `MaxNotificationsPerPublish`, unbounded at 0). A SetPublishingMode that
+  fails is sent again with a back-off (100 ms to 10 s) until the mode is
+  applied, the subscription cancelled or the client closed; the requests
+  of the application and of the client for one subscription go one at a
+  time, so the mode recorded is the one the server applied last. The
+  events of a queue are reported under its lock, in the order of its
+  changes.
+
+  v1.93.0 signs as §4.1 says for a custom `crypto.Signer`: on a goroutine
+  of its own, one call at a time per channel, waited for at most the
+  RequestTimeout, its panic and `runtime.Goexit` contained and its
+  signature verified with the certificate. Deviation: a signature covers
+  the sequence number of its chunk, which orders the channel, so the
+  renewal still signs while it holds `openingMu` and the channel-instance
+  lock; no other goroutine waits for those as a mutex: the requests stop
+  at `sendGate`, now a gate whose waits end with the request's context,
+  and the RequestHeader is set before any lock (`prepareRequest`), its
+  Timestamp taken again when the request no longer waits. A `net.Dialer`
+  with a `Control` function dials as §4.1 says for a custom dialer
+  (`uacp.dialTCP`, the late connection closed by the goroutine of the
+  dial). Deviation from §4.1: the admission of 4 per `net.Dialer` counts
+  the dials whose callers gave up, not all of them, because a dial whose
+  caller waits is bounded by that caller, and a fast `Control` function
+  (`SO_BINDTODEVICE`, `SO_MARK`) shared by many concurrent dials is the
+  common case; the goroutines left behind stay bounded. The
+  `match` of `uacp.ReverseListener.Accept` runs on the caller's goroutine
+  without the listener's lock. `checkCandidate` validates without
+  `trustMu`. The Observers of `fxcm` run on a lane of the Manager (one
+  goroutine, in order, 256 Events, the overflow dropped and counted, after
+  which `fxserver` synchronizes its sets again), never under its locks; `FlushObservers` gives `fxserver` the
+  reflection of a change before its Method returns.
+
+  The other R1 sites of the WS7 files reach no application code, the
+  reason recorded for the gate (§15 item 1): the `uapolicy` sites under
+  `openingMu` and the instance lock run the standard library's crypto on
+  the library's keys (a custom signer takes `signAsymmetric`) with
+  `crypto/rand.Reader`, whose replacement is no extension point;
+  `internal/appcert` creates its key and certificate with the standard
+  library under its own lock, which serialises only the file creation it
+  guards. The R1 sites in `ua`, `uamethod` and `uapolicy` under locks of
+  `server`, `gds/gdsserver` and `pubsub` (custom `BinaryEncoder`s and
+  DataType resolvers under the server's and the PubSub's locks) belong to
+  the holders of those locks and are open for the gate review of WS8.
+  The R2 sites of the WS7 files that remain hold no lock: they run on the
+  caller's goroutine (the `ua.Request` header methods, `ShouldRetry`,
+  `ClientMetrics`, the `fxcm` Session calls under `CallTimeout`), on the
+  goroutine of their own connection (`uacp.Conn.Receive`, the MQTT and
+  AMQP clients, the WebSocket handshake, `postHTTPS`), or on the
+  standard library's transports with native deadlines; their execution
+  models are for the tests of §14 at the gate (§15 item 3).
+
+  v1.93.0 also moves the handlers. The state handler, the ConnStateChan,
+  the recovery handler and the handler of `MonitorServerState` run on an
+  observer: one goroutine, in order, a queue of 64 where a state change is
+  never dropped (the latest state wins) and other events are dropped and
+  counted; `Connect` and `Close`
+  wait for it at most their context and 10 s. `RetryPolicy.ShouldRetry`
+  is contained (a panic retries nothing). The UntrustedCertificateHandler
+  runs outside `trustMu` (the check runs without it, and its result is
+  recorded under it only if the trust list is unchanged, else the check
+  runs again, at most 3 times) and on an executor of the Authorization
+  category, waited for at most `UntrustedCertificateWait` (default 30 s,
+  this library's choice: the design gives no value for it), 4 at a time.
 
 ## 12. Compatibility, gates and migration
 

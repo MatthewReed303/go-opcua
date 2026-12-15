@@ -92,6 +92,12 @@ const DefaultServerStateInterval = 5 * time.Second
 DefaultServerStateInterval is the interval of [MonitorServerState](#func-monitorserverstate)(0, h).
 
 ```go
+const DefaultUntrustedCertificateWait = 30 * time.Second
+```
+
+DefaultUntrustedCertificateWait is how long the client waits for a decision of the UntrustedCertificateHandler by default.
+
+```go
 const DefaultWatchInterval = time.Second
 ```
 
@@ -430,6 +436,9 @@ type Client struct {
 	// check of a server certificate and the recording of its result, and the
 	// channel of opc.https it is for becoming that of the client.
 
+	// decide runs the decisions of the UntrustedCertificateHandler, see
+	// askUntrusted; created on first use.
+
 	// sechanErr receives the errors of the current secure channel. Every
 	// secure channel gets its own channel (see Dial) so that an error of a
 	// channel that has already been replaced cannot be mistaken for an error
@@ -464,6 +473,9 @@ type Client struct {
 	// subscription is not registered yet, and subCreatesLost those requests
 	// that failed without telling whether the server created the
 	// subscription. See createSubscription.
+
+	// beforeRegister, set by a test, runs in recreateCreate with subMux
+	// held, before the recreated subscription is registered.
 
 	// namespacesOf is the session the cached NamespaceArray was read in.
 
@@ -517,9 +529,9 @@ type Client struct {
 	// Connect can be called concurrently.
 
 	// monitorDone is closed when the connection monitor has stopped;
-	// monitorStarted tells whether it was ever started. inMonitorHandler is
-	// set while the monitor runs a user supplied handler and closeDone once
-	// Close has finished. See Close.
+	// monitorStarted tells whether it was ever started, closeDone that Close
+	// has finished. See Close. The monitor runs no handler of the
+	// application: they run on the observer.
 
 	// timeout for sending PublishRequests
 	// time.Duration
@@ -530,6 +542,11 @@ type Client struct {
 	// stateCh is an optional channel for connection state changes. May be nil.
 
 	// stateFunc is an optional func for connection state changes. May be nil.
+
+	// obs runs stateFunc, stateCh, recoveryFunc and the handler of
+	// MonitorServerState on a goroutine of its own; observerStop, closed by
+	// Close once it delivered Closed, ends a send to stateCh that nobody
+	// receives.
 
 	// recoveryFunc is an optional func called after each subscription recovery
 	// attempt during automatic reconnect. May be nil.
@@ -1620,7 +1637,7 @@ Subscribe creates a new OPC-UA subscription with the given parameters.
 
 The subscription receives data change and event notifications from the server. Notifications are delivered to notifyCh, each NotificationData of a NotificationMessage in the order received, and so are errors of the subscription.
 
-By default (DeliveryBlock) the client waits until notifyCh takes each notification, and until then processes no other Publish response, of this subscription or another one of the client: a consumer that does not keep up holds up every subscription of the client, and the server keeps the NotificationMessages it is not asked for. No notification is dropped. The wait ends when the subscription is cancelled or the client is closed. The errors that Publish responses report for the subscription do not hold up the client: they are handed to notifyCh one at a time, and an error that arrives while one waits for notifyCh replaces the one waiting after it, which is counted as dropped ([Subscription.DeliveryStats](#func-subscription-deliverystats)). Give notifyCh a buffer and read it promptly, or choose a delivery queue with [SubscriptionParameters](#type-subscriptionparameters).Delivery and DeliveryQueueSize: one goroutine of the subscription then hands the notifications to notifyCh, the client never waits for it, and what does not fit in the queue is dropped by the chosen policy and counted ([Subscription.DeliveryStats](#func-subscription-deliverystats)). The goroutine ends with [Subscription.Cancel](#func-subscription-cancel) and [Client.Close](#func-client-close). Do not close notifyCh while the subscription is in use. The client never closes it. If the application closes it anyway, the send that fails does not panic: the client logs an error, discards that notification and the later ones (counted in [Subscription.DeliveryStats](#func-subscription-deliverystats)) and cancels the subscription as [Subscription.Cancel](#func-subscription-cancel) does, deleting it on the server. A later Cancel by the application then returns the error the server answers for a subscription it does not know. The other subscriptions are not affected.
+The client queues the notifications of the subscription for one goroutine of the subscription, which decodes them and hands them to notifyCh; the client never waits for notifyCh, and a consumer that does not keep up holds up only its own subscription. By default (DeliveryBlock) nothing is dropped: when its queue runs short of room, the client suspends the publishing of the subscription on the server, and enables it again when the queue has drained; a queue that fills nevertheless fails the delivery, and the subscription is deleted. With [SubscriptionParameters](#type-subscriptionparameters).Delivery and DeliveryQueueSize a queue drops what does not fit by the chosen policy, counted ([Subscription.DeliveryStats](#func-subscription-deliverystats)). The errors that Publish responses report for the subscription wait one at a time with DeliveryBlock: an error that arrives while one waits replaces it, and is counted as dropped. The goroutine ends with [Subscription.Cancel](#func-subscription-cancel) and [Client.Close](#func-client-close). Do not close notifyCh while the subscription is in use. The client never closes it. If the application closes it anyway, the send that fails does not panic: the client logs an error, discards that notification and the later ones (counted in [Subscription.DeliveryStats](#func-subscription-deliverystats)) and cancels the subscription as [Subscription.Cancel](#func-subscription-cancel) does, deleting it on the server. A later Cancel by the application then returns the error the server answers for a subscription it does not know. The other subscriptions are not affected.
 
 Parameters that have not been set use their defaults:
 
@@ -2121,6 +2138,8 @@ type Config struct {
 	// serverStateInterval is the MonitorServerState interval, 0 without the
 	// option, and serverStateFunc its handler.
 
+	// deliveryFunc is the handler of WithDeliveryHandler.
+
 	// returnTimeLimit is the limit of WaitForEstimatedReturnTime, 0 without
 	// the option.
 
@@ -2173,6 +2192,21 @@ const (
 )
 ```
 
+### type DeliveryEvent
+
+```go
+type DeliveryEvent struct {
+	SubscriptionID uint32
+	State          DeliveryState
+	// Queued is the number of notifications queued when the state changed.
+	Queued int
+	// Discarded is DeliveryStats.Discarded when the state changed.
+	Discarded uint64
+}
+```
+
+DeliveryEvent reports a change of the [DeliveryState](#type-deliverystate) of a subscription, see [WithDeliveryHandler](#func-withdeliveryhandler).
+
 ### type DeliveryPolicy
 
 ```go
@@ -2181,23 +2215,36 @@ type DeliveryPolicy uint8
 
 DeliveryPolicy is how the client hands the notifications of a Subscription to the channel the application gave [Client.Subscribe](#func-client-subscribe). It is chosen with [SubscriptionParameters](#type-subscriptionparameters).Delivery when the subscription is created and does not change after that.
 
-Whatever the policy, the client processes the Publish responses as it receives them: it acknowledges each NotificationMessage with the next Publish request, tracks the sequence numbers and fills a gap with Republish (OPC 10000-4 §5.14.5, §5.14.6). A notification that a delivery queue drops is lost in the client only: the server is not told, nothing is republished for it, and it is not reported as a lost NotificationMessage.
+Whatever the policy, the client processes the Publish responses as it receives them: it acknowledges each NotificationMessage with the next Publish request, tracks the sequence numbers and fills a gap with Republish (OPC 10000-4 §5.14.5, §5.14.6). It queues the notifications of each subscription for one goroutine of the subscription, which decodes them and hands them to the channel in the order they were received: a consumer that does not keep up holds up only its own subscription. A notification that a delivery queue drops is lost in the client only: the server is not told, nothing is republished for it, and it is not reported as a lost NotificationMessage.
 
 ```go
 const (
-	// DeliveryBlock, the default, hands each notification to the channel on
-	// the goroutine that processes the Publish response, and waits until the
-	// channel takes it, until the subscription is cancelled or the client is
-	// closed. While it waits, no Publish response of the client is
-	// processed, for any of its subscriptions: a consumer that does not keep
-	// up holds up every subscription of the client. Nothing is dropped.
+	// DeliveryBlock, the default, never drops a notification in the client.
+	// Its queue holds DeliveryQueueSize NotificationMessages (by default
+	// four times the headroom below), and keeps a headroom for those that
+	// can still arrive once the server is asked to stop: two per Publish
+	// request the client may keep outstanding ([MaxPublishRequests]), one
+	// for a Republish and one more. When the free room falls below the
+	// headroom, the client suspends the publishing of the subscription on
+	// the server (SetPublishingMode, OPC 10000-4 §5.14.4); when the queue
+	// has drained to half of the room above the headroom, it enables it
+	// again, unless the application disabled it with SetPublishingMode.
+	// While publishing is suspended the monitored items of the server keep
+	// sampling into their queues, which may overflow there, under the rules
+	// of the specification (not always signalled: a queue of size one
+	// replaces its value). The delivery is lossless in the client, not end
+	// to end.
+	//
+	// If the queue fills nevertheless (the server did not stop in time, or
+	// refused), the delivery of the subscription fails: what is queued and
+	// what arrives later is discarded and counted, the failure is reported
+	// ([Subscription.DeliveryState], [DeliveryStats].Failures,
+	// [WithDeliveryHandler]), and the subscription is deleted on the server.
+	// The application creates it again.
 	DeliveryBlock DeliveryPolicy = iota
 
-	// DeliveryDropNewest queues up to DeliveryQueueSize notifications for one
-	// goroutine of the subscription, which hands them to the channel in the
-	// order they were received. A notification that does not fit is dropped
-	// and counted. The Publish responses of the client are never held up by
-	// the channel.
+	// DeliveryDropNewest queues up to DeliveryQueueSize notifications. A
+	// notification that does not fit is dropped and counted.
 	DeliveryDropNewest
 
 	// DeliveryDropOldest is DeliveryDropNewest, except that a notification
@@ -2215,34 +2262,75 @@ func (p DeliveryPolicy) String() string
 
 String returns the name of the policy.
 
+### type DeliveryState
+
+```go
+type DeliveryState uint8
+```
+
+DeliveryState is the state of the delivery of a subscription with DeliveryBlock, see [Subscription.DeliveryState](#func-subscription-deliverystate).
+
+```go
+const (
+	// DeliveryActive: notifications are queued and delivered.
+	DeliveryActive DeliveryState = iota
+	// DeliverySuspended: the queue is short of its headroom, and the client
+	// suspends the publishing of the subscription on the server.
+	DeliverySuspended
+	// DeliveryFailed: the queue filled; the subscription is deleted and
+	// delivers nothing more. This state is final.
+	DeliveryFailed
+)
+```
+
+#### func (DeliveryState) String
+
+```go
+func (s DeliveryState) String() string
+```
+
+String returns the name of the state.
+
 ### type DeliveryStats
 
 ```go
 type DeliveryStats struct {
-	// Policy and QueueSize are the delivery the subscription was created with.
+	// Policy and QueueSize are the delivery the subscription was created with;
+	// with DeliveryBlock QueueSize counts NotificationMessages, otherwise
+	// notifications.
 	Policy    DeliveryPolicy
 	QueueSize int
 
 	// Queued is the number of notifications in the queue now, not counting
-	// one that is being handed to the channel.
+	// one that is being handed to the channel. With DeliveryBlock it counts
+	// notifications too, not the NotificationMessages of QueueSize.
 	Queued int
 
 	// Delivered is the number of notifications the channel has taken.
 	Delivered uint64
 
 	// Dropped is the number of notifications the overflow policy dropped
-	// because the queue was full.
+	// because the queue was full. With DeliveryBlock it counts the error
+	// notifications that a later error replaced before the channel took
+	// them: one error at a time waits in a place of its own.
 	Dropped uint64
 
 	// Discarded is the number of notifications that were not delivered
-	// because the subscription was cancelled, the client was closed or the
-	// channel was closed (a send on it panicked) before the channel took
-	// them.
+	// because the subscription was cancelled, the client was closed, the
+	// channel was closed (a send on it panicked) or the delivery failed
+	// before the channel took them.
 	Discarded uint64
+
+	// Suspensions is the number of times the client suspended the
+	// publishing of the subscription (DeliveryBlock).
+	Suspensions uint64
+
+	// Failures is 1 once the delivery failed (DeliveryBlock), else 0.
+	Failures uint64
 }
 ```
 
-DeliveryStats describes the delivery of the notifications of a Subscription to its channel, see [Subscription.DeliveryStats](#func-subscription-deliverystats). The counters are those of the delivery queue. With DeliveryBlock there is none: they are 0, except Discarded, which counts the notifications that were not delivered because the application closed the channel, and Dropped, which counts the error notifications that a later error replaced before the channel took them: one error at a time waits for the channel.
+DeliveryStats describes the delivery of the notifications of a Subscription to its channel, see [Subscription.DeliveryStats](#func-subscription-deliverystats). The counters only grow; Queued is the current value.
 
 ### type DiscoveryResult
 
@@ -2973,9 +3061,9 @@ func MonitorServerState(interval time.Duration, h func(ServerStateEvent)) Option
 
 MonitorServerState has a connected client read the ServerStatus (i=2256) and the EstimatedReturnTime (i=12885) every interval, from Connect to Close, and act on its State. An interval of 0 is DefaultServerStateInterval, a negative one is an error. Without the option the client does not act on the state of the server.
 
-The handler h, which may be nil, is called when the state differs from the one read before, at first from Running. The connection monitor runs it, and waits for it: it may call [Client.Close](#func-client-close).
+The handler h, which may be nil, is called when the state differs from the one read before, at first from Running. It runs on the goroutine that runs the handlers of the application, as for [WithConnStateHandler](#func-withconnstatehandler); the connection monitor does not wait for it. It may call [Client.Close](#func-client-close).
 
-A client that reads the state Shutdown disconnects once the handler returns: "This ServerState is intended as an indication to Clients connected to the Server to orderly disconnect from the Server before the Server completes the shut down" (OPC 10000-5 §12.6). It goes to Disconnected, closes its session and its secure channel and, without [AutoReconnect](#func-autoreconnect), goes to Closed. With AutoReconnect it reconnects after SecondsTillShutdown (five minutes at most, the [ReconnectInterval](#func-reconnectinterval) at least), then less and less often, up to every 30 s ("slow retry logic", OPC 10000-5 §6.3.1), with a new session to which it has its subscriptions transferred or in which it creates them again. A server that still is in Shutdown then is left again.
+A client that reads the state Shutdown disconnects: "This ServerState is intended as an indication to Clients connected to the Server to orderly disconnect from the Server before the Server completes the shut down" (OPC 10000-5 §12.6). It goes to Disconnected, closes its session and its secure channel and, without [AutoReconnect](#func-autoreconnect), goes to Closed. With AutoReconnect it reconnects after SecondsTillShutdown (five minutes at most, the [ReconnectInterval](#func-reconnectinterval) at least), then less and less often, up to every 30 s ("slow retry logic", OPC 10000-5 §6.3.1), with a new session to which it has its subscriptions transferred or in which it creates them again. A server that still is in Shutdown then is left again.
 
 In any other state, Failed included, the client stays connected: the handler tells the application. A read that gets no response within the [RequestTimeout](#func-requesttimeout), or Bad\_SessionClosed, is handled as a lost connection, as that of [SessionKeepAlive](#func-sessionkeepalive).
 
@@ -2995,7 +3083,7 @@ OnUntrustedCertificate makes h decide about the server certificates the trust li
 
 The client logs an accepted certificate at Warn, and its [PeerCertificate](#type-peercertificate) is not Verified. A refusal wraps the error of h and Bad\_CertificateUntrusted. h must be safe for concurrent use and must not call the Client. While it decides about a renewal the connection goes on with the SecurityToken in use, which has a quarter of its lifetime left.
 
-A handler that panics refuses the certificate; the panic is recovered and logged, and the error wraps errors.ErrCallbackPanicked. A handler that ends its goroutine (runtime.Goexit) refuses it too: the connection being opened or validated again is closed, and so is the client when it happens in [Client.Connect](#func-client-connect) or on the connection monitor.
+h runs on a goroutine of the client, without a lock of the client held, and is waited for at most [UntrustedCertificateWait](#func-untrustedcertificatewait) (default DefaultUntrustedCertificateWait) and as long as the context of Connect allows: a handler that has not decided then refuses the certificate (Bad\_Timeout); it keeps running and its answer is discarded. At most 4 run at a time and another certificate is refused meanwhile (Bad\_ResourceUnavailable): a handler that does not return holds its slot until it does, and four of them refuse every certificate, on a reconnect too. When [Client.SetTrustList](#func-client-settrustlist) changes the list while h decides, the certificate is checked again with the new list, and h may be asked again about it; after 3 changes the certificate is refused. A handler that panics refuses the certificate; the panic is recovered and logged, and the error wraps errors.ErrCallbackPanicked. A handler that ends its goroutine (runtime.Goexit) refuses it too, with errors.ErrCallbackExited.
 
 #### func PrivateKey
 
@@ -3284,6 +3372,14 @@ TrustedCertificates adds the CA or self-signed certificates a server certificate
 
 Use this to trust self-signed server certificates or private CAs without disabling all validation via InsecureSkipVerify. Parse certificates with Brainpool or Ed448 keys, which crypto/x509 rejects, with uapolicy.ParseCertificate.
 
+#### func UntrustedCertificateWait
+
+```go
+func UntrustedCertificateWait(d time.Duration) Option
+```
+
+UntrustedCertificateWait sets how long the client waits for a decision of the handler of [OnUntrustedCertificate](#func-onuntrustedcertificate) before it refuses the certificate. It must be positive.
+
 #### func VerifyServerHostName
 
 ```go
@@ -3312,7 +3408,7 @@ Without an EstimatedReturnTime, a null one or one in the past, the client reconn
 func WithConnStateChan(ch chan<- ConnState) Option
 ```
 
-WithConnStateChan sets a channel for receiving client connection state changes. The caller must provide a buffered channel and consume it promptly to prevent blocking. Sends are context-aware: if the context is cancelled, the state change is dropped rather than blocking.
+WithConnStateChan sets a channel for receiving client connection state changes. The states are sent from the goroutine that runs the handlers of the application (see [WithConnStateHandler](#func-withconnstatehandler)): a channel that is not received from holds up those handlers, not the client. A send that is still waiting when Close returns ends then. Connect and Close wait until the channel took the states queued before they return, as long as their context allows and at most 10 s: a goroutine that receives from the channel and itself calls Connect or Close, with an unbuffered channel, waits that long.
 
 #### func WithConnStateHandler
 
@@ -3322,7 +3418,7 @@ func WithConnStateHandler(h func(ConnState)) Option
 
 WithConnStateHandler sets a callback for receiving client connection state changes.
 
-The handler is called on the goroutine that changes the state: the caller of Connect or Close, or the connection monitor. A panic of the handler is recovered and logged and changes nothing. A handler that ends the goroutine of the connection monitor (runtime.Goexit) ends the monitoring of the connection: the client closes its session and its secure channel, no longer reconnects, and reports Closed.
+The handler runs on a goroutine of the client that runs the handlers of the application (this one, the ConnStateChan, the SubscriptionRecoveryHandler and the handler of MonitorServerState) in order; nothing the client does waits for it (design callback-isolation §11.2). It holds 64 events: when it is full, a state change replaces the one queued last (the latest state wins) and other events are dropped, counted in the expvars StateChangesCoalesced and ObserverEventsDropped. Connect and Close wait until the handler saw the state they leave the client in, as long as their context allows and at most 10 s. A panic of the handler is recovered and logged and changes nothing; a handler that ends its goroutine (runtime.Goexit) is logged, and the next event runs on a new goroutine.
 
 #### func WithDefaultCertificate
 
@@ -3337,6 +3433,14 @@ The certificate NewClient creates is a self-signed one as OPC 10000-6 §6.2.2 (T
 When the files exist, NewClient reads them: a PEM or DER certificate and a key that uapolicy.ParsePrivateKey reads. It fails when only one of them exists, when the key does not belong to the certificate, when the certificate is not valid now or its self-signature is not valid (OPC 10000-4 §6.1.3 Table 100), or when it does not have exactly one URI, which is the ApplicationUri of the ApplicationURI option (OPC 10000-6 §6.2.2); it does not replace them. Delete both to have new ones created.
 
 A client configured with a certificate or key ([Certificate](#func-certificate), [CertificateFile](#func-certificatefile), [PrivateKey](#func-privatekey), [PrivateKeySigner](#func-privatekeysigner), [PrivateKeyFile](#func-privatekeyfile)) uses that one, whatever the order of the options: the default is neither read nor created. A server trusts a self-signed certificate only when it is added to the server's trust list (docs/security.md).
+
+#### func WithDeliveryHandler
+
+```go
+func WithDeliveryHandler(h func(DeliveryEvent)) Option
+```
+
+WithDeliveryHandler sets a handler that is told when the delivery of a subscription with DeliveryBlock is suspended, active again or failed (see [DeliveryState](#type-deliverystate)): the channel of the subscription, which does not keep up, cannot carry it. The handler runs on the goroutine that runs the handlers of the application, as for [WithConnStateHandler](#func-withconnstatehandler); nothing waits for it, and an event that does not fit in its queue is dropped and counted. A panic of the handler is recovered and logged.
 
 #### func WithLogger
 
@@ -3383,7 +3487,7 @@ func WithSubscriptionRecoveryHandler(h func(SubscriptionRecoveryEvent)) Option
 
 WithSubscriptionRecoveryHandler sets a callback that is invoked once per subscription after each automatic reconnect recovery attempt.
 
-The handler is called synchronously from the reconnect goroutine and must not block. A panic of the handler is recovered and logged; a handler that ends the goroutine (runtime.Goexit) ends the connection, as for [WithConnStateHandler](#func-withconnstatehandler). It receives a [SubscriptionRecoveryEvent](#type-subscriptionrecoveryevent) describing the outcome for each subscription: whether it was transferred, republished, recreated, partially recovered, or lost due to an unrecoverable gap.
+The handler runs on the goroutine that runs the handlers of the application, as for [WithConnStateHandler](#func-withconnstatehandler); the recovery does not wait for it. A panic of the handler is recovered and logged; a handler that ends its goroutine (runtime.Goexit) stops nothing. It receives a [SubscriptionRecoveryEvent](#type-subscriptionrecoveryevent) describing the outcome for each subscription: whether it was transferred, republished, recreated, partially recovered, or lost due to an unrecoverable gap.
 
 This mirrors the [WithConnStateHandler](#func-withconnstatehandler) pattern and is the recommended way to implement observability for subscription recovery without polling.
 
@@ -3591,10 +3695,14 @@ type Session struct {
 	// obsID identifies the session in the security events
 	// (ClientSecurityKeys.Session).
 
-	// activateMu serializes the ActivateSession calls of the session: the
+	// activation serializes the ActivateSession calls of the session: the
 	// reconnect logic and the application can activate it at the same time,
 	// and each activation uses the nonce and the ephemeral key the previous
-	// one brought.
+	// one brought. It is held across the request, and waited for only as
+	// long as the context of the activation allows.
+
+	// keyMu guards serverEphemeralKey and ephemeralKeyPolicy, which are
+	// read outside an activation (lacksEphemeralKey).
 
 	// resp is the response to the CreateSession request which contains all
 	// necessary parameters to activate the session.
@@ -3679,9 +3787,19 @@ type Subscription struct {
 	// recreated after a reconnect while other goroutines use it. Code in
 	// this package reads it through id().
 
-	// publishingDisabled is the publishing mode SetPublishingMode last set
-	// on the server: a recreated subscription is created with it (Part 4
-	// §5.14.2.2, publishingEnabled). Guarded by paramsMu.
+	// publishingDisabled is the publishing mode SetPublishingMode of the
+	// application last set on the server. The mode the subscription should
+	// have also depends on a suspension of its delivery (publishingWanted);
+	// a recreated subscription is created with it (Part 4 §5.14.2.2,
+	// publishingEnabled). appliedID and appliedEnabled are the mode last
+	// applied, and the server subscription it was applied to;
+	// modeRunning is set while applyPublishingMode has a goroutine that
+	// applies the mode wanted. Guarded by paramsMu.
+
+	// modeGate serialises the SetPublishingMode requests of the
+	// subscription, those of the application and of the reconciler, so
+	// that the mode recorded is the one the server applied last. It is
+	// taken with the context of the request, never across anything else.
 
 	// triggers holds the triggering links SetTriggering created on the
 	// server, by the ids the caller knows the items by: triggering item ->
@@ -3693,11 +3811,14 @@ type Subscription struct {
 	// reconnect failed. The next recovery then recreates it instead of
 	// trying to transfer and republish it. Guarded by Client.subMux.
 
+	// outForRecreate is set while recreateSubscription has the subscription
+	// out of the client: a Cancel meanwhile leaves the deletion to the
+	// recreation. cancelRequested is set by Cancel. Both are guarded by the
+	// client's subMux, which makes the decision of Cancel and that of the
+	// recreation one.
+
 	// recreated is when the subscription, which had ended on the server, was
 	// recreated last. Guarded by the subMux of the client.
-
-	// notRecreated is set while the consumer is told that a recreation
-	// failed, see notifyNotRecreated.
 
 	// lastActivity is when the server last sent a message for the
 	// subscription (unix nanoseconds), or when the client last had reason
@@ -3713,21 +3834,12 @@ type Subscription struct {
 	// usually stops reading, and the client's single publish loop must not
 	// block on it forever.
 
-	// delivery is the queue of a subscription created with a delivery
-	// policy that drops; nil with DeliveryBlock. Set before the
-	// subscription is registered, and not changed after that.
+	// delivery is the queue of the notifications of the subscription for
+	// Notifs. Set before the subscription is registered, and not changed
+	// after that.
 
 	// notifsClosed is set when a send on Notifs panicked because the
 	// application closed the channel, see notifsClosedStop.
-
-	// discarded counts, with DeliveryBlock, the notifications that were not
-	// delivered because the application closed Notifs.
-
-	// errMu guards errSending and errPending: with DeliveryBlock, the errors
-	// of the subscription are handed to Notifs one at a time by one goroutine
-	// (notifyError), and an error that arrives meanwhile waits in
-	// errPending, in place of the one waiting there, which is counted in
-	// errDropped.
 
 }
 ```
@@ -3748,6 +3860,8 @@ func (s *Subscription) Cancel(ctx context.Context) error
 
 Cancel stops the subscription and removes it from the client and the server.
 
+While the client recreates the subscription (after a reconnect, or when the server lost it), Cancel returns at once: the recreation deletes the subscription it made on the server, within the RequestTimeout.
+
 With a delivery queue, Cancel ends its goroutine and waits for it (or for ctx); the notifications still queued are discarded.
 
 #### func (Subscription) ConditionRefresh
@@ -3766,13 +3880,21 @@ func (s *Subscription) ConditionRefresh2(ctx context.Context, monitoredItemID ui
 
 ConditionRefresh2 calls ConditionRefresh2 for an event item of the subscription, given by the id Monitor returned.
 
+#### func (Subscription) DeliveryState
+
+```go
+func (s *Subscription) DeliveryState() DeliveryState
+```
+
+DeliveryState returns the state of the delivery of the subscription. It is always DeliveryActive with a policy that drops.
+
 #### func (Subscription) DeliveryStats
 
 ```go
 func (s *Subscription) DeliveryStats() DeliveryStats
 ```
 
-DeliveryStats returns how the notifications of the subscription have been delivered to its channel so far: the delivery it was created with and, for a delivery queue, its counters. See [DeliveryPolicy](#type-deliverypolicy).
+DeliveryStats returns how the notifications of the subscription have been delivered to its channel so far: the delivery it was created with and the counters of its queue. See [DeliveryPolicy](#type-deliverypolicy).
 
 #### func (Subscription) GetMonitoredItems
 
@@ -3908,7 +4030,7 @@ DataChangeFilter sets the data-change filter of the items added by subsequent Mo
 func (b *SubscriptionBuilder) DeliveryQueue(size int, policy DeliveryPolicy) *SubscriptionBuilder
 ```
 
-DeliveryQueue gives the subscription a delivery queue of size notifications with the overflow policy, DeliveryDropNewest or DeliveryDropOldest: the client hands the notifications to the channel on a goroutine of the subscription and never waits for it. See [SubscriptionParameters](#type-subscriptionparameters).Delivery. Without it the client waits for the channel (DeliveryBlock).
+DeliveryQueue gives the subscription a delivery queue of size notifications with the overflow policy, DeliveryDropNewest or DeliveryDropOldest: the client hands the notifications to the channel on a goroutine of the subscription and drops what does not fit. See [SubscriptionParameters](#type-subscriptionparameters).Delivery. Without it nothing is dropped (DeliveryBlock).
 
 #### func (SubscriptionBuilder) Interval
 
@@ -4020,8 +4142,10 @@ type SubscriptionParameters struct {
 	// subscription, see [DeliveryPolicy]. With DeliveryDropNewest or
 	// DeliveryDropOldest, DeliveryQueueSize is the number of notifications
 	// the queue of the subscription holds, and must be positive; with
-	// DeliveryBlock it must be 0. [Client.Subscribe] returns an error for
-	// any other combination: no size means an unbounded queue.
+	// DeliveryBlock it is the number of NotificationMessages, 0 for the
+	// default, and otherwise larger than the headroom (see DeliveryBlock).
+	// [Client.Subscribe] returns an error for any other combination: there
+	// is no unbounded queue.
 	//
 	// Both are read by Subscribe only: the delivery of a subscription is
 	// not changed by [Subscription.ModifySubscription] or a recreation.

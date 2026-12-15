@@ -23,19 +23,15 @@ func (c *Client) TestingRecreateSubscription(ctx context.Context, id uint32) err
 	return err
 }
 
-// TestingRecreateDelete is recreateDelete, under the client's subMux as
+// TestingRecreateDelete is recreateDelete, without the client's subMux as
 // recreateSubscription calls it.
 func (s *Subscription) TestingRecreateDelete(ctx context.Context) error {
-	s.c.subMux.Lock()
-	defer s.c.subMux.Unlock()
 	return s.recreateDelete(ctx)
 }
 
-// TestingRecreateCreate is recreateCreate, under the client's subMux as
+// TestingRecreateCreate is recreateCreate, without the client's subMux as
 // recreateSubscription calls it.
 func (s *Subscription) TestingRecreateCreate(ctx context.Context) error {
-	s.c.subMux.Lock()
-	defer s.c.subMux.Unlock()
 	return s.recreateCreate(ctx)
 }
 
@@ -275,16 +271,50 @@ func (c *Client) TestingDistrust() {
 	c.cfg.certValidator.trustedCerts, c.cfg.certValidator.trustedCertsList = nil, nil
 }
 
+// TestingHoldActivation holds the activation gate of the session as an
+// activation in progress does, until release is called.
+func (c *Client) TestingHoldActivation() (release func()) {
+	s := c.Session()
+	_ = s.activation.acquire(context.Background())
+	return s.activation.release
+}
+
+// TestingBeforeRegister runs f when a recreated subscription is about to be
+// registered.
+func (c *Client) TestingBeforeRegister(f func()) {
+	c.subMux.Lock()
+	c.beforeRegister = f
+	c.subMux.Unlock()
+}
+
+// TestingPublishingEnabled reports the publishing mode the subscription is
+// recreated with.
+func (s *Subscription) TestingPublishingEnabled() bool {
+	s.paramsMu.Lock()
+	defer s.paramsMu.Unlock()
+	return !s.publishingDisabled
+}
+
+// TestingSetPublishingEnabled records the publishing mode as
+// SetPublishingMode does.
+func (s *Subscription) TestingSetPublishingEnabled(enabled bool) {
+	s.setPublishingEnabled(s.id(), enabled)
+}
+
 // TestingOccupyID makes the client know a subscription by id, until free is
 // called.
+//
+// The id is taken when a recreated subscription is about to be registered,
+// so that the publish loop, which runs meanwhile, never sees the stand-in.
 func (c *Client) TestingOccupyID(id uint32) (free func()) {
-	c.subMux.Lock()
-	defer c.subMux.Unlock()
 	other := &Subscription{c: c}
-	c.subs[id] = other
+	c.subMux.Lock()
+	c.beforeRegister = func() { c.subs[id] = other }
+	c.subMux.Unlock()
 	return func() {
 		c.subMux.Lock()
 		defer c.subMux.Unlock()
+		c.beforeRegister = nil
 		if c.subs[id] == other {
 			delete(c.subs, id)
 		}
@@ -323,8 +353,8 @@ func (c *Client) TestingPolicyID() string {
 // TestingDropEphemeralKey forgets the ephemeral key of the server.
 func (c *Client) TestingDropEphemeralKey() {
 	s := c.Session()
-	s.activateMu.Lock()
-	defer s.activateMu.Unlock()
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
 	s.serverEphemeralKey = nil
 }
 

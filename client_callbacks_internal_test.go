@@ -5,6 +5,7 @@ package opcua
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"log/slog"
 	"runtime"
 	"sync"
@@ -63,9 +64,10 @@ func TestCallbackPanicsRecovered(t *testing.T) {
 	c, logs := callbackClient(t,
 		WithConnStateHandler(func(ConnState) { panic("state") }),
 		WithSubscriptionRecoveryHandler(func(SubscriptionRecoveryEvent) { panic("recovery") }))
-	c.setState(context.Background(), Connecting)
+	c.setState(Connecting)
 	require.Equal(t, Connecting, c.State())
 	c.notifyRecovery(SubscriptionRecoveryEvent{})
+	c.obs.drain(context.Background())
 	m := panicMetrics{}
 	c.metricRequest(m, "Read")
 	c.metricResponse(m, "Read", time.Second)
@@ -190,4 +192,73 @@ func TestMonitorSubscriptions_RequestExits(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the publish loop did not stop")
 	}
+}
+
+type panicPolicy struct{}
+
+func (panicPolicy) ShouldRetry(int, error) (bool, time.Duration) { panic("ShouldRetry") }
+
+// A RetryPolicy that panics retries nothing; the panic is logged.
+func TestShouldRetryPanicRecovered(t *testing.T) {
+	c, logs := callbackClient(t)
+	retry, delay := c.callShouldRetry(panicPolicy{}, 0, errors.ErrNotConnected)
+	require.False(t, retry)
+	require.Zero(t, delay)
+	require.Contains(t, logs.String(), "callback=RetryPolicy.ShouldRetry")
+}
+
+// At most maxUntrustedDecisions decisions run at a time: another
+// certificate is refused at once.
+func TestUntrustedDecisionsBounded(t *testing.T) {
+	c, _ := callbackClient(t)
+	release := make(chan struct{})
+	entered := make(chan struct{}, maxUntrustedDecisions)
+	c.cfg.certValidator.onUntrusted = func([]*x509.Certificate) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}
+	errs := make(chan error, maxUntrustedDecisions)
+	for range maxUntrustedDecisions {
+		go func() { errs <- c.askUntrusted(context.Background(), nil) }()
+	}
+	for range maxUntrustedDecisions {
+		<-entered
+	}
+	require.ErrorIs(t, c.askUntrusted(context.Background(), nil), ua.StatusBadResourceUnavailable)
+	close(release)
+	for range maxUntrustedDecisions {
+		require.NoError(t, <-errs)
+	}
+	c.closeDecisions(context.Background())
+	require.ErrorIs(t, c.askUntrusted(context.Background(), nil), ua.StatusBadCertificateUntrusted)
+}
+
+// A caller that stops waiting refuses the certificate.
+func TestUntrustedDecisionCancelled(t *testing.T) {
+	c, _ := callbackClient(t)
+	release := make(chan struct{})
+	c.cfg.certValidator.onUntrusted = func([]*x509.Certificate) error {
+		<-release
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := c.askUntrusted(ctx, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ua.StatusBadCertificateUntrusted)
+	close(release)
+	c.closeDecisions(context.Background())
+}
+
+// A refused session check drops the session it checked, not one that
+// replaced it meanwhile.
+func TestApplySessionCheckStale(t *testing.T) {
+	c, _ := callbackClient(t)
+	now := &Session{}
+	c.setSession(now)
+	c.applySessionCheck(sessionCheck{s: &Session{}, err: ua.StatusBadCertificateUntrusted}, nil, nil)
+	require.Same(t, now, c.Session())
+	c.applySessionCheck(sessionCheck{s: now, err: ua.StatusBadCertificateUntrusted}, nil, nil)
+	require.Nil(t, c.Session())
 }
