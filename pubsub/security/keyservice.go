@@ -163,6 +163,8 @@ type KeyService struct {
 	// by id, whatever its outcome: a later one starts after it, also when
 	// the write may have been made.
 	attempted map[string]uint32
+	// removed are the tombstones of removed SecurityGroups, by id.
+	removed map[string]tombstone
 
 	mu        sync.Mutex
 	store     SecurityGroupStore // nil: the groups are in memory
@@ -211,6 +213,7 @@ func NewKeyService(opts ...Option) *KeyService {
 			PushTargets: o.maxTargets, PushTargetFolders: o.maxTFolders},
 		groups:    make(map[string]*sksGroup),
 		attempted: make(map[string]uint32),
+		removed:   make(map[string]tombstone),
 		listeners: make(map[int]func(GroupEvent)),
 		rekeyed:   make(map[int]func(string)),
 	}
@@ -364,6 +367,7 @@ func (ks *KeyService) AddSecurityGroup(cfg SecurityGroupConfig) error {
 		if _, ok := ks.groups[cfg.SecurityGroupID]; ok {
 			return fmt.Errorf("pubsub/security: SecurityGroup %q exists: %w", cfg.SecurityGroupID, ua.StatusBadNodeIDExists)
 		}
+		ks.aboveLocked(g)
 		return ks.putLocked(cfg.SecurityGroupID, g)
 	}); err != nil {
 		return err
@@ -511,6 +515,9 @@ func (ks *KeyService) RemoveSecurityGroup(securityGroupID string) error {
 		var ok bool
 		if g, ok = ks.groups[securityGroupID]; !ok {
 			return fmt.Errorf("pubsub/security: SecurityGroup %q: %w", securityGroupID, ua.StatusBadNotFound)
+		}
+		if err := ks.admitRemovalsLocked(1); err != nil {
+			return err
 		}
 		return ks.putLocked(securityGroupID, nil)
 	}); err != nil {
@@ -726,7 +733,7 @@ func (ks *KeyService) advanceLocked(g *sksGroup, now time.Time) error {
 		tokenDistance(g.last(), n.last()) > tokenDistance(g.last(), g.reserved) {
 		groups := maps.Clone(ks.groups)
 		groups[g.cfg.SecurityGroupID] = &n
-		if err := ks.storeLocked(groups); err != nil {
+		if err := ks.storeLocked(groups, ks.removedAfter(groups)); err != nil {
 			return err
 		}
 	}

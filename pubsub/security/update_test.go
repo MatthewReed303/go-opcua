@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -109,7 +110,9 @@ func (r *updateRig) same() {
 	_, st, sf := r.pushed.stored()
 	var ids []SecurityGroupConfig
 	for _, g := range sg {
-		ids = append(ids, g.Config)
+		if g.RemovedUntil.IsZero() {
+			ids = append(ids, g.Config)
+		}
 	}
 	require.Equal(r, groups, ids)
 	require.Equal(r, targets, st)
@@ -173,8 +176,9 @@ func TestUpdateConfiguration(t *testing.T) {
 	require.Equal(t, [][]string{{"x"}, {"x", "y"}}, r.p.Folders(), "the folders stay")
 	require.Empty(t, f0)
 	require.Equal(t, []string{"+a", "~b", "-c"}, r.takeEvents())
-	// The new keys of a follow those it had (1 to 3).
-	r.awaitPushed("urn:t/a/4", "urn:t/b/7")
+	// The new keys of a follow its tombstone: the keys 1 to 3 and the
+	// reservation.
+	r.awaitPushed(fmt.Sprintf("urn:t/a/%d", 3+DefaultReservedTokenIDs+1), "urn:t/b/7")
 	r.same()
 	require.ErrorIs(t, undo(), ErrConfigurationChanged)
 	require.ErrorIs(t, undo(), ua.StatusBadInvalidState)
@@ -182,7 +186,8 @@ func TestUpdateConfiguration(t *testing.T) {
 }
 
 // TestUpdateConfiguration_Replace: what is removed may be added again, as a
-// new element with nothing of the old one.
+// new element with nothing of the old one but SecurityTokenIds after its
+// reservation (its keys may still be held).
 func TestUpdateConfiguration_Replace(t *testing.T) {
 	r := newUpdateRig(t, 2)
 	g0, t0, _ := r.state()
@@ -197,7 +202,7 @@ func TestUpdateConfiguration_Replace(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"-a", "+a"}, r.takeEvents())
-	require.Equal(t, uint32(1), r.token("a"))
+	require.Equal(t, uint32(4+DefaultReservedTokenIDs+1), r.token("a"), "after the keys 1 to 4 and the reservation")
 	require.Equal(t, []string{"b"}, r.connected("urn:t"))
 	s, _ := r.p.PushTarget("urn:t")
 	require.Equal(t, "opc.tcp://other:4840", s.EndpointURL)
@@ -211,8 +216,10 @@ func TestUpdateConfiguration_Replace(t *testing.T) {
 	g1, t1, _ := r.state()
 	require.Equal(t, g0, g1)
 	require.Equal(t, t0[0], t1[1])
-	// 1 to 4 were the old group's, so 5 is the first new one.
-	r.awaitPushed("urn:t/a/5", "urn:late/a/5")
+	// After the reservation of the group that replaced it, whose keys were
+	// 69 and 70.
+	first := fmt.Sprintf("/a/%d", 70+DefaultReservedTokenIDs+1)
+	r.awaitPushed("urn:t"+first, "urn:late"+first)
 	r.same()
 }
 
