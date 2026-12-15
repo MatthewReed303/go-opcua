@@ -1,5 +1,36 @@
 # go-opcua Releases
 
+## v1.82.0
+
+**Date:** 2026-12-15
+**Previous release:** v1.81.0
+
+### Breaking
+
+- pubsub: `PubSub.Close` waits for the goroutines of the runtime with a
+  bound, the new `WithCloseTimeout` (default `DefaultCloseTimeout`, 10 s)
+  ([design](docs/design/callback-isolation.md) §10 and §4.1, WS5).
+  - Goroutines that application code holds up longer (a callback, the
+    SecurityObserver or a transport that does not return) outlive it. Close
+    then returns the new `ErrCloseTimeout` instead of waiting for ever; they
+    end when that code returns.
+  - Close called from a callback of the runtime returns `ErrCloseTimeout`
+    after the timeout instead of deadlocking. A later or concurrent call
+    waits for the first and returns its result (it returned nil).
+  - The Action senders of a connection that stops, and those `CallAction`
+    evicts, are closed on goroutines of their own: one whose `Close` blocks
+    no longer holds up the goroutine that released the runtime's lock or the
+    caller.
+
+  This completes WS5. See [upgrading](docs/upgrading.md#to-v1820).
+
+### Tests
+
+- `TestCloseTimeout`, `TestCloseInTime`, `TestCloseObserverTimeout`,
+  `TestCloseFromRuntime` (`pubsub`).
+
+---
+
 ## v1.81.0
 
 **Date:** 2026-12-15

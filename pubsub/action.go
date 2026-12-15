@@ -454,7 +454,7 @@ func (p *PubSub) stopActions(c *connection) {
 		close(call.gone)
 	}
 	for _, tc := range c.act.senders {
-		p.later(func() { _ = tc.Close() })
+		p.closeTransportLocked(tc)
 	}
 	c.act = actionState{}
 }
@@ -1488,10 +1488,11 @@ func (p *PubSub) actionTransport(ctx context.Context, c *connection, gen uint64,
 	var evict []transport.Connection
 	p.lock()
 	defer func() {
-		p.unlock()
+		// On goroutines of their own: the caller is not held up.
 		for _, x := range evict {
-			_ = x.Close()
+			p.closeTransportLocked(x)
 		}
+		p.unlock()
 	}()
 	if c.gen != gen {
 		evict = append(evict, tc)
