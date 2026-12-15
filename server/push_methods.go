@@ -491,8 +491,16 @@ func (m *pushManager) createSigningRequest(ctx context.Context, _ *MethodCaller,
 	}
 	if regenerate {
 		m.mu.Lock()
-		m.csrKeys[certKey{g.kind, certType}] = key
+		// Not while a change is written: it may take the key that is
+		// replaced.
+		busy := m.busyLocked()
+		if busy == ua.StatusOK {
+			m.csrKeys[certKey{g.kind, certType}] = key
+		}
 		m.mu.Unlock()
+		if busy != ua.StatusOK {
+			return nil, busy
+		}
 	}
 	out := uamethod.ServerConfigurationTypeCreateSigningRequestOutput{CertificateRequest: csr}
 	return out.Pack(), ua.StatusOK
@@ -815,14 +823,9 @@ func (m *pushManager) deleteCertificate(ctx context.Context, c *MethodCaller, ar
 		return nil, ua.StatusBadInvalidState
 	}
 	if _, sc := m.addCertLocked(ctx, c.SessionID, g, &pendingCert{key: key, old: cur.cert}); sc != ua.StatusOK {
-		if m.cfg.ApplyImmediately && m.tx != nil && m.tx.session.Equal(c.SessionID) {
-			// The deletion that could not be applied does not stay pending.
-			delete(m.tx.certs, key)
-			if len(m.tx.certs) == 0 && len(m.tx.trust) == 0 {
-				m.tx = nil
-				m.endDiagnostics(sc)
-			}
-		}
+		// With ApplyImmediately nothing stays pending: applyLocked ends the
+		// transaction of a deletion it could not apply, and a transaction
+		// being written is that change's, which the refusal leaves alone.
 		return nil, sc
 	}
 	return nil, ua.StatusOK
@@ -902,6 +905,9 @@ func (m *pushManager) cancelChanges(_ context.Context, c *MethodCaller, _ []*ua.
 // automatically cancelled when the Session that created it is closed",
 // §7.10.2).
 func (m *pushManager) ownTxLocked(session *ua.NodeID) ua.StatusCode {
+	if sc := m.busyLocked(); sc != ua.StatusOK {
+		return sc
+	}
 	if m.tx != nil && !m.tx.session.Equal(session) && !m.otherTxLocked(session) {
 		m.tx = nil
 		m.endDiagnostics(ua.StatusBadSessionClosed)
@@ -963,6 +969,9 @@ func (m *pushManager) announceReset() {
 func (m *pushManager) resetDefaults(ctx context.Context, c *MethodCaller) ua.StatusCode {
 	m.mu.Lock()
 	defer m.unlock()
+	if sc := m.busyLocked(); sc != ua.StatusOK {
+		return sc
+	}
 	if m.otherTxLocked(c.SessionID) {
 		return ua.StatusBadTransactionPending
 	}

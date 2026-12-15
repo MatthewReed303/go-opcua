@@ -100,6 +100,10 @@ func (m *pushManager) fileOpen(ctx context.Context, c *MethodCaller, g *certGrou
 		m.unlock()
 		return nil, ua.StatusBadTransactionPending
 	}
+	if sc := m.busyLocked(); writes && sc != ua.StatusOK {
+		m.unlock()
+		return nil, sc
+	}
 	g.opening++
 	resets := g.resets
 	m.unlock()
@@ -185,6 +189,12 @@ func (m *pushManager) fileCloseAndUpdate(ctx context.Context, c *MethodCaller, g
 	// what it wrote. It is closed without m.mu, counted in opening as an
 	// open handle until the change is made.
 	m.mu.Lock()
+	// While a change is written the handle stays open: the client may
+	// call again. One that starts after this check closes it.
+	if sc := m.busyLocked(); sc != ua.StatusOK {
+		m.unlock()
+		return nil, sc
+	}
 	g.opening++
 	m.unlock()
 	b, sc := g.file.CloseAndTake(ctx, in.FileHandle, nil)
@@ -227,6 +237,8 @@ func (m *pushManager) openLocked(g *certGroup) bool {
 // also that of the session (Part 12 §7.8.2.6, §7.8.2.7).
 func (m *pushManager) changeLocked(g *certGroup, session *ua.NodeID) ua.StatusCode {
 	switch {
+	case m.writing:
+		return ua.StatusBadServerTooBusy
 	case m.openLocked(g):
 		return ua.StatusBadInvalidState
 	case m.tx != nil && m.tx.session.Equal(session), m.otherTxLocked(session):
