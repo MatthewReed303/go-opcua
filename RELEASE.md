@@ -1,5 +1,93 @@
 # go-opcua Releases
 
+## v1.92.0
+
+**Date:** 2026-12-15
+**Previous release:** v1.91.0
+
+### Breaking
+
+- uafx/fxstore: the writes of a `Domain` wait for each other with a gate
+  instead of a mutex, the fifth and last part of WS6b
+  ([design](docs/design/callback-isolation.md) §9.4).
+  - `Apply`, `Require` and `Settle` wait for a write in progress, whose
+    `Store.Apply` runs with no lock held, until their context ends (not
+    committed, with the error of the context) and at most the new
+    `DomainOptions.Wait` (default `DefaultWait`, 10 s), with the new
+    `ErrBusy` (not committed). Before, they waited without bound and
+    ignored the context.
+  - A `Require` that ends its wait is owed all the same and returns
+    `ErrFenced`; `Status().Fenced` reports it, and the next write or
+    `Settle` writes it first, so a removal the runtime made is not lost. It
+    is checked against the Limits when it is written.
+  - A Store that writes its own domain from its `Apply` gets `ErrBusy`
+    after `DomainOptions.Wait`; before, it deadlocked.
+- uafx/fxserver: the connection Methods and the store of the persistent
+  ConnectionEndpoints no longer hold a lock without bound while the store
+  runs.
+  - EstablishConnections, CloseConnections and the storage, Lock and
+    ControlGroup Methods wait for another one in progress at most the new
+    `ConnectionOptions.CallWait` (default 10 s), with `Bad_ServerTooBusy`,
+    or until their context ends, with `Bad_Timeout`. `RetryRestore` and
+    `Discard` return the new `ErrBusy` or the context's error. Before,
+    they waited without bound.
+  - The monitor (CleanupTimeout, Lock renewal, settling) does not wait for
+    a call in progress: it acts on its next round. The end of a session
+    releases its Locks once the call in progress returned, without holding
+    up the server.
+  - `Connections.Close` waits for a call in progress at most `CallWait`,
+    then goes on and returns `ErrBusy` (also from a later `Close`): that
+    call may write the Store until it returns.
+  - The writes of the store are ordered by a gate whose wait is bounded by
+    `StoreTimeout`: a write that waits longer is not made
+    (`Bad_ResourceUnavailable`), and what the store owes (a rollback, a
+    deletion, a PubSub change that stands) is still kept as owed. A PubSub
+    change of another mechanism to a persisted component that waits
+    `StoreTimeout` for a write in progress is refused. The lock
+    the readers take (`Persistence`, the PubSub identifier reservation,
+    the reserved NodeIds) is not held while the store runs.
+  - `Persistence` calls `Durability` of the Store with no lock held.
+  - `State`, `Status` and `Schema` read the snapshot, as before.
+- uafx/fxstore: a `Domain` waits for a call of its `Store` only until the
+  context of the call ends
+  ([design](docs/design/callback-isolation.md) §9.4).
+  - An `Apply` of the Store that has not returned by then leaves the write
+    with an unknown outcome: `Domain.Apply` returns `Unknown` with the
+    context's error, and the domain is fenced. A `Load` of a `Settle` that
+    has not returned is the error of that `Settle`. Before, the Domain
+    waited for the Store without bound.
+  - The call keeps running, and the Domain makes no other call of the
+    Store until it returned: a timeout never releases the fence. Its
+    writes and `Settle` wait for it at most `DomainOptions.Wait`
+    (`ErrBusy`). A call whose context ended before it started is not made
+    (not committed). `OpenDomain` loads the Store with no such bound, as
+    before.
+  - The Store gets a copy of the values of a Batch: it may still hold
+    them after `Apply` returned.
+- uafx/fxcm: the writes of the store are ordered by a gate whose wait is
+  bounded by `StoreTimeout`, and the lock of the persistence is not held
+  while the store runs.
+  - A write that waits longer for another one is not made: `fxstore.ErrBusy`
+    in the chain, handled as a write that did not commit.
+  - `Manager.StoreStatus` and the checks of a set (recovery, blocked,
+    read-only) no longer wait for the store.
+  - The lock of a set stays held across the write of its journal, its
+    configuration or a verdict: that write is the fence of the set, and
+    the Domain now bounds it by `StoreTimeout`; with the wait for the gate,
+    the readers of that set wait at most twice `StoreTimeout`.
+
+  See [upgrading](docs/upgrading.md#to-v1920).
+
+### Tests
+
+- `TestDomainWriteWithoutLock`, `TestDomainStoreIgnoresContext`,
+  `TestStoreCallReturnedCounts` (`uafx/fxstore`); `TestCallWait`,
+  `TestCallWaitMonitor`, `TestStoreWriteWait`,
+  `TestRetryRestoreNotCommittedNoStall` (`uafx/fxserver`);
+  `TestStoreWriteGate` (`uafx/fxcm`).
+
+---
+
 ## v1.91.0
 
 **Date:** 2026-12-15

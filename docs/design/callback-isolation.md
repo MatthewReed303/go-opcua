@@ -449,11 +449,11 @@ Generated. The R1 and R2 counts are of static and dispatch paths.
 | | Sites |
 |---|---:|
 | Application execution points | 898 |
-| Under an internal lock (static or dispatch path) | 204 |
-| On an essential worker (static or dispatch path) | 283 |
-| Violating R1 | 171 |
-| Violating R2 | 341 |
-| R1? (lock only on a function-value path, or reach possible; review) | 355 |
+| Under an internal lock (static or dispatch path) | 176 |
+| On an essential worker (static or dispatch path) | 280 |
+| Violating R1 | 143 |
+| Violating R2 | 324 |
+| R1? (lock only on a function-value path, or reach possible; review) | 380 |
 | R2? (reach possible; review) | 50 |
 | Reach possible: application code only through an interface or function-value call inside the standard library | 102 |
 | Category hand classified (kinds.go) | 898 |
@@ -462,30 +462,29 @@ Generated. The R1 and R2 counts are of static and dispatch paths.
 
 | Category | Sites | R1 | R2 | Execution model |
 |---|---:|---:|---:|---|
-| authorization | 114 | 12 | 33 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
+| authorization | 114 | 2 | 26 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
 | configuration | 1 | 0 | 0 | none: runs on the application's goroutine while it builds or configures a component, before the component serves |
-| data provider | 417 | 116 | 172 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
-| notification | 46 | 6 | 19 | post-commit delivery outside every lock, ordered by commit sequence |
+| data provider | 417 | 110 | 167 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
+| notification | 46 | 0 | 17 | post-commit delivery outside every lock, ordered by commit sequence |
 | observational | 36 | 6 | 15 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
-| persistence | 65 | 10 | 11 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
+| persistence | 65 | 4 | 8 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
 | transport | 219 | 21 | 91 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
 
 ### By remediation
 
 | Remediation | Sites |
 |---|---:|
-| isolated decision + revalidation | 91 |
-| isolated execution with deadline | 293 |
-| move out of lock; isolated decision + revalidation | 23 |
-| move out of lock; isolated execution with deadline | 124 |
+| isolated decision + revalidation | 101 |
+| isolated execution with deadline | 299 |
+| move out of lock; isolated decision + revalidation | 13 |
+| move out of lock; isolated execution with deadline | 118 |
 | move out of lock; observational lane | 6 |
-| move out of lock; post-commit dispatch | 6 |
-| move out of lock; staged persistence | 10 |
+| move out of lock; staged persistence | 4 |
 | move out of lock; transport deadlines | 31 |
 | none (construction time) | 1 |
 | observational lane | 30 |
-| post-commit dispatch | 40 |
-| staged persistence | 55 |
+| post-commit dispatch | 46 |
+| staged persistence | 61 |
 | transport deadlines | 188 |
 
 ### By workstream
@@ -494,9 +493,9 @@ Generated. The R1 and R2 counts are of static and dispatch paths.
 |---|---:|---:|---:|
 | 2 | 27 | 6 | 8 |
 | 3 | 5 | 0 | 0 |
-| 4 | 313 | 43 | 70 |
+| 4 | 313 | 21 | 56 |
 | 5 | 134 | 7 | 64 |
-| 6 | 105 | 31 | 39 |
+| 6 | 105 | 25 | 36 |
 | 7 | 314 | 84 | 160 |
 
 <!-- END generated -->
@@ -1714,6 +1713,48 @@ commit; the deletion of the request that follows is made again by the next
 change of the requests when it fails, and a restart that finds a request
 whose application has its certificate treats it as completed and deletes it.
 FinishRequest therefore succeeds once the certificate is durable.
+
+v1.92.0 (WS6b, UAFX part 1) makes `fxstore.Domain.mu`, held across the
+Apply and Load of the `Store`, a gate (`Domain.lock`): the writes of a
+domain stay serialized, as its fence requires, the readers keep their
+snapshot (`State`, `Status`, `Schema`), and a write that waits for the gate
+ends its wait with its context and after `DomainOptions.Wait` (`ErrBusy`).
+A `Require` that ends its wait is owed all the same (`owed`, taken by the
+next holder of the gate), so the store still follows a change the runtime
+made. In `fxserver`, `Connections.call`, which orders the connection
+Methods as Part 81 requires, is a gate whose wait is bounded by the
+Method's context and `ConnectionOptions.CallWait`; the monitor and the end
+of a session try it and do not wait. `persistence.mu` is no longer held
+while the store runs: a write gate (`persistence.gate`, bounded by
+`StoreTimeout`) orders the read-modify-write of the records, and the
+readers take only `mu`. A write that must stand (a rollback, a deletion, a
+PubSub change in the safe direction) goes to `Domain.Require` without the
+gate when it is busy, so it is owed rather than lost. The PubSub
+configuration hook keeps the server's transaction held across its write,
+as in §9.4 for PubSub, and waits up to `StoreTimeout` for the gate (not
+for a change of a call of this package, which writes nothing there);
+nothing holding the gate changes the PubSub configuration. A hook queued
+behind a slow write may therefore refuse a change that a longer wait
+would have recorded.
+
+v1.92.0 also completes UAFX. `fxstore.Domain` calls the
+Store on a goroutine of its own (`storeCall`) and waits only until the
+context of the call ends: an `Apply` that has not returned has an unknown
+outcome and fences the domain, and the gate stays with the call until it
+returns (§9.2: a timeout never releases the fence). Every lock a caller
+holds across a `Domain` write is therefore held for a bounded time.
+`fxcm` orders its writes with a gate (`persistence.gate`, bounded by
+`StoreTimeout`) and releases `persistence.mu` while the store runs, so its
+readers do not wait for it. Deviation, recorded: the lock of a set stays
+held across the write of its journal, configuration or verdict. That write
+is the set's fence (the snapshot of its records and the write are one
+step), and releasing the lock would let other changes of the set
+interleave with a journal whose memory follows the write; the wait of the
+set's readers is bounded (at most twice `StoreTimeout`, with the wait for
+the gate) instead of removed. `OpenDomain` loads the Store before the
+Domain is shared, with no such bound. The calls
+to peers of `fxcm` are WS7. The locks of `fxcm` and its calls to peers follow
+in the next part.
 
 Decision Q10: UAFX is in scope in full. No confirmed violation is deferred
 while the release claims policy 1.8.
