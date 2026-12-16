@@ -21,6 +21,7 @@ func clockedAlarmServer(t *testing.T) (*Server, *NodeNameSpace, *Node, *fakecloc
 	s, ns, src := alarmTestServer(t)
 	clk := fakeclock.New(clockStart)
 	s.cfg.alarmClock = clk
+	s.enterClock() // as New does
 	return s, ns, src, clk
 }
 
@@ -53,10 +54,12 @@ func TestWithAlarmClock(t *testing.T) {
 	clk := fakeclock.New(clockStart)
 	require.NoError(t, WithAlarmClock(clk)(cfg))
 	s := &Server{cfg: cfg}
+	require.Equal(t, time.Time{}, s.now(), "not read yet")
+	s.enterClock()
 	require.Equal(t, clockStart, s.now())
 	s.cfg.alarmClock = nil
 	require.WithinDuration(t, time.Now(), s.now(), time.Minute)
-	stop := s.alarmClock().AfterFunc(time.Hour, func() {})
+	stop := s.afterFunc(time.Hour, func() {})
 	require.True(t, stop())
 }
 

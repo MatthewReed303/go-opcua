@@ -8,55 +8,62 @@ Generated from [callback-inventory.json](callback-inventory.json); the method, t
 
 | | Sites |
 |---|---:|
-| Application execution points | 898 |
-| Under an internal lock (static or dispatch path) | 134 |
-| On an essential worker (static or dispatch path) | 273 |
-| Violating R1 | 102 |
-| Violating R2 | 314 |
-| R1? (lock only on a function-value path, or reach possible; review) | 416 |
-| R2? (reach possible; review) | 48 |
+| Application execution points | 877 |
+| Under an internal lock (static or dispatch path) | 86 |
+| On an essential worker (static or dispatch path) | 246 |
+| Violating R1 | 56 |
+| Violating R2 | 250 |
+| R1? (lock only on a function-value path, or reach possible; review) | 435 |
+| R2? (reach possible; review) | 46 |
 | Reach possible: application code only through an interface or function-value call inside the standard library | 101 |
-| Category hand classified (kinds.go) | 898 |
+| Category hand classified (kinds.go) | 877 |
+
+Reviews of the violating sites (review.go, §15 items 1 and 2):
+
+| Verdict | Sites |
+|---|---:|
+| infeasible | 60 |
+| bounded | 456 |
+| open | 58 |
+| unreviewed | 0 |
 
 ## By category
 
 | Category | Sites | R1 | R2 | Execution model |
 |---|---:|---:|---:|---|
-| authorization | 114 | 1 | 25 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
+| authorization | 115 | 0 | 11 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
 | configuration | 1 | 0 | 0 | none: runs on the application's goroutine while it builds or configures a component, before the component serves |
-| data provider | 418 | 85 | 168 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
-| notification | 47 | 0 | 14 | post-commit delivery outside every lock, ordered by commit sequence |
-| observational | 36 | 1 | 14 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
-| persistence | 65 | 4 | 8 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
-| transport | 217 | 11 | 85 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
+| data provider | 402 | 46 | 133 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
+| notification | 41 | 0 | 12 | post-commit delivery outside every lock, ordered by commit sequence |
+| observational | 36 | 0 | 6 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
+| persistence | 65 | 0 | 4 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
+| transport | 217 | 10 | 84 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
 
 ## By remediation
 
 | Remediation | Sites |
 |---|---:|
-| isolated decision + revalidation | 103 |
-| isolated execution with deadline | 325 |
-| move out of lock; isolated decision + revalidation | 11 |
-| move out of lock; isolated execution with deadline | 93 |
-| move out of lock; observational lane | 1 |
-| move out of lock; staged persistence | 4 |
-| move out of lock; transport deadlines | 21 |
+| isolated decision + revalidation | 106 |
+| isolated execution with deadline | 348 |
+| move out of lock; isolated decision + revalidation | 9 |
+| move out of lock; isolated execution with deadline | 54 |
+| move out of lock; transport deadlines | 19 |
 | none (construction time) | 1 |
-| observational lane | 35 |
-| post-commit dispatch | 47 |
-| staged persistence | 61 |
-| transport deadlines | 196 |
+| observational lane | 36 |
+| post-commit dispatch | 41 |
+| staged persistence | 65 |
+| transport deadlines | 198 |
 
 ## By workstream
 
 | Workstream | Sites | R1 | R2 |
 |---|---:|---:|---:|
-| 2 | 27 | 6 | 8 |
+| 2 | 21 | 0 | 0 |
 | 3 | 5 | 0 | 0 |
-| 4 | 313 | 21 | 56 |
-| 5 | 134 | 6 | 64 |
-| 6 | 105 | 25 | 36 |
-| 7 | 314 | 44 | 150 |
+| 4 | 311 | 17 | 39 |
+| 5 | 139 | 4 | 60 |
+| 6 | 83 | 1 | 11 |
+| 7 | 318 | 34 | 140 |
 
 ## Locks held at application execution points
 
@@ -64,59 +71,56 @@ Static or dispatch paths only.
 
 | Lock | Sites | Categories reached |
 |---|---:|---|
-| `gds/gdsserver.GDS.mu` | 38 | authorization, data provider, transport |
 | `uasc.SecureChannel.openingMu` | 29 | authorization, data provider, transport |
 | `uasc.channelInstance.Mutex` | 29 | authorization, data provider, transport |
-| `server.Server.serviceMu` | 25 | authorization, data provider, transport |
-| `server.Condition.emitMu` | 24 | authorization, data provider |
-| `server.groupState.evalMu` | 24 | authorization, data provider |
-| `server.certAlarms.evalMu` | 23 | authorization, data provider |
-| `uafx/fxserver.ConnectionManager.amu` | 21 | authorization, data provider |
-| `server.Condition.mu` | 18 | authorization, data provider |
+| `server.Server.serviceMu` | 24 | authorization, data provider, transport |
+| `uafx/fxserver.ConnectionManager.amu` | 20 | authorization, data provider |
+| `server.Condition.emitMu` | 17 | authorization, data provider |
+| `server.groupState.evalMu` | 17 | authorization, data provider |
+| `server.certAlarms.evalMu` | 16 | authorization, data provider |
 | `internal/appcert.mu` | 15 | data provider, transport |
 | `server.pushManager.mu` | 15 | data provider |
-| `uafx/fxserver.ConnectionManager.mu` | 11 | data provider, transport |
-| `server.SubscriptionService.Mu` | 10 | data provider, transport |
+| `gds/gdsserver.GDS.mu` | 13 | data provider, transport |
+| `server.Condition.mu` | 11 | authorization, data provider |
+| `server.SubscriptionService.Mu` | 11 | data provider, transport |
+| `server.pubsubState.mu` | 11 | data provider |
+| `server.MonitoredItemService.Mu` | 10 | data provider |
 | `server.httpsServer.mu` | 10 | data provider |
-| `server.pubsubState.mu` | 10 | data provider |
 | `server.sessionObs.mu` | 10 | data provider, transport |
-| `server.MonitoredItemService.Mu` | 9 | data provider |
+| `uafx/fxserver.ConnectionManager.mu` | 10 | data provider |
 | `server.serverConfig.idMu` | 9 | data provider |
 | `server.serverDiagnostics.mu` | 9 | data provider |
-| `pubsub/security.KeyService.mu` | 8 | data provider, transport |
-| `pubsub.PubSub.mu` | 7 | data provider, transport |
-| `uafx/fxserver.persistence.mu` | 7 | data provider |
-| `pubsub/security.KeyPusher.mu` | 6 | data provider, observational |
+| `pubsub.PubSub.mu` | 8 | data provider, transport |
+| `uafx/fxserver.persistence.mu` | 8 | data provider |
 | `uafx/fxserver.Connections.health` | 6 | data provider |
 | `uafx/fxserver.Connections.mu` | 6 | data provider |
 | `internal/websocket.Conn.wmu` | 5 | authorization, transport |
 | `pubsub/uadp.rawTypes.mu` | 5 | data provider |
 | `server.SecurityKeyService.mu` | 5 | data provider |
 | `server.Server.histSetMu` | 5 | data provider |
+| `server.Subscription.evMu` | 4 | authorization, data provider |
 | `internal/websocket.Conn.dlmu` | 3 | transport |
-| `pubsub/sksstore.Store.mu` | 3 | persistence, transport |
-| `server.Subscription.evMu` | 3 | authorization, data provider |
 | `server.cpMemory.mu` | 3 | authorization |
 | `server.cpStore.mu` | 3 | authorization |
 | `server.wssJSONConn.wmu` | 3 | authorization, transport |
-| `server/pubsubstore.Store.mu` | 3 | persistence, transport |
-| `server/pushstore.Store.mu` | 3 | persistence, transport |
-| `server/rolestore.Store.mu` | 3 | persistence, transport |
+| `opcua.Client.connMu` | 2 | transport |
+| `pubsub/security.KeyService.mu` | 2 | data provider, transport |
+| `server.Historian.mu` | 2 | authorization, data provider |
 | `server.MapNamespace.Mu` | 2 | data provider |
+| `server.configFile.mu` | 2 | data provider |
 | `server.namespaceMeta.mu` | 2 | data provider |
 | `server.namespaceMeta.versionMu` | 2 | data provider |
-| `uafx/fxcm.set.mu` | 2 | data provider, transport |
-| `opcua.Client.connMu` | 1 | transport |
+| `pubsub/security.KeyPusher.mu` | 1 | data provider |
 | `pubsub/sks.Puller.mu` | 1 | data provider |
 | `pubsub/transport/udp.Conn.mu` | 1 | transport |
 | `server.FileDirectory.mu` | 1 | data provider |
-| `server.Historian.mu` | 1 | authorization |
 | `server.Node.mu` | 1 | data provider |
-| `server.configFile.mu` | 1 | data provider |
+| `server.retransmissionQueue.mu` | 1 | data provider |
 | `server.wssJSONConn.mu` | 1 | transport |
 | `uacp.Conn.openMu` | 1 | transport |
 | `uafx/fxcm.Manager.mu` | 1 | data provider |
 | `uafx/fxcm.persistence.mu` | 1 | data provider |
+| `uafx/fxcm.set.mu` | 1 | data provider |
 | `uafx/fxserver.Log.mu` | 1 | data provider |
 | `uafx/fxstore.FileStore.mu` | 1 | transport |
 
@@ -127,100 +131,72 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | Lock | Taken at | R1 sites | Workstreams |
 |---|---|---:|---|
 | `uasc.SecureChannel.openingMu` | uasc/secure_channel.go:1115 locked in (*uasc.SecureChannel).open | 21 | 7 |
-| `server.Server.serviceMu` | server/service_handlers.go:222 locked in (*server.Server).serveLocked | 20 | 4 7 |
-| `server.certAlarms.evalMu` | server/push_alarms.go:212 locked in (*server.certAlarms).evaluate | 18 | 2 4 7 |
+| `server.Server.serviceMu` | server/service_handlers.go:236 locked in (*server.Server).serveLocked | 19 | 4 7 |
 | `uasc.channelInstance.Mutex` | uasc/secure_channel.go:1906 locked in (*uasc.SecureChannel).SendMsgWithContext | 18 | 7 |
-| `uafx/fxserver.ConnectionManager.amu` | uafx/fxserver/cm.go:690 locked in (*uafx/fxserver.ConnectionManager).drain | 17 | 4 7 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:857 locked in (*gds/gdsserver.GDS).checkRevocationStatus | 15 | 4 6 7 |
-| `server.groupState.evalMu` | server/alarms_groups.go:256 locked in (*server.AlarmGroup).AddMember | 15 | 2 4 7 |
+| `uafx/fxserver.ConnectionManager.amu` | uafx/fxserver/cm.go:690 locked in (*uafx/fxserver.ConnectionManager).drain | 16 | 4 7 |
 | `internal/appcert.mu` | internal/appcert/appcert.go:76 locked in internal/appcert.Load | 11 | 7 |
+| `server.certAlarms.evalMu` | server/push_alarms.go:214 locked in (*server.certAlarms).evaluate | 11 | 4 7 |
+| `server.groupState.evalMu` | server/alarms_groups.go:260 locked in (*server.AlarmGroup).AddMember | 8 | 4 7 |
+| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:912 locked in (*gds/gdsserver.GDS).Requests | 7 | 7 |
+| `server.SubscriptionService.Mu` | server/subscription_service.go:689 locked in (*server.SubscriptionService).transfer | 7 | 7 |
 | `server.httpsServer.mu` | server/https.go:583 locked in (*server.httpsServer).start | 7 | 7 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:912 locked in (*gds/gdsserver.GDS).Requests | 6 | 7 |
 | `server.Condition.emitMu` | server/alarms_methods.go:425 locked in (*server.Condition).shelveMethod$1 | 6 | 7 |
 | `server.Condition.mu` | server/alarms_methods.go:427 locked in (*server.Condition).shelveMethod$1 | 6 | 7 |
 | `server.MonitoredItemService.Mu` | server/subscription_service.go:686 locked in (*server.SubscriptionService).transfer | 6 | 7 |
-| `server.SubscriptionService.Mu` | server/subscription_service.go:689 locked in (*server.SubscriptionService).transfer | 6 | 7 |
-| `server.serverConfig.idMu` | server/server_config.go:151 locked in (*server.serverConfig).identityFor | 6 | 7 |
+| `server.pubsubState.mu` | server/pubsub_model.go:159 locked in (*server.Server).buildPubSubModel | 6 | 4 5 7 |
+| `server.pushManager.mu` | server/push_file.go:279 locked in (*server.pushManager).addCertificate | 6 | 7 |
+| `server.serverConfig.idMu` | server/server_config.go:153 locked in (*server.serverConfig).identityFor | 6 | 7 |
 | `server.sessionObs.mu` | server/session_observer.go:171 locked in (*server.sessionObs).activate | 6 | 7 |
 | `uafx/fxserver.ConnectionManager.mu` | uafx/fxserver/cm.go:883 locked in (*uafx/fxserver.ConnectionManager).dropAll | 6 | 4 |
 | `uafx/fxserver.Connections.health` | uafx/fxserver/endpoint.go:383 locked in (*uafx/fxserver.Connections).writeHealth | 6 | 4 |
 | `pubsub/uadp.rawTypes.mu` | pubsub/uadp/rawtypes.go:274 locked in (*pubsub/uadp.rawTypes).field | 5 | 4 5 7 |
 | `server.SecurityKeyService.mu` | server/pubsub_sks.go:1025 locked in (*server.SecurityKeyService).moveGroupNode | 5 | 4 |
 | `server.Server.histSetMu` | server/historian.go:200 locked in (*server.Server).SetHistorian | 5 | 4 |
-| `server.pubsubState.mu` | server/pubsub_model.go:159 locked in (*server.Server).buildPubSubModel | 5 | 4 5 |
-| `server.pushManager.mu` | server/push_file.go:279 locked in (*server.pushManager).addCertificate | 5 | 7 |
-| `server.pushManager.mu` | server/push_methods.go:970 locked in (*server.pushManager).resetDefaults | 5 | 7 |
+| `server.pushManager.mu` | server/push_methods.go:977 locked in (*server.pushManager).resetDefaults | 5 | 7 |
 | `uafx/fxserver.Connections.mu` | uafx/fxserver/txn.go:132 locked in (*uafx/fxserver.Connections).followMoved | 5 | 4 |
 | `pubsub.PubSub.mu` | pubsub/publisher.go:266 locked in (*pubsub.PubSub).publishLayout | 4 | 4 5 7 |
-| `pubsub/security.KeyService.mu` | pubsub/security/gate.go:167 locked in (*pubsub/security.KeyService).writeReservations | 4 | 5 6 |
-| `server.groupState.evalMu` | server/alarms_groups.go:203 locked in (*server.Server).RemoveAlarmGroup | 4 | 4 |
+| `server.groupState.evalMu` | server/alarms_groups.go:205 locked in (*server.Server).RemoveAlarmGroup | 4 | 4 |
 | `server.pubsubState.mu` | server/pubsub_credentials_push.go:465 locked in (*server.pubsubModel).deleteCredential | 4 | 4 |
 | `server.serverDiagnostics.mu` | server/diagnostics.go:960 locked in (*server.serverDiagnostics).sessionNamespace | 4 | 4 |
-| `server.Condition.emitMu` | server/alarms.go:792 locked in (*server.Server).RemoveCondition | 3 | 4 |
-| `server.Condition.emitMu` | server/alarms.go:889 locked in (*server.Condition).Update | 3 | 2 4 |
-| `server.Condition.mu` | server/alarms.go:891 locked in (*server.Condition).Update | 3 | 2 4 |
+| `server.Condition.emitMu` | server/alarms.go:799 locked in (*server.Server).RemoveCondition | 3 | 4 |
 | `server.serverDiagnostics.mu` | server/diagnostics.go:939 locked in (*server.serverDiagnostics).sessionRemoved | 3 | 4 |
 | `uafx/fxserver.ConnectionManager.mu` | uafx/fxserver/cm.go:732 locked in (*uafx/fxserver.ConnectionManager).apply | 3 | 4 7 |
 | `uafx/fxserver.persistence.mu` | uafx/fxserver/persist.go:772 locked in (*uafx/fxserver.call).persist | 3 | 4 |
 | `uasc.channelInstance.Mutex` | uasc/secure_channel.go:1598 locked in (*uasc.SecureChannel).renew | 3 | 7 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:301 locked in (*gds/gdsserver.GDS).startNewKeyPairRequest | 2 | 6 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:796 locked in (*gds/gdsserver.GDS).getCertificateStatus | 2 | 6 7 |
-| `pubsub/security.KeyService.mu` | pubsub/security/keyservice.go:755 locked in (*pubsub/security.KeyService).locked | 2 | 6 |
-| `server.Condition.emitMu` | server/alarms.go:1356 locked in (*server.Condition).shelveExpired | 2 | 2 |
-| `server.Condition.emitMu` | server/alarms_branches.go:105 locked in (*server.Condition).CreateBranch | 2 | 4 |
-| `server.Condition.emitMu` | server/alarms_timing.go:217 locked in (*server.Condition).reAlarm | 2 | 2 |
-| `server.Condition.mu` | server/alarms.go:1358 locked in (*server.Condition).shelveExpired | 2 | 2 |
-| `server.Condition.mu` | server/alarms_timing.go:219 locked in (*server.Condition).reAlarm | 2 | 2 |
+| `pubsub/security.KeyService.mu` | pubsub/security/gate.go:167 locked in (*pubsub/security.KeyService).writeReservations | 2 | 5 |
+| `server.Condition.emitMu` | server/alarms_branches.go:107 locked in (*server.Condition).CreateBranch | 2 | 4 |
 | `server.MapNamespace.Mu` | server/namespace_map.go:412 locked in (*server.MapNamespace).write | 2 | 4 |
 | `server.Subscription.evMu` | server/event_queue.go:256 locked in (*server.Subscription).loseEvent | 2 | 4 |
+| `server.configFile.mu` | server/pubsub_config_file.go:375 locked in (*server.configFile).reservedElsewhere | 2 | 5 7 |
 | `server.namespaceMeta.mu` | server/roleset.go:1179 locked in (*server.Server).deleteRolePermissions | 2 | 4 |
 | `server.namespaceMeta.versionMu` | server/model_change.go:331 locked in (*server.Server).bumpNodeVersion$1 | 2 | 4 |
 | `server.serverDiagnostics.mu` | server/diagnostics_nodes.go:144 locked in (*server.serverDiagnostics).addSession | 2 | 4 |
 | `uafx/fxserver.persistence.mu` | uafx/fxserver/storedvars.go:323 locked in (*uafx/fxserver.Connections).clearLocked | 2 | 4 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/auth.go:184 locked in (*gds/gdsserver.GDS).isSelf | 1 | 4 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:418 locked in (*gds/gdsserver.GDS).finishRequest | 1 | 6 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:460 locked in (*gds/gdsserver.GDS).startIssuing | 1 | 6 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:657 locked in (*gds/gdsserver.GDS).revokeCertificate | 1 | 6 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:736 locked in (*gds/gdsserver.GDS).getCertificates | 1 | 6 |
-| `gds/gdsserver.GDS.mu` | gds/gdsserver/directory.go:310 locked in (*gds/gdsserver.GDS).updateApplication | 1 | 7 |
+| `gds/gdsserver.GDS.mu` | gds/gdsserver/auth.go:204 locked in (*gds/gdsserver.GDS).isSelf | 1 | 4 |
+| `gds/gdsserver.GDS.mu` | gds/gdsserver/certdir.go:301 locked in (*gds/gdsserver.GDS).startNewKeyPairRequest | 1 | 7 |
+| `gds/gdsserver.GDS.mu` | gds/gdsserver/directory.go:232 locked in (*gds/gdsserver.GDS).findApplications | 1 | 7 |
+| `opcua.Client.connMu` | reverse.go:158 locked in (*opcua.Client).reverseListener | 1 | 7 |
 | `pubsub.PubSub.mu` | pubsub/group_version.go:429 locked in (*pubsub.Change).End | 1 | 5 |
-| `pubsub/security.KeyPusher.mu` | pubsub/security/keypusher.go:579 locked in (*pubsub/security.KeyPusher).TriggerKeyUpdate | 1 | 6 |
-| `pubsub/security.KeyPusher.mu` | pubsub/security/keypusher.go:643 locked in (*pubsub/security.KeyPusher).groupAdded | 1 | 6 |
-| `pubsub/security.KeyPusher.mu` | pubsub/security/keypusher.go:724 locked in (*pubsub/security.KeyPusher).schedule | 1 | 6 |
-| `pubsub/security.KeyPusher.mu` | pubsub/security/keypusher.go:763 locked in (*pubsub/security.KeyPusher).retryLater | 1 | 6 |
-| `pubsub/security.KeyPusher.mu` | pubsub/security/keypusher.go:832 locked in (*pubsub/security.KeyPusher).pushed | 1 | 6 |
-| `pubsub/security.KeyPusher.mu` | pubsub/security/store.go:458 locked in (*pubsub/security.KeyPusher).restore | 1 | 6 |
-| `pubsub/security.KeyService.mu` | pubsub/security/keyservice.go:929 locked in (*pubsub/security.serviceSource).KeysForToken | 1 | 5 |
-| `pubsub/security.KeyService.mu` | pubsub/security/update.go:647 locked in (*pubsub/security.KeyService).undoUpdate$1 | 1 | 6 |
-| `pubsub/sks.Puller.mu` | pubsub/sks/puller.go:166 locked in (*pubsub/sks.Puller).Sync | 1 | 5 |
-| `pubsub/sksstore.Store.mu` | pubsub/sksstore/sksstore.go:153 locked in (*pubsub/sksstore.Store).Close | 1 | 6 |
-| `pubsub/sksstore.Store.mu` | pubsub/sksstore/sksstore.go:175 locked in (*pubsub/sksstore.Store).Settle | 1 | 6 |
-| `pubsub/sksstore.Store.mu` | pubsub/sksstore/sksstore.go:236 locked in (*pubsub/sksstore.Store).write | 1 | 6 |
-| `server.Condition.emitMu` | server/alarms_branches.go:166 locked in (*server.Condition).DeleteBranch | 1 | 7 |
+| `pubsub.PubSub.mu` | pubsub/subscriber.go:922 locked in (*pubsub.PubSub).applyMetaData | 1 | 7 |
+| `pubsub/security.KeyPusher.mu` | pubsub/security/store.go:458 locked in (*pubsub/security.KeyPusher).restore | 1 | 7 |
+| `pubsub/sks.Puller.mu` | pubsub/sks/puller.go:173 locked in (*pubsub/sks.Puller).Sync | 1 | 5 |
+| `server.Condition.emitMu` | server/alarms_branches.go:170 locked in (*server.Condition).DeleteBranch | 1 | 7 |
 | `server.FileDirectory.mu` | server/file_directory.go:738 locked in (*server.FileDirectory).moveOrCopy$1 | 1 | 7 |
+| `server.Historian.mu` | server/historian_events.go:89 locked in (*server.Historian).recordEvent | 1 | 7 |
+| `server.MonitoredItemService.Mu` | server/monitored_item_service.go:1012 locked in (*server.MonitoredItemService).modifyItems | 1 | 7 |
 | `server.Node.mu` | server/node.go:571 locked in (*server.Node).setAttribute | 1 | 4 |
-| `server.configFile.mu` | server/pubsub_config_file.go:375 locked in (*server.configFile).reservedElsewhere | 1 | 5 |
+| `server.Subscription.evMu` | server/event_queue.go:363 locked in (*server.Subscription).takeQueued | 1 | 7 |
 | `server.pubsubState.mu` | server/pubsub_model.go:1056 locked in (*server.pubsubModel).refusedNode | 1 | 4 |
 | `server.pushManager.mu` | server/push_file.go:201 locked in (*server.pushManager).fileCloseAndUpdate | 1 | 7 |
-| `server.pushManager.mu` | server/push_methods.go:352 locked in (*server.pushManager).updateCertificate | 1 | 7 |
-| `server/pubsubstore.Store.mu` | server/pubsubstore/pubsubstore.go:157 locked in (*server/pubsubstore.Store).Close | 1 | 6 |
-| `server/pubsubstore.Store.mu` | server/pubsubstore/pubsubstore.go:179 locked in (*server/pubsubstore.Store).Settle | 1 | 6 |
-| `server/pubsubstore.Store.mu` | server/pubsubstore/pubsubstore.go:240 locked in (*server/pubsubstore.Store).StorePubSubConfiguration | 1 | 6 |
-| `server/pushstore.Store.mu` | server/pushstore/pushstore.go:159 locked in (*server/pushstore.Store).Close | 1 | 6 |
-| `server/pushstore.Store.mu` | server/pushstore/pushstore.go:181 locked in (*server/pushstore.Store).Settle | 1 | 6 |
-| `server/pushstore.Store.mu` | server/pushstore/pushstore.go:230 locked in (*server/pushstore.Store).write | 1 | 6 |
-| `server/rolestore.Store.mu` | server/rolestore/rolestore.go:140 locked in (*server/rolestore.Store).Close | 1 | 6 |
-| `server/rolestore.Store.mu` | server/rolestore/rolestore.go:162 locked in (*server/rolestore.Store).Settle | 1 | 6 |
-| `server/rolestore.Store.mu` | server/rolestore/rolestore.go:217 locked in (*server/rolestore.Store).StoreRoleSet | 1 | 6 |
+| `server.retransmissionQueue.mu` | server/retransmission.go:230 locked in (*server.retransmissionQueue).putCompact | 1 | 7 |
 | `uafx/fxcm.Manager.mu` | uafx/fxcm/store.go:1100 locked in (*uafx/fxcm.persistence).follow | 1 | 7 |
-| `uafx/fxcm.persistence.mu` | uafx/fxcm/store.go:1552 locked in (*uafx/fxcm.persistence).putConfig | 1 | 7 |
-| `uafx/fxcm.set.mu` | uafx/fxcm/manager.go:1518 locked in (*uafx/fxcm.Manager).commitLocked | 1 | 7 |
-| `uafx/fxcm.set.mu` | uafx/fxcm/verify.go:906 locked in (*uafx/fxcm.Manager).applyVerdicts | 1 | 6 |
-| `uafx/fxserver.ConnectionManager.mu` | uafx/fxserver/cm.go:485 locked in (*uafx/fxserver.ConnectionManager).editSet | 1 | 6 |
+| `uafx/fxcm.persistence.mu` | uafx/fxcm/journal.go:218 locked in (*uafx/fxcm.run).intend$1 | 1 | 7 |
+| `uafx/fxcm.set.mu` | uafx/fxcm/journal.go:218 locked in (*uafx/fxcm.run).intend$1 | 1 | 7 |
 | `uafx/fxserver.Connections.mu` | uafx/fxserver/endpoint.go:243 locked in (*uafx/fxserver.Connections).refresh | 1 | 4 |
-| `uafx/fxserver.Log.mu` | uafx/fxserver/logobject.go:346 locked in (*uafx/fxserver.Log).getRecords | 1 | 7 |
+| `uafx/fxserver.Log.mu` | uafx/fxserver/logobject.go:348 locked in (*uafx/fxserver.Log).getRecords | 1 | 7 |
 | `uafx/fxserver.persistence.mu` | uafx/fxserver/group_version.go:200 locked in (*uafx/fxserver.persistence).restoreVersions | 1 | 5 |
 | `uafx/fxserver.persistence.mu` | uafx/fxserver/persist.go:954 locked in (*uafx/fxserver.Connections).closePersistent | 1 | 4 |
+| `uafx/fxserver.persistence.mu` | uafx/fxserver/restore.go:439 locked in (*uafx/fxserver.Connections).quarantine | 1 | 7 |
 | `uafx/fxstore.FileStore.mu` | uafx/fxstore/file.go:178 locked in (*uafx/fxstore.FileStore).Apply | 1 | 6 |
 
 ## Kinds of application code
@@ -232,7 +208,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `(*opcua.Client).Impersonate param 1` | 2 | transport |
 | `(*opcua.Client).Send param 2` | 6 | data provider |
 | `(*pubsub.PubSub).SetActionHandler param 2` | 1 | data provider |
-| `(*pubsub/security.KeyPusher).OnChange param 0` | 2 | notification |
+| `(*pubsub/security.KeyPusher).OnChange param 0` | 3 | notification |
 | `(*pubsub/security.KeyService).OnChange param 0` | 1 | notification |
 | `(*pubsub/transport/amqp.Conn).Subscribe param 3` | 1 | notification |
 | `(*pubsub/transport/eth.Conn).Subscribe param 3` | 2 | notification |
@@ -267,11 +243,12 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `(*uasc.SecureChannel).SendRequest param 3` | 4 | data provider |
 | `(*uasc.SecureChannel).SendRequestWithTimeout param 4` | 4 | data provider |
 | `crypto.Signer.Decrypt` | 1 | data provider |
-| `crypto.Signer.Public` | 66 | data provider |
+| `crypto.Signer.Encode` | 1 | data provider |
+| `crypto.Signer.Public` | 67 | data provider |
 | `crypto.Signer.Sign` | 43 | data provider |
 | `crypto/elliptic.Curve.Add` | 16 | data provider |
 | `crypto/elliptic.Curve.IsOnCurve` | 1 | data provider |
-| `crypto/elliptic.Curve.Params` | 48 | data provider |
+| `crypto/elliptic.Curve.Params` | 47 | data provider |
 | `crypto/elliptic.Curve.ScalarBaseMult` | 23 | data provider |
 | `crypto/elliptic.Curve.ScalarMult` | 17 | data provider |
 | `crypto/tls.ClientSessionCache.Get` | 44 | transport |
@@ -288,7 +265,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `crypto/tls.Config.WrapSession` | 4 | transport |
 | `encoding/xml.Decoder.CharsetReader` | 17 | data provider |
 | `filetransfer.ObjectFunc param 0` | 6 | data provider |
-| `gds/gdsserver.Config.Now` | 14 | data provider |
+| `gds/gdsserver.Config.Now` | 5 | data provider |
 | `gds/gdsserver.Config.SelfAdmin` | 1 | authorization |
 | `gds/gdsserver.Store.DeleteApplication` | 1 | persistence |
 | `gds/gdsserver.Store.DeleteRequest` | 4 | persistence |
@@ -298,11 +275,13 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `gds/gdsserver.Store.PutMeta` | 3 | persistence |
 | `gds/gdsserver.Store.PutRequest` | 2 | persistence |
 | `interface{Durability() uafx/fxstore.Durability}.Durability` | 1 | persistence |
+| `interface{Encode() ([]byte, error)}.Encode` | 1 | data provider |
 | `interface{Ring() *pubsub/security.KeyRing}.Ring` | 1 | data provider |
 | `interface{TimeToNextKey() time.Duration}.TimeToNextKey` | 1 | data provider |
 | `interface{Unicast() bool}.Unicast` | 1 | transport |
 | `internal/credentials.Channel.ChannelEncrypted` | 1 | transport |
 | `io.ReadCloser.Close` | 4 | transport |
+| `io.ReadCloser.Encode` | 1 | data provider |
 | `io.ReadCloser.Read` | 72 | transport |
 | `io.Reader.Read` | 116 | transport |
 | `io.Writer.Write` | 2 | transport |
@@ -310,8 +289,10 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `log/slog.Handler.Handle` | 1 | observational |
 | `log/slog.Handler.WithAttrs` | 1 | observational |
 | `log/slog.Handler.WithGroup` | 1 | observational |
+| `net.Addr.Encode` | 1 | transport |
 | `net.Addr.Network` | 11 | transport |
 | `net.Conn.Close` | 88 | transport |
+| `net.Conn.Encode` | 1 | transport |
 | `net.Conn.LocalAddr` | 1 | transport |
 | `net.Conn.Read` | 105 | transport |
 | `net.Conn.RemoteAddr` | 55 | transport |
@@ -322,13 +303,14 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `net.Dialer.Control` | 12 | transport |
 | `net.Dialer.ControlContext` | 12 | transport |
 | `net.Listener.Accept` | 1 | transport |
-| `net.Listener.Addr` | 2 | transport |
+| `net.Listener.Addr` | 1 | transport |
 | `net.Listener.Close` | 1 | transport |
 | `net/http.Client.CheckRedirect` | 1 | transport |
 | `net/http.CookieJar.Cookies` | 1 | transport |
 | `net/http.CookieJar.SetCookies` | 1 | transport |
 | `net/http.Request.GetBody` | 1 | transport |
 | `net/http.RoundTripper.CloseIdleConnections` | 1 | transport |
+| `net/http.RoundTripper.Encode` | 1 | transport |
 | `opcua.ApplyConfig param 0` | 2 | configuration |
 | `opcua.AuthIssuedTokenSource param 0` | 1 | transport |
 | `opcua.ClientMetrics.OnError` | 1 | observational |
@@ -353,7 +335,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `pubsub.DiscoveryOptions.Application` | 1 | transport |
 | `pubsub.DiscoveryOptions.Endpoints` | 1 | transport |
 | `pubsub.EventSource.SubscribeEvents` | 1 | notification |
-| `pubsub.EventSource.SubscribeEvents result 0` | 9 | notification |
+| `pubsub.EventSource.SubscribeEvents result 0` | 1 | notification |
 | `pubsub.FieldMetaDataResolver.FieldMetaData` | 1 | data provider |
 | `pubsub.KeyCredential.OnAttempt` | 2 | observational |
 | `pubsub.MirrorWriter.WriteMirror` | 1 | notification |
@@ -365,7 +347,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `pubsub.WithDefaultSecurityKeyServices param 0` | 1 | data provider |
 | `pubsub.WithEventHandler param 0` | 1 | notification |
 | `pubsub.WithKeyCredentials param 0` | 1 | transport |
-| `pubsub.WithKeySourceLookup param 0` | 1 | data provider |
+| `pubsub.WithKeySourceLookup param 0` | 2 | data provider |
 | `pubsub.WithNamespaceArray param 0` | 1 | data provider |
 | `pubsub.WithTransportConfig param 0` | 1 | transport |
 | `pubsub.versioned.Version` | 1 | data provider |
@@ -373,11 +355,11 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `pubsub/jsonmsg.EncodeOptions.MetaData` | 1 | data provider |
 | `pubsub/security.Authorize param 1` | 1 | authorization |
 | `pubsub/security.KeyPusherConfig.Dial` | 1 | transport |
-| `pubsub/security.KeyPusherConfig.OnError` | 2 | observational |
-| `pubsub/security.KeyRequester.RequestKeys` | 1 | transport |
-| `pubsub/security.KeySource.CurrentKeys` | 4 | data provider |
-| `pubsub/security.KeySource.KeysForToken` | 5 | data provider |
-| `pubsub/security.KeySource.Policy` | 7 | data provider |
+| `pubsub/security.KeyPusherConfig.OnError` | 1 | observational |
+| `pubsub/security.KeyRequester.RequestKeys` | 2 | transport |
+| `pubsub/security.KeySource.CurrentKeys` | 5 | data provider |
+| `pubsub/security.KeySource.KeysForToken` | 6 | data provider |
+| `pubsub/security.KeySource.Policy` | 8 | data provider |
 | `pubsub/security.KeySource.RequestKeys` | 1 | data provider |
 | `pubsub/security.Policy.Decrypt` | 1 | data provider |
 | `pubsub/security.Policy.Encrypt` | 1 | data provider |
@@ -396,7 +378,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `pubsub/security.SecurityGroupStore.LoadSecurityGroups` | 1 | persistence |
 | `pubsub/security.SecurityGroupStore.StoreSecurityGroups` | 2 | persistence |
 | `pubsub/security.WithAuthorizer param 0` | 1 | authorization |
-| `pubsub/security.WithClock param 0` | 25 | data provider |
+| `pubsub/security.WithClock param 0` | 12 | data provider |
 | `pubsub/sks.Config.Dial` | 1 | transport |
 | `pubsub/sks.Config.OnError` | 1 | observational |
 | `pubsub/sks.Config.OnUpdate` | 1 | notification |
@@ -445,9 +427,9 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `server.CertificateLoadStore.LoadCertificates` | 1 | persistence |
 | `server.CertificateStore.StoreCertificate` | 1 | persistence |
 | `server.CertificateStore.StoreTrustList` | 1 | persistence |
-| `server.Clock.AfterFunc` | 3 | data provider |
-| `server.Clock.AfterFunc result 0` | 5 | data provider |
-| `server.Clock.Now` | 1 | data provider |
+| `server.Clock.AfterFunc` | 1 | data provider |
+| `server.Clock.AfterFunc result 0` | 4 | data provider |
+| `server.Clock.Now` | 2 | data provider |
 | `server.ConditionConfig.OnAcknowledge` | 1 | authorization |
 | `server.ConditionConfig.OnAddComment` | 1 | authorization |
 | `server.ConditionConfig.OnConfirm` | 1 | authorization |
@@ -488,6 +470,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `server.HistoryAccessController.CheckReadHistory` | 1 | authorization |
 | `server.HistoryAccessController.CheckUpdateHistory` | 1 | authorization |
 | `server.HistoryDataUpdater.UpdateData` | 1 | data provider |
+| `server.HistoryProvider.Encode` | 1 | data provider |
 | `server.HistoryProvider.ReadRaw` | 2 | data provider |
 | `server.HistoryProvider.ReleaseContinuation` | 8 | data provider |
 | `server.LDSRegistrationCallback param 0` | 1 | transport |
@@ -546,7 +529,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `server.TrustListConfig.Load` | 1 | data provider |
 | `server.TrustListConfig.Update` | 1 | notification |
 | `server.UserHistoryProvider.HistoryForUser` | 1 | data provider |
-| `server.WithClientCertificateValidator param 0` | 1 | authorization |
+| `server.WithClientCertificateValidator param 0` | 2 | authorization |
 | `server.WithIssuedTokenExpiry param 0` | 1 | authorization |
 | `server.WithIssuedTokenOwner param 0` | 1 | authorization |
 | `server.WithIssuedTokenValidator param 0` | 1 | authorization |
@@ -557,14 +540,16 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `server.WithUsernameValidator param 0` | 1 | authorization |
 | `server.WithX509UserValidator param 0` | 2 | authorization |
 | `server.nodeEnumerator.Nodes` | 1 | data provider |
-| `ua.BinaryEncoder.Encode` | 1 | data provider |
-| `ua.DataTypeEncodings.DataTypeOf` | 3 | data provider |
-| `ua.DataTypeEncodings.EncodingOf` | 3 | data provider |
+| `ua.DataTypeEncodings.DataTypeOf` | 4 | data provider |
+| `ua.DataTypeEncodings.EncodingOf` | 4 | data provider |
+| `ua.IdentityToken.Encode` | 1 | data provider |
 | `ua.IdentityToken.SetPolicyID` | 4 | data provider |
+| `ua.Request.Encode` | 1 | data provider |
 | `ua.Request.Header` | 9 | data provider |
 | `ua.Request.SetHeader` | 6 | data provider |
+| `ua.Response.Encode` | 1 | data provider |
 | `ua.Response.Header` | 3 | data provider |
-| `ua.WithDynamicTypes param 0` | 1 | data provider |
+| `ua.WithDynamicTypes param 0` | 2 | data provider |
 | `uacp.ReverseListenerConfig.Filter` | 1 | authorization |
 | `uafx/fxcm.ClientDialer.Options[]` | 2 | transport |
 | `uafx/fxcm.Dialer.Dial` | 2 | transport |
@@ -579,6 +564,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `uafx/fxcm.Session.Browse` | 6 | transport |
 | `uafx/fxcm.Session.Call` | 6 | transport |
 | `uafx/fxcm.Session.Close` | 8 | transport |
+| `uafx/fxcm.Session.Encode` | 1 | transport |
 | `uafx/fxcm.Session.NamespaceArray` | 1 | transport |
 | `uafx/fxcm.Session.Read` | 12 | transport |
 | `uafx/fxcm.Session.TranslateBrowsePaths` | 2 | transport |
@@ -586,7 +572,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `uafx/fxserver.ConnectionOptions.ApplyStoredValue` | 1 | persistence |
 | `uafx/fxserver.ConnectionOptions.AssetVerifier` | 1 | authorization |
 | `uafx/fxserver.ConnectionOptions.ControlAuthorizer` | 1 | authorization |
-| `uafx/fxserver.LogOptions.OnStoreError` | 1 | observational |
+| `uafx/fxserver.LogOptions.OnStoreError` | 2 | observational |
 | `uafx/fxstore.Durable.Durability` | 1 | persistence |
 | `uafx/fxstore.Store.Apply` | 9 | persistence |
 | `uafx/fxstore.Store.Close` | 9 | persistence |
@@ -595,6 +581,7 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 | `uafx/fxstore/storetest.Run param 1` | 1 | persistence |
 | `uafx/fxstore/storetest.Run param 1 (result) result 1` | 1 | persistence |
 | `uamethod.Caller.Call` | 1 | data provider |
+| `uamethod.Caller.Encode` | 1 | data provider |
 | `uasc.Config.ClientCertificateValidator` | 1 | authorization |
 | `uasc.Config.JSONTypes` | 1 | data provider |
 | `uasc.Config.LocalIdentity` | 1 | data provider |
@@ -606,81 +593,51 @@ Where the locks held at R1 sites are taken (the acquisition of the witness path;
 
 By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = not released by defer). Workers: essential workers that reach the site (static or dispatch path).
 
-### Workstream 2 (8 sites)
+### Workstream 4 (39 sites)
 
 | Site | Function | Application code | Category | Violates | Locks | Workers, resources |
 |---|---|---|---|---|---|---|
-| server/alarms.go:1341 | `(*server.Condition).setShelvingLocked` | `server.Clock.AfterFunc` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s | server certificate expiry alarms |
-| server/alarms.go:1347 | `(*server.Condition).stopShelveTimerLocked` | `server.Clock.AfterFunc result 0` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s | server certificate expiry alarms |
-| server/alarms_timing.go:160 | `(*server.Condition).startDelayLocked` | `server.Clock.AfterFunc` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s | server certificate expiry alarms |
-| server/alarms_timing.go:167 | `(*server.Condition).stopDelayLocked` | `server.Clock.AfterFunc result 0` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s | server certificate expiry alarms |
-| server/alarms_timing.go:200 | `(*server.Condition).startReAlarmLocked` | `server.Clock.AfterFunc` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s | server certificate expiry alarms |
-| server/alarms_timing.go:206 | `(*server.Condition).stopReAlarmLocked` | `server.Clock.AfterFunc result 0` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s | server certificate expiry alarms |
-| server/audit.go:182 | `(*server.Server).decideReceiveEvent` | `server.EventAccessController.CheckReceiveEvents` | authorization | R1? R2 |  | server subscription publish loop |
-| server/audit.go:188 | `(*server.Server).decideReceiveEvent` | `server.EventSourceAccessController.CheckReceiveEventsFrom` | authorization | R1? R2 |  | server subscription publish loop |
-
-### Workstream 4 (56 sites)
-
-| Site | Function | Application code | Category | Violates | Locks | Workers, resources |
-|---|---|---|---|---|---|---|
-| gds/gdsserver/auth.go:93 | `(*gds/gdsserver.GDS).selfLocked` | `gds/gdsserver.Config.SelfAdmin` | authorization | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
 | gds/gdsserver/ca.go:328 | `(*gds/gdsserver.ca).issues` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/gdsserver.go:713 | `(*gds/gdsserver.GDS).refreshCRLsLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/gdsserver.go:750 | `(*gds/gdsserver.GDS).newCRLLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| server/attribute_service.go:965 | `server.writeMaskOf` | `server.NameSpace.Node` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/attribute_service.go:972 | `server.writeMaskOf` | `server.NameSpace.Attribute` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/clock.go:54 | `(*server.Server).now` | `server.Clock.Now` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.Server.serviceMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `uafx/fxserver.ConnectionManager.amu` s | UAFX connection monitor; server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); +2 |
+| server/clock.go:107 | `(*server.Server).enterClock` | `server.Clock.Now` | data provider | R1? R2 |  | server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); the MonitoredItemService's single sampling timer (server-wide); +1 |
+| server/clock.go:197 | `(*server.Server).runTimerOps` | `server.Clock.AfterFunc result 0` | data provider | R1? R2 |  | server certificate expiry alarms; the MonitoredItemService's single sampling timer (server-wide) |
+| server/clock.go:209 | `(*server.Server).runTimerOps` | `server.Clock.AfterFunc` | data provider | R1? R2 |  | server certificate expiry alarms; the MonitoredItemService's single sampling timer (server-wide) |
+| server/clock.go:209 | `(*server.Server).runTimerOps` | `server.Clock.Now` | data provider | R1? R2 |  | server certificate expiry alarms; the MonitoredItemService's single sampling timer (server-wide) |
+| server/clock.go:223 | `(*server.Server).runTimerOps` | `server.Clock.AfterFunc result 0` | data provider | R1? R2 |  | server certificate expiry alarms; the MonitoredItemService's single sampling timer (server-wide) |
 | server/diagnostic_info.go:260 | `server.addDiagnostics` | `ua.Response.Header` | data provider | R1 R2 | `server.Server.serviceMu` s | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
 | server/diagnostics.go:544 | `server.statusOfResult` | `ua.Response.Header` | data provider | R1 R2 | `server.Server.serviceMu` s | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/diagnostics_access.go:221 | `(*server.Server).checkReadAttributeAfter` | `server.AttributeAccessController.CheckReadAttribute` | authorization | R1? R2 |  | server session reaper; server subscription publish loop; the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:223 | `(*server.Server).checkReadAttributeAfter` | `server.AccessController.CheckRead` | authorization | R1? R2 |  | server session reaper; server subscription publish loop; the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:276 | `(*server.Server).mayWriteAttributeAfter` | `server.AttributeAccessController.CheckWriteAttribute` | authorization | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:278 | `(*server.Server).mayWriteAttributeAfter` | `server.AccessController.CheckWrite` | authorization | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:343 | `(*server.Server).mayReadHistoryAfter` | `server.HistoryAccessController.CheckReadHistory` | authorization | R1? R2 |  | server subscription publish loop; the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:345 | `(*server.Server).mayReadHistoryAfter` | `server.AccessController.CheckRead` | authorization | R1? R2 |  | server subscription publish loop; the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:378 | `(*server.Server).mayUpdateHistoryAfter` | `server.AccessController.CheckWrite` | authorization | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:389 | `(*server.Server).mayUpdateHistoryAfter` | `server.HistoryAccessController.CheckUpdateHistory` | authorization | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/diagnostics_access.go:453 | `(*server.Server).checkBrowse` | `server.AccessController.CheckBrowse` | authorization | R1? R2 |  | server subscription publish loop |
 | server/discovery_register.go:561 | `(*server.Server).registrationChannelConfig` | `server.RegisterCertificateValidator param 0` | authorization | R2 |  | server LDS registration loop |
 | server/file.go:431 | `(*server.FileObject).shut` | `server.FileContent.Close` | data provider | R1? R2 |  | server session reaper |
-| server/guard.go:179 | `(*server.Server).guardSessionEnded$1` | `server.SessionEndGuard.SessionEnded` | authorization | R1? R2 |  | server session reaper |
 | server/https.go:818 | `server.requestHandleOf` | `ua.Response.Header` | data provider | R2 |  | server WebSocket JSON receive loop; server channel writer |
 | server/monitored_item_filter.go:317 | `(*server.MonitoredItemService).hasNumericDataType` | `server.NameSpace.Attribute` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
 | server/monitored_item_filter.go:337 | `(*server.MonitoredItemService).hasNumericDataType` | `server.NameSpace.Attribute` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
 | server/monitored_item_filter.go:349 | `(*server.MonitoredItemService).euRange` | `server.NameSpace.Browse` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
 | server/monitored_item_filter.go:369 | `(*server.MonitoredItemService).euRange` | `server.NameSpace.Attribute` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
 | server/monitored_item_filter.go:411 | `(*server.MonitoredItemService).readBoundSample` | `server.NameSpace.Attribute` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/namespace_request.go:101 | `(server.requestSpace).Node$1` | `server.NameSpace.Node` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
 | server/namespace_request.go:130 | `(server.requestSpace).Attribute$1` | `server.NameSpace.Attribute` | data provider | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
-| server/node.go:345 | `server.callValue` | `(*server.Node).SetValueFunc param 0`, `server.NewNode param 3` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.namespaceMeta.mu` s, `server.namespaceMeta.versionMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s | UAFX connection monitor; server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); +4 |
+| server/node.go:345 | `server.callValue` | `(*server.Node).SetValueFunc param 0`, `server.NewNode param 3` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.namespaceMeta.mu` s, `server.namespaceMeta.versionMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s | UAFX connection monitor; server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); +3 |
 | server/node.go:433 | `(*server.Node).currentLocked` | `(*server.Node).SetValueFunc param 0`, `server.NewNode param 3` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.Node.mu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.groupState.evalMu` s, `server.namespaceMeta.versionMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s* | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server session reaper; +1 |
 | server/pubsub_bridge.go:221 | `(*server.Server).changePubSub` | `(*server.Server).ChangePubSubConfigurationThen param 1`, `(*server.Server).UndoPubSubConfiguration param 1` | notification | R1? R2 |  | UAFX connection monitor |
 | server/pubsub_bridge.go:257 | `server.runPubSubChange` | `(*server.Server).ChangePubSubConfiguration param 0`, `(*server.Server).ChangePubSubConfigurationThen param 0`, `(*server.Server).UndoPubSubConfiguration param 0` | persistence | R1? R2 |  | UAFX connection monitor |
 | server/pubsub_bridge.go:494 | `(*server.Server).acceptChangeLocked` | `server.PubSubConfigurationHook.PubSubConfigurationChanged` | notification | R1? R2 |  | UAFX connection monitor |
 | server/pubsub_bridge.go:520 | `(*server.Server).undoChangeLocked` | `server.PubSubConfigurationRestorer.PubSubConfigurationRestored` | notification | R1? R2 |  | UAFX connection monitor |
 | server/pubsub_bridge.go:558 | `(*server.Server).storeChangeLocked` | `server.PubSubConfigurationHook.PubSubConfigurationChanged` | notification | R1? R2 |  | UAFX connection monitor |
-| server/server.go:1042 | `(*server.Server).addNamespace` | `server.NameSpace.Name` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/server.go:1054 | `(*server.Server).addNamespace` | `server.NameSpace.Name` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/server.go:1055 | `(*server.Server).addNamespace` | `server.NameSpace.SetID` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/server.go:1077 | `(*server.Server).addNamespace` | `server.NameSpace.ID` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/server.go:1879 | `(*server.Server).Node` | `server.NameSpace.Node` | data provider | R1 R2 | `pubsub.PubSub.mu` d*, `pubsub/uadp.rawTypes.mu` d, `server.Condition.emitMu` s, `server.MapNamespace.Mu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.Subscription.evMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.namespaceMeta.mu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +14 |
-| server/service_handlers.go:292 | `(*server.Server).serveLocked` | `(*server.Server).RegisterHandler param 1` | data provider | R1 R2 | `server.Server.serviceMu` s | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/service_handlers.go:350 | `(*server.Server).metricsRequest` | `server.ServerMetrics.OnRequest` | observational | R2 |  | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/service_handlers.go:360 | `(*server.Server).metricsDone` | `server.ServerMetrics.OnResponse` | observational | R2 |  | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
-| server/service_handlers.go:364 | `(*server.Server).metricsDone` | `server.ServerMetrics.OnError` | observational | R2 |  | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
+| server/server.go:1055 | `(*server.Server).addNamespace` | `server.NameSpace.Name` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
+| server/server.go:1067 | `(*server.Server).addNamespace` | `server.NameSpace.Name` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
+| server/server.go:1068 | `(*server.Server).addNamespace` | `server.NameSpace.SetID` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
+| server/server.go:1090 | `(*server.Server).addNamespace` | `server.NameSpace.ID` | data provider | R1 R2 | `server.Server.serviceMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s | UAFX connection monitor; server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
+| server/server.go:1904 | `(*server.Server).Node` | `server.NameSpace.Node` | data provider | R1 R2 | `pubsub.PubSub.mu` d*, `pubsub/uadp.rawTypes.mu` d, `server.Condition.emitMu` s, `server.MapNamespace.Mu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.Subscription.evMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.namespaceMeta.mu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +13 |
+| server/service_handlers.go:299 | `(*server.Server).serveLocked` | `(*server.Server).RegisterHandler param 1` | data provider | R1 R2 | `server.Server.serviceMu` s | server request dispatcher (handles requests inline with WithParallelSessions(false)); server request: the session's request-order slot (later requests of the session wait) and the global in-flight admission slot (inflight_limits.go), until the response |
 | server/session_roles.go:181 | `(*server.Server).rolesFor` | `server.WithRoleMapper param 0` | authorization | R2 |  | server session reaper |
-| server/typetree.go:187 | `(*server.subtypeWalk).add` | `server.NameSpace.Node` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.MapNamespace.Mu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.Subscription.evMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s* | UAFX connection monitor; server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); +4 |
-| server/user_attributes.go:43 | `(*server.Server).forSession` | `server.AccessController.CheckCall` | authorization | R1? R2 |  | the MonitoredItemService's single sampling timer (server-wide) |
+| server/typetree.go:187 | `(*server.subtypeWalk).add` | `server.NameSpace.Node` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.MapNamespace.Mu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.Subscription.evMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s* | UAFX connection monitor; server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); +3 |
 | server/value_writer.go:269 | `(*server.Server).callValueWriter` | `(*server.Node).SetValueWriter param 0` | data provider | R1? R2 |  | a counted ValueWriter (Server.Close waits for it without a bound) |
 | server/view.go:126 | `(*server.Server).references` | `server.NameSpace.Browse` | data provider | R1 R2 | `server.Condition.emitMu` s, `server.SecurityKeyService.mu` s, `server.Server.histSetMu` s, `server.Server.serviceMu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.pubsubState.mu` s, `server.serverDiagnostics.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s, `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s, `uafx/fxserver.persistence.mu` s* | UAFX connection monitor; server certificate expiry alarms; server request dispatcher (handles requests inline with WithParallelSessions(false)); +2 |
-| uafx/fxserver/cm.go:899 | `(*uafx/fxserver.ConnectionManager).deleteNode` | `server.NameSpace.DeleteNode` | data provider | R1 R2 | `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s | server session reaper |
-| uafx/fxserver/cmlock.go:170 | `(*uafx/fxserver.ConnectionManager).browse` | `server.NameSpace.Browse` | data provider | R1 R2 | `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s* | server session reaper |
-| uafx/fxserver/cmnodes.go:101 | `(*uafx/fxserver.nodeBuilder).add` | `server.NameSpace.AddNode` | data provider | R1 R2 | `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s* | server session reaper |
+| uafx/fxserver/cm.go:899 | `(*uafx/fxserver.ConnectionManager).deleteNode` | `server.NameSpace.DeleteNode` | data provider | R1 R2 | `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s |  |
+| uafx/fxserver/cmlock.go:170 | `(*uafx/fxserver.ConnectionManager).browse` | `server.NameSpace.Browse` | data provider | R1 R2 | `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s* |  |
+| uafx/fxserver/cmnodes.go:101 | `(*uafx/fxserver.nodeBuilder).add` | `server.NameSpace.AddNode` | data provider | R1 R2 | `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s* |  |
 | uafx/fxserver/connections.go:694 | `(*uafx/fxserver.Connections).browse` | `server.NameSpace.Browse` | data provider | R1 R2 | `uafx/fxserver.Connections.health` s, `uafx/fxserver.Connections.mu` s*, `uafx/fxserver.persistence.mu` s* | UAFX connection monitor |
 | uafx/fxserver/endpoint.go:674 | `(*uafx/fxserver.Connections).dropNodes` | `server.NameSpace.DeleteNode` | data provider | R1? R2 |  | UAFX connection monitor |
-| uafx/fxserver/logstore.go:432 | `(*uafx/fxserver.logStore).fail` | `uafx/fxserver.LogOptions.OnStoreError` | observational | R2 |  | UAFX log store writer |
 
-### Workstream 5 (64 sites)
+### Workstream 5 (60 sites)
 
 | Site | Function | Application code | Category | Violates | Locks | Workers, resources |
 |---|---|---|---|---|---|---|
@@ -697,25 +654,21 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | pubsub/nonce.go:213 | `pubsub.nonceSequence` | `pubsub/security.Policy.URI` | data provider | R2 |  | the transport's receive goroutine |
 | pubsub/nonce.go:213 | `pubsub.nonceSequence` | `pubsub/security.Policy.URI` | data provider | R2 |  | the transport's receive goroutine |
 | pubsub/nonce.go:497 | `pubsub.heldBy` | `pubsub/security.KeySource.KeysForToken` | data provider | R2 |  | the transport's receive goroutine |
-| pubsub/pubsub.go:260 | `(*pubsub.PubSub).protect` | `pubsub.EventSource.SubscribeEvents result 0`, `pubsub/security.KeySource.RequestKeys` | data provider | R1 R2 | `pubsub.PubSub.mu` d, `pubsub/sks.Puller.mu` s, `pubsub/uadp.rawTypes.mu` d, `server.configFile.mu` s, `server.pubsubState.mu` s, `uafx/fxserver.persistence.mu` s | PubSub Action acknowledgement loop; PubSub broker link loop; PubSub connection loop; +14 |
-| pubsub/security/gate.go:150 | `(*pubsub/security.KeyService).reserveLaterLocked` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s | SKS key push loop |
-| pubsub/security/gate.go:171 | `(*pubsub/security.KeyService).writeReservations` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s |  |
-| pubsub/security/keyring.go:296 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.Policy.URI` | data provider | R1? R2 |  | SKS key source loop |
-| pubsub/security/keyring.go:297 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.Policy.URI` | data provider | R1? R2 |  | SKS key source loop |
-| pubsub/security/keyring.go:308 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.Policy.SplitKey` | data provider | R1? R2 |  | SKS key source loop |
-| pubsub/security/keyring.go:316 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | SKS key source loop |
-| pubsub/security/keyring.go:385 | `(*pubsub/security.KeyRing).KeysForToken` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | the transport's receive goroutine |
-| pubsub/security/keyring.go:413 | `(*pubsub/security.KeyRing).TokenIDs` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | the transport's receive goroutine |
-| pubsub/security/keyring.go:426 | `(*pubsub/security.KeyRing).FutureKeyCount` | `pubsub/security.WithClock param 0` | data provider | R2 |  | SKS key source loop |
-| pubsub/security/keyring.go:439 | `(*pubsub/security.KeyRing).TimeToNextKey` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | SKS key source loop |
+| pubsub/pubsub.go:262 | `(*pubsub.PubSub).protect` | `pubsub/security.KeySource.RequestKeys` | data provider | R1 R2 | `pubsub.PubSub.mu` d, `pubsub/sks.Puller.mu` s, `pubsub/uadp.rawTypes.mu` d, `server.configFile.mu` s, `server.pubsubState.mu` s, `uafx/fxserver.persistence.mu` s | PubSub Action acknowledgement loop; PubSub broker link loop; PubSub connection loop; +14 |
+| pubsub/security/drbg.go:44 | `pubsub/security.readSeed` | `io.Reader.Read`, `net.Conn.Read` | transport | R1? R2 |  | SKS key push loop |
+| pubsub/security/keyring.go:301 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.Policy.URI` | data provider | R1? R2 |  | SKS key source loop |
+| pubsub/security/keyring.go:302 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.Policy.URI` | data provider | R1? R2 |  | SKS key source loop |
+| pubsub/security/keyring.go:313 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.Policy.SplitKey` | data provider | R1? R2 |  | SKS key source loop |
+| pubsub/security/keyring.go:321 | `(*pubsub/security.KeyRing).setKeys` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | SKS key source loop |
+| pubsub/security/keyring.go:390 | `(*pubsub/security.KeyRing).KeysForToken` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | the transport's receive goroutine |
+| pubsub/security/keyring.go:418 | `(*pubsub/security.KeyRing).TokenIDs` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | the transport's receive goroutine |
+| pubsub/security/keyring.go:431 | `(*pubsub/security.KeyRing).FutureKeyCount` | `pubsub/security.WithClock param 0` | data provider | R2 |  | SKS key source loop |
+| pubsub/security/keyring.go:444 | `(*pubsub/security.KeyRing).TimeToNextKey` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | SKS key source loop |
 | pubsub/security/policy.go:122 | `(*pubsub/security.ctrPolicy).NewMessageNonce` | `io.Reader.Read`, `net.Conn.Read` | transport | R1? R2 |  | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); the transport's receive goroutine |
 | pubsub/security/policy.go:182 | `pubsub/security.GenerateKey` | `pubsub/security.Policy.KeyLength` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s | SKS key push loop |
 | pubsub/security/policy.go:187 | `pubsub/security.randomBytes` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `pubsub/security.KeyService.mu` s | SKS key push loop |
-| pubsub/sks/keysource.go:249 | `(*pubsub/sks.KeySource).fetch$1` | `pubsub/sks.Config.Dial` | transport | R2 |  | SKS key source loop |
-| pubsub/sks/keysource.go:309 | `(*pubsub/sks.KeySource).install$1` | `pubsub/sks.Config.OnUpdate` | notification | R2 |  | SKS key source loop |
-| pubsub/sks/keysource.go:415 | `(*pubsub/sks.KeySource).refreshOnce$2` | `pubsub/sks.Config.OnError` | observational | R2 |  | SKS key source loop |
-| pubsub/sks/puller.go:154 | `(*pubsub/sks.Puller).wanted$1` | `pubsub/sks.PullerOptions.DefaultSecurityKeyServices` | transport | R2 |  | SKS key pull loop |
-| pubsub/sks/puller.go:175 | `(*pubsub/sks.Puller).Sync$1$1` | `pubsub/sks.PullerOptions.OnError` | observational | R2 |  | SKS key pull loop |
+| pubsub/sks/keysource.go:309 | `(*pubsub/sks.KeySource).fetch$1` | `pubsub/sks.Config.Dial` | transport | R2 |  | SKS key source loop |
+| pubsub/sks/puller.go:161 | `(*pubsub/sks.Puller).wanted$1` | `pubsub/sks.PullerOptions.DefaultSecurityKeyServices` | transport | R2 |  | SKS key pull loop |
 | pubsub/transport/eth/eth.go:301 | `(*pubsub/transport/eth.Conn).receive` | `(*pubsub/transport/eth.Conn).Subscribe param 3`, `(*pubsub/transport/udp.Conn).Subscribe param 3` | notification | R2 |  | Ethernet transport receive loop |
 | pubsub/transport/udp/udp.go:647 | `(*pubsub/transport/udp.Conn).receive` | `(*pubsub/transport/eth.Conn).Subscribe param 3`, `(*pubsub/transport/udp.Conn).Subscribe param 3` | notification | R2 |  | UDP transport receive loop |
 | pubsub/uadp/chunk.go:185 | `pubsub/uadp.securityOverhead` | `pubsub/security.KeySource.Policy` | data provider | R1? R2 |  | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); the transport's receive goroutine |
@@ -749,48 +702,23 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | pubsub/uadp/security.go:230 | `(*pubsub/uadp.decoder).unprotect` | `pubsub/security.Policy.MessageNonceLength` | data provider | R1? R2 |  | the transport's receive goroutine |
 | pubsub/uadp/security.go:232 | `(*pubsub/uadp.decoder).unprotect` | `pubsub/security.Policy.Decrypt` | data provider | R1? R2 |  | the transport's receive goroutine |
 
-### Workstream 6 (36 sites)
+### Workstream 6 (11 sites)
 
 | Site | Function | Application code | Category | Violates | Locks | Workers, resources |
 |---|---|---|---|---|---|---|
-| gds/gdsserver/certdir.go:79 | `(*gds/gdsserver.GDS).pruneRequestsLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/certdir.go:124 | `(*gds/gdsserver.GDS).addRequestLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/certdir.go:166 | `(*gds/gdsserver.GDS).authorizedLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/certdir.go:616 | `(*gds/gdsserver.GDS).revokeLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/certdir.go:630 | `(*gds/gdsserver.GDS).unexpiredLocked` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s* |  |
-| gds/gdsserver/certdir.go:753 | `(*gds/gdsserver.GDS).getCertificates` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/certdir.go:815 | `(*gds/gdsserver.GDS).getCertificateStatus` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| gds/gdsserver/certdir.go:869 | `(*gds/gdsserver.GDS).checkRevocationStatus` | `gds/gdsserver.Config.Now` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| pubsub/security/keypusher.go:234 | `(*pubsub/security.KeyPusher).notify` | `(*pubsub/security.KeyPusher).OnChange param 0` | notification | R1? R2 |  | SKS key push loop |
-| pubsub/security/keypusher.go:541 | `(*pubsub/security.KeyPusher).askLocked` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyPusher.mu` s |  |
-| pubsub/security/keypusher.go:666 | `(*pubsub/security.KeyPusher).storeRefused` | `pubsub/security.KeyPusherConfig.OnError` | observational | R1 R2 | `pubsub/security.KeyPusher.mu` s |  |
-| pubsub/security/keypusher.go:726 | `(*pubsub/security.KeyPusher).schedule` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyPusher.mu` s | SKS key push loop |
-| pubsub/security/keypusher.go:765 | `(*pubsub/security.KeyPusher).retryLater` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyPusher.mu` s | SKS key push loop |
-| pubsub/security/keypusher.go:777 | `(*pubsub/security.KeyPusher).round` | `pubsub/security.KeyPusherConfig.Dial` | transport | R2 |  | SKS key push loop |
-| pubsub/security/keypusher.go:789 | `(*pubsub/security.KeyPusher).round` | `pubsub/security.PushSession.Close` | transport | R2 |  | SKS key push loop |
-| pubsub/security/keypusher.go:822 | `(*pubsub/security.KeyPusher).push` | `pubsub/security.PushSession.SetSecurityKeys` | transport | R2 |  | SKS key push loop |
-| pubsub/security/keypusher.go:833 | `(*pubsub/security.KeyPusher).pushed` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyPusher.mu` s* | SKS key push loop |
-| pubsub/security/keypusher.go:852 | `(*pubsub/security.KeyPusher).pushed` | `pubsub/security.KeyPusherConfig.OnError` | observational | R2 |  | SKS key push loop |
-| pubsub/security/keyservice.go:624 | `(*pubsub/security.KeyService).GetSecurityKeys` | `pubsub/security.WithClock param 0` | data provider | R2 |  | SKS key push loop |
-| pubsub/security/keyservice.go:724 | `(*pubsub/security.KeyService).rekey$1$1` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s |  |
-| pubsub/security/store.go:78 | `(*pubsub/security.KeyService).removedAfter` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s | SKS key push loop |
-| pubsub/security/store.go:101 | `(*pubsub/security.KeyService).tombstonedLocked` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s |  |
+| pubsub/security/keypusher.go:331 | `(*pubsub/security.KeyPusher).notify` | `(*pubsub/security.KeyPusher).OnChange param 0` | notification | R1? R2 |  | SKS key push loop |
+| pubsub/security/keypusher.go:894 | `(*pubsub/security.KeyPusher).round` | `pubsub/security.KeyPusherConfig.Dial` | transport | R2 |  | SKS key push loop |
+| pubsub/security/keypusher.go:906 | `(*pubsub/security.KeyPusher).round` | `pubsub/security.PushSession.Close` | transport | R2 |  | SKS key push loop |
+| pubsub/security/keypusher.go:939 | `(*pubsub/security.KeyPusher).push` | `pubsub/security.PushSession.SetSecurityKeys` | transport | R2 |  | SKS key push loop |
+| pubsub/security/keypusher.go:995 | `(*pubsub/security.KeyPusher).lock` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | SKS key push loop |
+| pubsub/security/keyservice.go:987 | `(*pubsub/security.KeyService).prepare` | `pubsub/security.WithClock param 0` | data provider | R1? R2 |  | SKS key push loop |
 | pubsub/security/store.go:422 | `(*pubsub/security.KeyService).storeLocked$2` | `pubsub/security.SecurityGroupStore.StoreSecurityGroups` | persistence | R1? R2 |  | SKS key push loop |
-| pubsub/security/store.go:479 | `(*pubsub/security.KeyPusher).restore` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyPusher.mu` s |  |
-| pubsub/security/update.go:664 | `(*pubsub/security.KeyService).planUndoLocked` | `pubsub/security.WithClock param 0` | data provider | R1 R2 | `pubsub/security.KeyService.mu` s* |  |
-| pubsub/sksstore/sksstore.go:160 | `(*pubsub/sksstore.Store).Close` | `uafx/fxstore.Store.Close` | persistence | R1 R2 | `pubsub/sksstore.Store.mu` s |  |
 | server/pubsub_store.go:207 | `(*server.Server).restorePubSubLocked` | `server.PubSubConfigurationStore.LoadPubSubConfiguration` | persistence | R1? R2 |  | UAFX connection monitor |
 | server/pubsub_store.go:315 | `(*server.Server).storePubSubLocked` | `server.PubSubConfigurationStore.StorePubSubConfiguration` | persistence | R1? R2 |  | UAFX connection monitor |
 | server/pubsub_store.go:335 | `(*server.Server).persistedConfig$1` | `server.PubSubComponentOwner.OwnsPubSubComponent` | authorization | R1? R2 |  | UAFX connection monitor |
-| server/pubsubstore/pubsubstore.go:164 | `(*server/pubsubstore.Store).Close` | `uafx/fxstore.Store.Close` | persistence | R1 R2 | `server/pubsubstore.Store.mu` s |  |
-| server/push.go:1130 | `server.runAll` | `pubsub.EventSource.SubscribeEvents result 0` | notification | R1? R2 |  | server session reaper |
-| server/pushstore/pushstore.go:166 | `(*server/pushstore.Store).Close` | `uafx/fxstore.Store.Close` | persistence | R1 R2 | `server/pushstore.Store.mu` s |  |
-| server/rolestore/rolestore.go:147 | `(*server/rolestore.Store).Close` | `uafx/fxstore.Store.Close` | persistence | R1 R2 | `server/rolestore.Store.mu` s |  |
-| uafx/fxstore/domain.go:415 | `(*uafx/fxstore.Domain).applyLocked` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `pubsub/sksstore.Store.mu` s, `server/pubsubstore.Store.mu` s, `server/pushstore.Store.mu` s, `server/rolestore.Store.mu` s, `uafx/fxcm.set.mu` s, `uafx/fxserver.ConnectionManager.mu` s | UAFX connection manager verify loop; UAFX connection monitor; UAFX log store writer |
-| uafx/fxstore/domain.go:606 | `(*uafx/fxstore.Domain).confirmLocked` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `pubsub/sksstore.Store.mu` s, `server/pubsubstore.Store.mu` s, `server/pushstore.Store.mu` s, `server/rolestore.Store.mu` s | UAFX connection monitor; UAFX log store writer |
 | uafx/fxstore/file.go:249 | `(*uafx/fxstore.FileStore).read` | `io.ReadCloser.Read` | transport | R1 R2 | `uafx/fxstore.FileStore.mu` s |  |
 
-### Workstream 7 (150 sites)
+### Workstream 7 (140 sites)
 
 | Site | Function | Application code | Category | Violates | Locks | Workers, resources |
 |---|---|---|---|---|---|---|
@@ -808,7 +736,7 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | client_diagnostics.go:71 | `(*opcua.Client).prepareDiagnostics` | `ua.Request.SetHeader` | data provider | R1? R2 |  | SKS key source loop; UAFX connection manager verify loop; client connection monitor (reconnect, recovery); +2 |
 | client_trace.go:36 | `opcua.applySpanContext` | `ua.Request.Header` | data provider | R1? R2 |  | SKS key source loop; UAFX connection manager verify loop; client connection monitor (reconnect, recovery); +2 |
 | client_trace.go:61 | `opcua.applySpanContext` | `ua.Request.SetHeader` | data provider | R1? R2 |  | SKS key source loop; UAFX connection manager verify loop; client connection monitor (reconnect, recovery); +2 |
-| config.go:213 | `opcua.ApplyConfig` | `(*opcua.Client).Impersonate param 1`, `opcua.ApplyConfig param 0`, `opcua.DiscoverServers param 2`, +10 | notification | R2 |  | client connection monitor (reconnect, recovery) |
+| config.go:214 | `opcua.ApplyConfig` | `(*opcua.Client).Impersonate param 1`, `opcua.ApplyConfig param 0`, `opcua.DiscoverServers param 2`, +10 | notification | R2 |  | client connection monitor (reconnect, recovery) |
 | internal/amqp/client.go:640 | `(*internal/amqp.Client).dial` | `net.Conn.Write` | transport | R2 |  | AMQP connection loop |
 | internal/amqp/client.go:641 | `(*internal/amqp.Client).dial` | `net.Conn.Close` | transport | R2 |  | AMQP connection loop |
 | internal/amqp/client.go:652 | `internal/amqp.writeFrame` | `net.Conn.Write` | transport | R2 |  | AMQP connection loop |
@@ -823,6 +751,7 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | internal/amqp/client.go:1399 | `(*internal/amqp.Client).writer` | `net.Conn.Write` | transport | R2 |  | AMQP writer |
 | internal/amqp/frame.go:175 | `internal/amqp.ReadFrame` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | AMQP connection loop |
 | internal/amqp/frame.go:187 | `internal/amqp.ReadFrame` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | AMQP connection loop |
+| internal/appcall/appcall.go:153 | `internal/appcall.Encode` | `interface{Encode() ([]byte, error)}.Encode` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s, `pubsub.PubSub.mu` s, `pubsub/security.KeyPusher.mu` s, `server.Condition.emitMu` d, `server.Historian.mu` s, `server.MonitoredItemService.Mu` s, `server.Server.serviceMu` d, `server.Subscription.evMu` s, `server.SubscriptionService.Mu` s, `server.certAlarms.evalMu` d, `server.configFile.mu` s, `server.groupState.evalMu` d, `server.pubsubState.mu` s, `server.pushManager.mu` s, `server.retransmissionQueue.mu` s, `uafx/fxcm.Manager.mu` s, `uafx/fxcm.persistence.mu` s, `uafx/fxcm.set.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uafx/fxserver.ConnectionManager.mu` s*, `uafx/fxserver.persistence.mu` s, `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | PubSub Action acknowledgement loop; PubSub broker link loop; PubSub connection loop; +27 |
 | internal/appcert/appcert.go:155 | `internal/appcert.create` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `internal/appcert.mu` s | client connection monitor (reconnect, recovery) |
 | internal/appcert/appcert.go:158 | `internal/appcert.create` | `io.Reader.Read` | transport | R1 R2 | `internal/appcert.mu` s | client connection monitor (reconnect, recovery) |
 | internal/appcert/appcert.go:167 | `internal/appcert.create` | `crypto.Signer.Public`, `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, +4 | data provider | R1 R2 | `internal/appcert.mu` s | client connection monitor (reconnect, recovery) |
@@ -848,23 +777,23 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | internal/mqtt/packet.go:531 | `internal/mqtt.skip` | `io.ReadCloser.Read`, `io.Reader.Read`, `net.Conn.Read`, +1 | transport | R2 |  | MQTT connection loop |
 | internal/mqtt/packet.go:545 | `internal/mqtt.ReadPacketVersion` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | MQTT connection loop |
 | internal/mqtt/packet.go:557 | `internal/mqtt.ReadPacketVersion` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | MQTT connection loop |
+| internal/signercache/signercache.go:51 | `internal/signercache.publicOf` | `crypto.Signer.Public` | data provider | R2 |  | client connection monitor (reconnect, recovery) |
 | internal/websocket/handshake.go:113 | `internal/websocket.clientHandshake` | `net.Conn.Write` | transport | R1? R2 |  | client connection monitor (reconnect, recovery); server LDS registration loop |
 | internal/websocket/handshake.go:119 | `internal/websocket.clientHandshake` | `io.Reader.Read`, `net.Conn.Read` | transport | R1? R2 |  | client connection monitor (reconnect, recovery); server LDS registration loop |
 | internal/websocket/handshake.go:123 | `internal/websocket.clientHandshake` | `io.ReadCloser.Close`, `net.Conn.Close` | transport | R1? R2 |  | client connection monitor (reconnect, recovery); server LDS registration loop |
 | monitor/subscription.go:244 | `(*monitor.Subscription).deliver` | `(*monitor.NodeMonitor).Subscribe param 2` | notification | R2 |  | monitor delivery pump |
-| ua/buffer.go:355 | `(*ua.Buffer).WriteStruct` | `ua.BinaryEncoder.Encode` | data provider | R1 R2 | `server.Condition.emitMu` d, `server.Server.serviceMu` d, `server.certAlarms.evalMu` d, `server.groupState.evalMu` d, `uafx/fxcm.Manager.mu` d, `uafx/fxcm.persistence.mu` d, `uafx/fxcm.set.mu` d, `uafx/fxserver.ConnectionManager.amu` d, `uafx/fxserver.ConnectionManager.mu` d*, `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +16 |
-| ua/dynamic_json.go:43 | `(*ua.jsonDecoder).dynamicType` | `ua.WithDynamicTypes param 0` | data provider | R1 R2 | `pubsub.PubSub.mu` s*, `pubsub/uadp.rawTypes.mu` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +7 |
-| ua/json_type_id.go:57 | `(*ua.codecOptions).dataTypeOf` | `ua.DataTypeEncodings.DataTypeOf` | data provider | R1? R2 |  | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +7 |
-| ua/json_type_id.go:75 | `(*ua.jsonDecoder).encodingOf` | `ua.DataTypeEncodings.EncodingOf` | data provider | R1 R2 | `pubsub.PubSub.mu` s*, `pubsub/uadp.rawTypes.mu` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +7 |
+| ua/dynamic_json.go:53 | `(*ua.jsonDecoder).dynamicType` | `ua.WithDynamicTypes param 0` | data provider | R1 R2 | `pubsub.PubSub.mu` s*, `pubsub/uadp.rawTypes.mu` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +7 |
+| ua/json_type_id.go:84 | `(*ua.codecOptions).dataTypeOf` | `ua.DataTypeEncodings.DataTypeOf` | data provider | R1? R2 |  | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +7 |
+| ua/json_type_id.go:102 | `(*ua.jsonDecoder).encodingOf` | `ua.DataTypeEncodings.EncodingOf` | data provider | R1 R2 | `pubsub.PubSub.mu` s*, `pubsub/uadp.rawTypes.mu` s | PubSub Action acknowledgement loop; PubSub publish loop (WriterGroup); SKS key source loop; +7 |
 | uacp/conn.go:984 | `(*uacp.Conn).Receive` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; server LDS registration loop; +3 |
 | uacp/conn.go:1000 | `(*uacp.Conn).Receive` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; server LDS registration loop; +3 |
 | uacp/reverse.go:89 | `uacp.readReverseHello` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | uacp reverse handshake |
 | uacp/reverse.go:110 | `uacp.readReverseHello` | `io.Reader.Read`, `net.Conn.Read` | transport | R2 |  | uacp reverse handshake |
-| uacp/reverse.go:437 | `(*uacp.ReverseListener).closedError` | `net.Listener.Addr` | transport | R2 |  | client connection monitor (reconnect, recovery) |
-| uacp/reverse.go:455 | `(*uacp.ReverseListener).acceptLoop` | `net.Listener.Accept` | transport | R2 |  | uacp reverse accept loop |
-| uacp/reverse.go:475 | `(*uacp.ReverseListener).acceptLoop` | `net.Conn.Close` | transport | R2 |  | uacp reverse accept loop |
-| uacp/reverse.go:561 | `(*uacp.ReverseListener).filter` | `uacp.ReverseListenerConfig.Filter` | authorization | R2 |  | uacp reverse handshake |
-| uacp/reverse.go:727 | `(*uacp.ReverseListener).AcceptSince` | `(*uacp.Dialer).AcceptReverse param 3`, `(*uacp.Dialer).AcceptReverseSince param 3`, `(*uacp.ReverseListener).Accept param 1`, +1 | transport | R2 |  | client connection monitor (reconnect, recovery) |
+| uacp/reverse.go:367 | `uacp.NewReverseListener` | `net.Listener.Addr` | transport | R1 R2 | `opcua.Client.connMu` s | client connection monitor (reconnect, recovery) |
+| uacp/reverse.go:457 | `(*uacp.ReverseListener).acceptLoop` | `net.Listener.Accept` | transport | R2 |  | uacp reverse accept loop |
+| uacp/reverse.go:477 | `(*uacp.ReverseListener).acceptLoop` | `net.Conn.Close` | transport | R2 |  | uacp reverse accept loop |
+| uacp/reverse.go:563 | `(*uacp.ReverseListener).filter` | `uacp.ReverseListenerConfig.Filter` | authorization | R2 |  | uacp reverse handshake |
+| uacp/reverse.go:729 | `(*uacp.ReverseListener).AcceptSince` | `(*uacp.Dialer).AcceptReverse param 3`, `(*uacp.Dialer).AcceptReverseSince param 3`, `(*uacp.ReverseListener).Accept param 1`, +1 | transport | R2 |  | client connection monitor (reconnect, recovery) |
 | uacp/websocket.go:148 | `(*uacp.Dialer).dialWebSocket` | `net.Conn.Write` | transport | R1? R2 |  | client connection monitor (reconnect, recovery); server LDS registration loop |
 | uacp/websocket.go:154 | `(*uacp.Dialer).dialWebSocket` | `net.Conn.Close`, `net.Conn.SetWriteDeadline`, `net.Conn.Write` | transport | R1? R2 |  | client connection monitor (reconnect, recovery); server LDS registration loop |
 | uafx/fxcm/exec.go:797 | `uafx/fxcm.readEndpoint` | `uafx/fxcm.Session.Read` | transport | R1? R2 |  | UAFX connection manager verify loop |
@@ -897,7 +826,6 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | uapolicy/crypto_rsapss.go:34 | `(*uapolicy.RSAPSS).Signature` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `uasc.SecureChannel.openingMu` d, `uasc.channelInstance.Mutex` d | SKS key source loop; UAFX connection manager verify loop; client connection monitor (reconnect, recovery); +9 |
 | uapolicy/ecc.go:291 | `(uapolicy.ecdsaSuite).signer` | `crypto.Signer.Public` | data provider | R1? R2 |  | client connection monitor (reconnect, recovery) |
 | uapolicy/ecc.go:293 | `(uapolicy.ecdsaSuite).signer` | `crypto.Signer.Public` | data provider | R1? R2 |  | client connection monitor (reconnect, recovery) |
-| uapolicy/ecc.go:311 | `uapolicy.describeKey` | `crypto/elliptic.Curve.Params` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s | client connection monitor (reconnect, recovery) |
 | uapolicy/ecc_brainpool.go:31 | `(uapolicy.brainpoolAgreement).generate` | `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, `io.Reader.Read` | data provider | R1 R2 | `uasc.SecureChannel.openingMu` d, `uasc.channelInstance.Mutex` d | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; secure channel renewal; +2 |
 | uapolicy/ecc_brainpool.go:59 | `(uapolicy.brainpoolEphemeralKey).sharedSecret` | `crypto/elliptic.Curve.Params` | data provider | R1? R2 |  | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; server connection receive loop |
 | uapolicy/ecc_brainpool.go:61 | `(uapolicy.brainpoolEphemeralKey).sharedSecret` | `crypto/elliptic.Curve.ScalarMult` | data provider | R1? R2 |  | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; server connection receive loop |
@@ -906,16 +834,9 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | uapolicy/ecc_curve448.go:72 | `(uapolicy.ed448Suite).signer` | `crypto.Signer.Public` | data provider | R1? R2 |  | client connection monitor (reconnect, recovery) |
 | uapolicy/ecc_curve448.go:74 | `(uapolicy.ed448Suite).signer` | `crypto.Signer.Public` | data provider | R1? R2 |  | client connection monitor (reconnect, recovery) |
 | uapolicy/ecc_curve448.go:98 | `uapolicy.newX448Key` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `uasc.SecureChannel.openingMu` d, `uasc.channelInstance.Mutex` d | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; secure channel renewal; +2 |
-| uapolicy/keys.go:179 | `uapolicy.KeyMatchesCertificate` | `crypto.Signer.Public` | data provider | R1 R2 | `server.pushManager.mu` s |  |
 | uapolicy/securitypolicy.go:353 | `(*uapolicy.EncryptionAlgorithm).MakeNonce` | `io.Reader.Read`, `net.Conn.Read` | transport | R1 R2 | `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | client connection monitor (reconnect, recovery); client secure channel receive dispatcher; secure channel renewal; +2 |
 | uapolicy/x509_chains.go:79 | `uapolicy.x509Chains` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `server.pushManager.mu` s | client connection monitor (reconnect, recovery); client peer watch |
-| uapolicy/x509_crl.go:88 | `uapolicy.checkRevocationListKey` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s, `server.pushManager.mu` s | client connection monitor (reconnect, recovery); client peer watch |
-| uapolicy/x509_crl.go:111 | `uapolicy.CreateRevocationList` | `crypto.Signer.Public` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_crl.go:112 | `uapolicy.CreateRevocationList` | `crypto.Signer.Public`, `crypto.Signer.Sign`, `crypto/elliptic.Curve.Add`, +3 | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_crl.go:117 | `uapolicy.CreateRevocationList` | `crypto.Signer.Public` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_crl.go:120 | `uapolicy.CreateRevocationList` | `crypto.Signer.Public` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_crl.go:131 | `uapolicy.CreateRevocationList` | `crypto.Signer.Public`, `crypto.Signer.Sign`, `crypto/elliptic.Curve.Add`, +3 | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_crl.go:169 | `uapolicy.CreateRevocationList` | `crypto.Signer.Public` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
+| uapolicy/x509_crl.go:88 | `uapolicy.checkRevocationListKey` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `server.pushManager.mu` s | client connection monitor (reconnect, recovery); client peer watch |
 | uapolicy/x509_csr.go:332 | `uapolicy.CheckCertificateRequestSignature` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
 | uapolicy/x509_ext.go:116 | `uapolicy.parseECPoint` | `crypto/elliptic.Curve.Params` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s, `internal/appcert.mu` s, `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.MonitoredItemService.Mu` s, `server.Server.serviceMu` s, `server.SubscriptionService.Mu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.httpsServer.mu` s*, `server.pushManager.mu` s, `server.serverConfig.idMu` s, `server.sessionObs.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | SKS key source loop; UAFX connection manager verify loop; UAFX connection monitor; +14 |
 | uapolicy/x509_ext.go:118 | `uapolicy.parseECPoint` | `crypto/elliptic.Curve.Params` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s, `internal/appcert.mu` s, `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.MonitoredItemService.Mu` s, `server.Server.serviceMu` s, `server.SubscriptionService.Mu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.httpsServer.mu` s*, `server.pushManager.mu` s, `server.serverConfig.idMu` s, `server.sessionObs.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | SKS key source loop; UAFX connection manager verify loop; UAFX connection monitor; +14 |
@@ -924,9 +845,6 @@ By workstream and file. Locks: `name` (s = static path, d = dispatch path; * = n
 | uapolicy/x509_ext.go:126 | `uapolicy.parseECPoint` | `crypto/elliptic.Curve.Params` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s, `internal/appcert.mu` s, `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.MonitoredItemService.Mu` s, `server.Server.serviceMu` s, `server.SubscriptionService.Mu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.httpsServer.mu` s*, `server.pushManager.mu` s, `server.serverConfig.idMu` s, `server.sessionObs.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | SKS key source loop; UAFX connection manager verify loop; UAFX connection monitor; +14 |
 | uapolicy/x509_ext.go:134 | `uapolicy.marshalECPoint` | `crypto/elliptic.Curve.Params` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s, `internal/appcert.mu` s, `server.Condition.emitMu` s, `server.Condition.mu` s*, `server.MonitoredItemService.Mu` s, `server.Server.serviceMu` s, `server.SubscriptionService.Mu` s, `server.certAlarms.evalMu` s, `server.groupState.evalMu` s, `server.httpsServer.mu` s*, `server.pushManager.mu` s, `server.serverConfig.idMu` s, `server.sessionObs.mu` s, `uafx/fxserver.ConnectionManager.amu` s, `uasc.SecureChannel.openingMu` s, `uasc.channelInstance.Mutex` s | SKS key source loop; UAFX connection manager verify loop; UAFX connection monitor; +14 |
 | uapolicy/x509_ext.go:492 | `uapolicy.checkCertificateSignature` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `internal/appcert.mu` s, `server.httpsServer.mu` s*, `server.pushManager.mu` s | client connection monitor (reconnect, recovery); client peer watch; server LDS registration loop; +1 |
-| uapolicy/x509_ext.go:521 | `uapolicy.signerFor` | `crypto/elliptic.Curve.Params` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_ext.go:541 | `(*uapolicy.certificateSigner).sign` | `crypto.Signer.Sign` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
-| uapolicy/x509_ext.go:545 | `(*uapolicy.certificateSigner).sign` | `crypto.Signer.Sign` | data provider | R1 R2 | `gds/gdsserver.GDS.mu` s |  |
 | uapolicy/x509_verify.go:179 | `uapolicy.checkChainSignature` | `crypto/elliptic.Curve.Add`, `crypto/elliptic.Curve.Params`, `crypto/elliptic.Curve.ScalarBaseMult`, +1 | data provider | R1 R2 | `server.pushManager.mu` s | client connection monitor (reconnect, recovery); client peer watch |
 | uasc/https.go:362 | `(*uasc.SecureChannel).sendDirect` | `ua.Request.Header` | data provider | R1? R2 |  | SKS key source loop; UAFX connection manager verify loop; client connection monitor (reconnect, recovery); +3 |
 | uasc/https.go:383 | `(*uasc.SecureChannel).sendDirect` | `(*opcua.Client).Send param 2`, `(*uasc.SecureChannel).SendRequest param 3`, `(*uasc.SecureChannel).SendRequestWithTimeout param 4` | data provider | R1? R2 |  | SKS key source loop; UAFX connection manager verify loop; client connection monitor (reconnect, recovery); +3 |

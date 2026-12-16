@@ -35,6 +35,12 @@ var ErrBadResponse = errors.New("pubsub/sks: malformed GetSecurityKeys response"
 ErrBadResponse is returned for a GetSecurityKeys response that does not have the output arguments of the method.
 
 ```go
+var ErrCloseTimeout = errors.New("pubsub/sks: application code did not return within the shutdown bound")
+```
+
+ErrCloseTimeout is returned by Close when application code (a Dial, or the DefaultSecurityKeyServices of a Puller) had not returned within the shutdown bound after the cancellation. Its goroutine ends when it returns; nothing waits for it.
+
+```go
 var ErrEndpoint = errors.New("pubsub/sks: no SKS to pull keys from")
 ```
 
@@ -100,6 +106,10 @@ type Config struct {
 	// the background refresh.
 	OnError func(error)
 	// OnUpdate, if set, is called after every successful fetch.
+	//
+	// OnError and OnUpdate are called in order on a goroutine of the
+	// KeySource, not on its refresh: one that blocks holds back the later
+	// calls only, which are dropped when too many wait.
 	OnUpdate func(*Result)
 	// ReportTo, if set, is the runtime whose SecurityObserver is told about
 	// every GetSecurityKeys call of the KeySource
@@ -164,6 +174,10 @@ Dial connects to the SKS ep describes. It is a PullerOptions.Dial.
 ```go
 type KeySource struct {
 
+	// closeErr is the result of the first Close, for the later ones.
+
+	// obs calls OnUpdate and OnError, in order, off the refresh (§4.3).
+
 	// last Refresh of RequestKeys
 
 	// the last successful fetch; of the background loop
@@ -191,7 +205,7 @@ NewKeySource fetches the keys of cfg.SecurityGroupID from the SKS and starts ref
 func (s *KeySource) Close() error
 ```
 
-Close stops the background refresh and waits for it to end. The keys held stay usable until they expire.
+Close stops the background refresh and waits for it to end, for at most the shutdown bound (10 s): a Dial of the application that ignores the cancellation makes Close return ErrCloseTimeout, and the refresh ends when Dial returns. The OnUpdate and OnError calls still queued are made within the same bound; one that does not return makes Close return ErrCloseTimeout too. The keys held stay usable until they expire. Later calls return what the first returned. OnUpdate and OnError must not call Close: it would wait for them the whole bound.
 
 #### func (KeySource) CurrentKeys
 
@@ -200,6 +214,14 @@ func (s *KeySource) CurrentKeys() (*security.Keys, error)
 ```
 
 CurrentKeys returns the keys to secure outgoing messages with.
+
+#### func (KeySource) Dropped
+
+```go
+func (s *KeySource) Dropped() uint64
+```
+
+Dropped returns the number of OnUpdate and OnError calls dropped because too many waited for one that did not return.
 
 #### func (KeySource) Err
 
@@ -216,6 +238,14 @@ func (s *KeySource) KeysForToken(tokenID uint32) (*security.Keys, error)
 ```
 
 KeysForToken returns the keys of a received message's token.
+
+#### func (KeySource) ObserverPanics
+
+```go
+func (s *KeySource) ObserverPanics() uint64
+```
+
+ObserverPanics returns the number of OnUpdate and OnError calls that panicked or ended their goroutine; the KeySource goes on.
 
 #### func (KeySource) Policy
 
@@ -256,6 +286,10 @@ type Puller struct {
 
 	// conflicts are the SecurityGroups whose conflict OnError has.
 
+	// closeErr is the result of the first Close, for the later ones.
+
+	// obs calls OnError off the loop and the fetches (§4.3).
+
 }
 ```
 
@@ -275,7 +309,23 @@ NewPuller starts a Puller on rt. It reads the configuration at once and then eve
 func (p *Puller) Close() error
 ```
 
-Close stops the Puller: the fetches in progress are cancelled, and the KeySources it set are removed from the runtime and closed.
+Close stops the Puller: the fetches in progress are cancelled, and the KeySources it set are removed from the runtime and closed. It waits for all of it at most the shutdown bound (10 s): application code that does not return (DefaultSecurityKeyServices, a Dial that ignores the cancellation) makes it return ErrCloseTimeout, and its goroutine ends when that code returns. A PullerOptions.OnError that does not return within the bound makes it return ErrCloseTimeout too; it must not call Close. Later calls return what the first returned.
+
+#### func (Puller) Dropped
+
+```go
+func (p *Puller) Dropped() uint64
+```
+
+Dropped returns the number of OnError calls dropped because too many waited for one that did not return.
+
+#### func (Puller) ObserverPanics
+
+```go
+func (p *Puller) ObserverPanics() uint64
+```
+
+ObserverPanics returns the number of OnError calls that panicked or ended their goroutine; the Puller goes on.
 
 #### func (Puller) SecurityGroups
 
@@ -320,7 +370,9 @@ type PullerOptions struct {
 	// failed on every SKS of a SecurityGroup (before the retry), with that of a
 	// SecurityGroup whose SecurityKeyServices name several SKSs (once) and,
 	// through Source.OnError when that is not set, with the errors of
-	// the background refreshes. It must not block.
+	// the background refreshes. It is called in order on a goroutine of the
+	// Puller; one call that blocks holds back the later ones only, which are
+	// dropped when too many wait.
 	OnError func(securityGroupID string, err error)
 }
 ```

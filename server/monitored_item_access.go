@@ -57,8 +57,8 @@ func deniedInPublish(rv *ua.ReadValueID, st ua.StatusCode) bool {
 // itemAccess returns the status of reading what the data item monitors for
 // the session and the channel of its Subscription. The AccessController is
 // asked; it must not be called with a lock held. One that panics denies.
-func (s *MonitoredItemService) itemAccess(item *MonitoredItem) ua.StatusCode {
-	st, _ := s.boundItemAccess(item)
+func (s *MonitoredItemService) itemAccess(item *MonitoredItem, what string) ua.StatusCode {
+	st, _ := s.boundItemAccess(item, what)
 	return st
 }
 
@@ -69,7 +69,7 @@ func (s *MonitoredItemService) itemAccess(item *MonitoredItem) ua.StatusCode {
 // with Bad_UserAccessDenied when one of them changed meanwhile, and is
 // Bad_NodeIdUnknown when its Node was deleted meanwhile with no other in its
 // place, the status of a sample of a Node that does not exist.
-func (s *MonitoredItemService) boundItemAccess(item *MonitoredItem) (st ua.StatusCode, bound decisionBinding) {
+func (s *MonitoredItemService) boundItemAccess(item *MonitoredItem, what string) (st ua.StatusCode, bound decisionBinding) {
 	if s.SubService == nil || item.Sub == nil || item.Req == nil {
 		return ua.StatusOK, bound // a Subscription has a service, its items have it and a request
 	}
@@ -91,7 +91,13 @@ func (s *MonitoredItemService) boundItemAccess(item *MonitoredItem) (st ua.Statu
 	if srv.asksApplication() && rv != nil && rv.AttributeID != ua.AttributeIDEventNotifier {
 		bound = srv.bindDecision(srv.liveSession(sess), readPermission(rv.AttributeID), rv.NodeID)
 	}
-	st = srv.monitorAccess(context.Background(), sc, sess, rv)
+	d := srv.decideOffWorker(sess, what, func(ctx context.Context) ua.StatusCode {
+		return srv.monitorAccess(ctx, sc, sess, rv)
+	})
+	if d.exited {
+		srv.itemExited(item, "checking the access of a monitored item")
+	}
+	st = d.st
 	if st == ua.StatusOK && bound.bound {
 		switch held := srv.holdsUnlessDeleted(&bound, bound.op); held {
 		case ua.StatusOK, ua.StatusBadNodeIDUnknown:
@@ -160,7 +166,7 @@ func (s *MonitoredItemService) checkItemsToModify(sub *Subscription, items []*ua
 		rv := mi.Req.ItemToMonitor
 		denied := false
 		if f, _ := uncheckedDataChangeFilter(rv, it.RequestedParameters.Filter); !mi.isEvent && f.unchecked != nil {
-			denied = deniedInPublish(rv, s.itemAccess(mi))
+			denied = deniedInPublish(rv, s.itemAccess(mi, accessOnModify))
 		}
 		checks[i].filter = s.checkFilter(rv, it.RequestedParameters, mi.isEvent, denied)
 	}
@@ -213,7 +219,7 @@ func (s *MonitoredItemService) withoutDenied(out []*ua.MonitoredItemNotification
 	denied := false
 	for _, item := range items {
 		if _, ok := access[item]; !ok {
-			access[item] = s.itemAccess(item)
+			access[item] = s.itemAccess(item, accessOnPublish)
 			denied = denied || access[item] != ua.StatusOK
 		}
 	}
@@ -275,7 +281,7 @@ func (s *MonitoredItemService) reevaluate(match func(*MonitoredItem) bool) {
 	for _, item := range items {
 		rv := item.Req.ItemToMonitor
 		byRoles := s.SubService.srv.readsSession(rv.NodeID, rv.AttributeID)
-		st := s.itemAccess(item)
+		st := s.itemAccess(item, accessOnChange)
 		s.Mu.Lock()
 		if s.Items[item.ID] == item && item.Mode != ua.MonitoringModeDisabled {
 			s.accessChanged(item, st, byRoles)
@@ -403,10 +409,22 @@ func (s *Server) eventSendable(item *MonitoredItem, event *BaseEvent) (send, val
 		notifier = item.Req.ItemToMonitor.NodeID
 	}
 	b := s.bindDecision(s.liveSession(sess), ua.PermissionTypeReceiveEvents, notifier, event.EventType, event.SourceNode)
-	if !s.mayReceiveNow(item, event) || !s.mayStillSee(item, event) {
+	// The application decides off the publishing worker.
+	shown := make(chan bool, 1)
+	d := s.decideOffWorker(sess, accessOnEventPublish, func(ctx context.Context) ua.StatusCode {
+		if !s.mayReceiveNowCtx(ctx, item, event) || !s.mayStillSee(ctx, item, event) {
+			return ua.StatusBadUserAccessDenied
+		}
+		shown <- s.maySeeNow(ctx, item, event)
+		return ua.StatusOK
+	})
+	if d.exited {
+		s.itemExited(item, "checking the access of an event item")
+	}
+	if d.st != ua.StatusOK {
 		return false, false
 	}
-	values = s.maySeeNow(item, event)
+	values = <-shown
 	if s.holds(&b, ua.PermissionTypeReceiveEvents) != ua.StatusOK {
 		return false, false
 	}
@@ -431,7 +449,7 @@ func (s *Subscription) resendable(seq uint32) *ua.NotificationMessage {
 			ok = send && values
 		case !checked[x.item]:
 			checked[x.item] = true
-			ok = s.srv.srv.MonitoredItemService.itemAccess(x.item) == ua.StatusOK
+			ok = s.srv.srv.MonitoredItemService.itemAccess(x.item, accessOnPublish) == ua.StatusOK
 		}
 		if !ok {
 			if s.dropSentMessage(seq) {

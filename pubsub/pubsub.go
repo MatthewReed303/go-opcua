@@ -32,7 +32,9 @@ type PubSub struct {
 	log    *callback.Logger
 	codecs func(encoding) codec
 
-	ksMu       sync.RWMutex
+	ksMu sync.RWMutex
+	// keys runs the KeySources of the application (keyisolation.go).
+	keys       keyCalls
 	keySources map[string]security.KeySource
 	// gates are the restart gates of SecurityGroups (GateSecurityGroup),
 	// guarded by ksMu.
@@ -335,6 +337,32 @@ func (p *PubSub) withLock(f func()) {
 	f()
 }
 
+// goApp runs f, application code that p.mu or the locks of the caller must
+// not wait for, on a goroutine of the runtime that Close waits for.
+func (p *PubSub) goApp(what string, f func()) {
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		p.protect(what, f)
+	}()
+}
+
+// goWriterEvents runs f, a call of the EventSource for w, on a goroutine of
+// the runtime once the calls for w before it have returned: a cancel never
+// overtakes its subscription, nor a subscription the cancel before it.
+// Caller holds p.mu.
+func (p *PubSub) goWriterEvents(w *dataSetWriter, f func()) {
+	prev, done := w.evTail, make(chan struct{})
+	w.evTail = done
+	p.goApp("EventSource", func() {
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		f()
+	})
+}
+
 // later queues f to run after the lock is released.
 func (p *PubSub) later(f func()) { p.pending = append(p.pending, f) }
 
@@ -514,6 +542,7 @@ func (p *PubSub) Close() (err error) {
 		ok := p.waitGoroutines(time.Until(deadline))
 		// The SecurityObserver is application code as well.
 		ok = runWithin(time.Until(deadline), p.stopSecurityObserver) && ok
+		ok = p.keys.close(max(time.Until(deadline), time.Nanosecond)) && ok
 		if !ok {
 			p.log.Warn("pubsub: goroutines of the runtime did not end within the close timeout", "timeout", p.closeTimeout())
 			err = ErrCloseTimeout
@@ -596,7 +625,7 @@ func (p *PubSub) KeySource(securityGroupID string) security.KeySource {
 		return nil
 	}
 	if g != nil {
-		return &gatedSource{KeySource: ks, g: g, gen: gen, group: securityGroupID}
+		return &gatedSource{KeySource: p.isolated(ks, securityGroupID), g: g, gen: gen, group: securityGroupID}
 	}
 	return ks
 }
@@ -619,7 +648,7 @@ func (p *PubSub) sourceOf(securityGroupID string) (security.KeySource, *keyGate,
 	// The lookups are fixed for the life of the runtime; a source set
 	// meanwhile starts a new generation, which refuses this one.
 	for _, l := range p.opts.keyLookups {
-		p.protect("KeySourceLookup", func() { ks = l(securityGroupID) })
+		ks = p.lookupKeySource(l, securityGroupID)
 		if ks != nil {
 			return ks, g, gen
 		}

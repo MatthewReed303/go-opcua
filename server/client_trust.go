@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/otfabric/go-opcua/internal/callback"
 	"github.com/otfabric/go-opcua/internal/trustlist"
 	"github.com/otfabric/go-opcua/ua"
 	"github.com/otfabric/go-opcua/uasc"
@@ -93,7 +94,41 @@ func (s *serverConfig) setClientTrust(tl *ua.TrustListDataType) ua.StatusCode {
 	return ua.StatusOK
 }
 
-// checkClientCertificate validates the application certificate of a client.
+// decideClientCertificate asks the ClientCertificateValidator of the
+// application (WithClientCertificateValidator) about der through the
+// decision executor of the server, with the authorization budget: off the
+// goroutine that reads the channel, which waits for it at most the
+// execution limit. A validator that panics, ends its goroutine, does not
+// return in time or finds no free reservation refuses the certificate
+// (§8: fail closed); its late answer is discarded.
+func (s *Server) decideClientCertificate(der []byte) certCheck {
+	v := s.cfg.clientCertificateValidator
+	o := s.callbacks().Do(context.Background(), callback.Authorization, "ClientCertificateValidator", "", func(context.Context) error {
+		return v(der)
+	})
+	switch o.Kind {
+	case callback.Done:
+		return certCheck{err: o.Err}
+	case callback.Panicked, callback.Exited:
+		return certCheck{err: ua.StatusBadInternalError}
+	default:
+		s.cfg.logger.Warn("the ClientCertificateValidator did not decide in time; the certificate is refused", "outcome", o.Kind.String())
+		return certCheck{err: ua.StatusBadSecurityChecksFailed}
+	}
+}
+
+// checkClientCertificate validates the application certificate of a client:
+// with the trust list of the server, or a ClientCertificateValidator of the
+// application through the authorization executor (decideClientCertificate).
+func (s *Server) checkClientCertificate(der []byte) certCheck {
+	if s.cfg.clientCheck == nil && s.cfg.clientCertificateValidator != nil {
+		return s.decideClientCertificate(der)
+	}
+	return s.cfg.checkClientCertificate(der)
+}
+
+// checkClientCertificate validates the application certificate of a client
+// on the calling goroutine.
 func (s *serverConfig) checkClientCertificate(der []byte) certCheck {
 	if s.clientCheck != nil {
 		return s.clientCheck(der)
@@ -300,7 +335,7 @@ func (s *Server) recheckApplication(sess *session) (status ua.StatusCode) {
 			_ = s.CloseSession(sess.ID) // it may have ended
 		}
 	}()
-	c := s.cfg.checkClientCertificate(sess.remoteCertificate)
+	c := s.checkClientCertificate(sess.remoteCertificate)
 	returned = true
 	s.auditCheck(sess.remoteCertificate, c)
 	return c.status()

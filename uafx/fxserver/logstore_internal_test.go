@@ -557,3 +557,66 @@ func FuzzDecodeLogRecord(f *testing.F) {
 		}
 	})
 }
+
+// TestLogStoreRestoreWithoutObserver: a record that cannot be restored is
+// logged when no OnStoreError is set.
+func TestLogStoreRestoreWithoutObserver(t *testing.T) {
+	t.Parallel()
+	mem := new(fxstore.MemoryStore)
+	first := startLog(t, mem, LogOptions{})
+	note(first, 0, "a")
+	first.flush(t)
+	first.stop()
+	require.NoError(t, mem.Apply(context.Background(), fxstore.Batch{Puts: map[string][]byte{"aclog/" + first.pfx + "0000000000000100": {}}}))
+	srv, err := logServer()
+	require.NoError(t, err)
+	o := LogOptions{Store: mem}
+	s, err := openLogStore(&o, "aclog", srv, callback.NewLogger(slog.New(slog.DiscardHandler)), nil)
+	require.NoError(t, err)
+	l := newLog(o)
+	s.attach(l, ua.NewStringNodeID(0, "ac"))
+	require.Len(t, l.Records(), 1, "the good record is restored")
+}
+
+// TestLogStoreObserverPanics: a panic of OnStoreError is logged, and the
+// next error is reported.
+func TestLogStoreObserverPanics(t *testing.T) {
+	t.Parallel()
+	srv, err := logServer()
+	require.NoError(t, err)
+	var buf exitLogBuffer
+	got := make(chan error, 2)
+	o := LogOptions{Store: new(fxstore.MemoryStore), OnStoreError: func(err error) {
+		got <- err
+		if err.Error() == "first" {
+			panic("observer")
+		}
+	}}
+	s, err := openLogStore(&o, "aclog", srv, callback.NewLogger(slog.New(slog.NewTextHandler(&buf, nil))), nil)
+	require.NoError(t, err)
+	s.start()
+	defer s.close()
+	s.fail("store failed", errors.New("first"))
+	s.fail("store failed", errors.New("second"))
+	require.Equal(t, "first", (<-got).Error())
+	require.Equal(t, "second", (<-got).Error())
+	require.Eventually(t, func() bool { return strings.Contains(buf.String(), "recovered from a panic of OnStoreError") }, 5*time.Second, time.Millisecond)
+}
+
+// exitLogBuffer is a log that goroutines write to.
+type exitLogBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *exitLogBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *exitLogBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}

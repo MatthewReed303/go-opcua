@@ -448,55 +448,62 @@ Generated. The R1 and R2 counts are of static and dispatch paths.
 
 | | Sites |
 |---|---:|
-| Application execution points | 898 |
-| Under an internal lock (static or dispatch path) | 134 |
-| On an essential worker (static or dispatch path) | 273 |
-| Violating R1 | 102 |
-| Violating R2 | 314 |
-| R1? (lock only on a function-value path, or reach possible; review) | 416 |
-| R2? (reach possible; review) | 48 |
+| Application execution points | 877 |
+| Under an internal lock (static or dispatch path) | 86 |
+| On an essential worker (static or dispatch path) | 246 |
+| Violating R1 | 56 |
+| Violating R2 | 250 |
+| R1? (lock only on a function-value path, or reach possible; review) | 435 |
+| R2? (reach possible; review) | 46 |
 | Reach possible: application code only through an interface or function-value call inside the standard library | 101 |
-| Category hand classified (kinds.go) | 898 |
+| Category hand classified (kinds.go) | 877 |
+
+Reviews of the violating sites (review.go, §15 items 1 and 2):
+
+| Verdict | Sites |
+|---|---:|
+| infeasible | 60 |
+| bounded | 456 |
+| open | 58 |
+| unreviewed | 0 |
 
 ### By category
 
 | Category | Sites | R1 | R2 | Execution model |
 |---|---:|---:|---:|---|
-| authorization | 114 | 1 | 25 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
+| authorization | 115 | 0 | 11 | prepare, isolated bounded decision (executor), revalidate, commit; fail closed |
 | configuration | 1 | 0 | 0 | none: runs on the application's goroutine while it builds or configures a component, before the component serves |
-| data provider | 418 | 85 | 168 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
-| notification | 47 | 0 | 14 | post-commit delivery outside every lock, ordered by commit sequence |
-| observational | 36 | 1 | 14 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
-| persistence | 65 | 4 | 8 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
-| transport | 217 | 11 | 85 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
+| data provider | 402 | 46 | 133 | isolated request execution with a deadline (executor); timeouts reported as uncertain where an effect may have happened |
+| notification | 41 | 0 | 12 | post-commit delivery outside every lock, ordered by commit sequence |
+| observational | 36 | 0 | 6 | bounded asynchronous delivery (internal/callback observational lane, secobs precedent) |
+| persistence | 65 | 0 | 4 | staged transaction: prepare, reserve, persist outside locks (executor), reconcile, finalize; fence on uncertainty |
+| transport | 217 | 10 | 84 | isolated lifecycle with cancellation and I/O deadlines; only a per-connection I/O lock may be held |
 
 ### By remediation
 
 | Remediation | Sites |
 |---|---:|
-| isolated decision + revalidation | 103 |
-| isolated execution with deadline | 325 |
-| move out of lock; isolated decision + revalidation | 11 |
-| move out of lock; isolated execution with deadline | 93 |
-| move out of lock; observational lane | 1 |
-| move out of lock; staged persistence | 4 |
-| move out of lock; transport deadlines | 21 |
+| isolated decision + revalidation | 106 |
+| isolated execution with deadline | 348 |
+| move out of lock; isolated decision + revalidation | 9 |
+| move out of lock; isolated execution with deadline | 54 |
+| move out of lock; transport deadlines | 19 |
 | none (construction time) | 1 |
-| observational lane | 35 |
-| post-commit dispatch | 47 |
-| staged persistence | 61 |
-| transport deadlines | 196 |
+| observational lane | 36 |
+| post-commit dispatch | 41 |
+| staged persistence | 65 |
+| transport deadlines | 198 |
 
 ### By workstream
 
 | Workstream | Sites | R1 | R2 |
 |---|---:|---:|---:|
-| 2 | 27 | 6 | 8 |
+| 2 | 21 | 0 | 0 |
 | 3 | 5 | 0 | 0 |
-| 4 | 313 | 21 | 56 |
-| 5 | 134 | 6 | 64 |
-| 6 | 105 | 25 | 36 |
-| 7 | 314 | 44 | 150 |
+| 4 | 311 | 17 | 39 |
+| 5 | 139 | 4 | 60 |
+| 6 | 83 | 1 | 11 |
+| 7 | 318 | 34 | 140 |
 
 <!-- END generated -->
 
@@ -601,6 +608,28 @@ bound, returns an error), the library does not quietly use another one.
 
 Hot paths use clock snapshots: one read per operation, passed down, and
 no executor per clock read.
+
+As implemented (WS8): the GDS (`gdsserver.Config.Now`) and the SKS
+(`security.WithClock`) read the clock of the application before their
+locks and keep the time for the code under them (`GDS.lock`,
+`KeyService.lock`); a clock that fails fails the operation before a lock
+or gate is held. Deviation for `WithRandom`: the keys a KeyService
+generates under its lock come from a key source of the library, AES-256
+in CTR mode, seeded with 48 bytes of the application's source, read before
+the lock whenever keys were drawn since the last seed. A source that
+fails fails key generation from the next seed on, not at once: key
+material is never drawn from the application's reader under a lock.
+The alarm clock of the server (`WithAlarmClock`) is read where the server
+is entered with no lock held (a request before `serviceMu`, `outside`
+before it takes `serviceMu` again, the Condition and AlarmGroup API, the
+alarm timers, the certificate alarms); the code under the locks uses the
+latest reading, which goes forward only. The timers that code starts and
+stops are queued and started or stopped where the server is left (the
+end of the request or call); a timer is due at the reading it was started
+at plus its duration, so starting it late does not delay it. The system
+clock is library code and is called directly. A Domain of `uafx/fxstore`
+reads `DomainOptions.Rand` once, in `OpenDomain`, for the key of its batch
+identities (AES-256 of a counter), never under its gate.
 
 An application clock never takes part in the library's own bounds. A
 failing, frozen or stepping application clock can therefore make the
@@ -2232,6 +2261,44 @@ the following hold:
 12. There is public API and downstream compatibility evidence: gorelease
     zero incompatible changes against the release before v1.55.0, and the
     downstream repositories (opcuactl, opcua-interop) build and pass.
+
+The reviews of items 1 and 2 are recorded in the inventory
+(`internal/cmd/callbackinventory/review.go`; the counts in
+`callback-inventory.md`, "Reviews"): every violating site has a verdict,
+infeasible or bounded with its reason, or open until it is resolved, and
+`TestViolationsReviewed` lets the unreviewed and open counts only go down.
+The gate holds when both are zero.
+
+As implemented (WS8, v1.94.0): every violating site is reviewed (none
+unreviewed); 58 are open, all of them WS4b (the application NameSpaces,
+the Handlers of `RegisterHandler` and their Responses, the value functions
+of `NewNode`/`SetValueFunc`, and the `FileContent`/`ValueWriter` calls
+that `Server.Close` waits for), and the wave after WS8 resolves them before
+the gate is claimed. This splits the gate review from WS4b, a deviation
+from §13, which put WS4 before WS8. WS8 resolves the others with the
+models of §4 and §5, and adds these mechanisms:
+
+- observers on ordered lanes (`internal/callback.Lane`): KeyPusher,
+  KeySource and Puller observers, `ServerMetrics`, the `SessionEndGuard`s,
+  `OnStoreError`; the server's own model listener of the KeyPusher stays
+  synchronous through `internal/pushhook`, so the address space changes
+  with the push;
+- authorization through the executor: `ClientCertificateValidator`, and
+  the AccessController and OperationGuards asked for sampling and
+  publishing (`decideOffWorker`, on an executor of its own so that the
+  sampler never competes with the validator and the stages for a
+  reservation); event delivery already goes through the authorization
+  stage;
+- data providers with a deadline: a KeySource of the application on the
+  PubSub workers and a `KeySourceLookup` of the application
+  (`isolatedSource`, the SecurityGroup as the resource; the library's own
+  sources are told apart by `internal/keysrc`), and codec code of the
+  application (`internal/appcall`: a `BinaryEncoder` or `BinaryDecoder` of
+  a type outside the module, `DataTypeEncodings`, `WithDynamicTypes`);
+- the `EventSource` of PubSub on goroutines of the runtime, in order per
+  writer;
+- a bounded Close: `KeyPusher`, `sks.KeySource` and `sks.Puller` wait at
+  most 10 s and return `ErrCloseTimeout`.
 
 **A confirmed callback-under-lock path documented in LIMITATIONS.md is
 never compliant.** Every confirmed isolation violation blocks v1.55.0.

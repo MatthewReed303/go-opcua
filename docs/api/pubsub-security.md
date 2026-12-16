@@ -121,6 +121,12 @@ var (
 Errors of the policies.
 
 ```go
+var ErrCloseTimeout = errors.New("pubsub/security: a push did not end within the shutdown bound")
+```
+
+ErrCloseTimeout is returned by KeyPusher.Close when a Dial or PushSession of the application had not returned after the cancellation within the shutdown bound. Its goroutine ends when it returns; nothing waits for it.
+
+```go
 var ErrConfigurationChanged = fmt.Errorf("pubsub/security: the configuration changed after the update: %w", ua.StatusBadInvalidState)
 ```
 
@@ -345,6 +351,12 @@ GroupEvent tells a KeyService listener that a SecurityGroup was added, modified 
 
 ```go
 type KeyPusher struct {
+	// closeOnce, closeErr: the first Close and its result.
+
+	// at is the clock reading of the lock that holds mu (lock), for the
+	// code under mu.
+
+	// listenerPanics counts the OnChange functions that panicked.
 
 	// from the KeyService
 
@@ -356,6 +368,12 @@ type KeyPusher struct {
 	// is busy): a write that started before one does not settle the store.
 
 	// withKS: a change of both domains has p.mu and ks.mu (lockGated).
+
+	// native are the listeners of the library (pushhook): called where the
+	// change is made, not on the lane.
+
+	// obs delivers OnError and the OnChange functions, in order, off the
+	// goroutines of the KeyPusher and its callers (§4.3).
 
 }
 ```
@@ -404,7 +422,7 @@ CheckPushTarget returns the error AddPushTarget has for t, whatever push targets
 func (p *KeyPusher) Close() error
 ```
 
-Close stops the pushes: the sessions in progress are cancelled and the goroutines of the targets have ended when it returns. The targets can still be read.
+Close stops the pushes: the sessions in progress are cancelled and the goroutines of the targets have ended when it returns, unless a Dial or PushSession of the application ignores the cancellation for longer than the shutdown bound (10 s): then Close returns ErrCloseTimeout and that goroutine ends when the application code returns. The OnError and OnChange calls still queued are delivered within the same bound; one that does not return makes Close return ErrCloseTimeout too. They must not call Close, which would wait for them the whole bound. The targets can still be read. Later calls return what the first returned.
 
 #### func (KeyPusher) ConnectSecurityGroup
 
@@ -422,6 +440,14 @@ func (p *KeyPusher) DisconnectSecurityGroup(applicationURI, securityGroupID stri
 
 DisconnectSecurityGroup disconnects a SecurityGroup from a push target: no push of its keys to the target is started any more (Part 14 §8.6.4). A SecurityGroup that is not connected is no error; an unknown target is Bad\_NotFound.
 
+#### func (KeyPusher) Dropped
+
+```go
+func (p *KeyPusher) Dropped() uint64
+```
+
+Dropped returns the number of observer calls (OnError, OnChange) dropped because too many waited for an observer that did not return.
+
 #### func (KeyPusher) Folders
 
 ```go
@@ -438,13 +464,21 @@ func (p *KeyPusher) KeyService() *KeyService
 
 KeyService returns the KeyService whose keys are pushed.
 
+#### func (KeyPusher) ObserverPanics
+
+```go
+func (p *KeyPusher) ObserverPanics() uint64
+```
+
+ObserverPanics returns the number of observer calls (OnError, OnChange) that panicked or ended their goroutine; the KeyPusher goes on.
+
 #### func (KeyPusher) OnChange
 
 ```go
 func (p *KeyPusher) OnChange(fn func(applicationURI string)) (cancel func())
 ```
 
-OnChange registers a function called after a push target or folder was added or removed, a SecurityGroup connected or disconnected, or a push ended; applicationURI is that of the target, "" for a folder. The returned function unregisters it. The function must not block, and on a server whose CloseAndUpdate changes push targets must not change the PubSub configuration of the server.
+OnChange registers a function called after a push target or folder was added or removed, a SecurityGroup connected or disconnected, or a push ended; applicationURI is that of the target, "" for a folder. The returned function unregisters it. The function must not block, and on a server whose CloseAndUpdate changes push targets must not change the PubSub configuration of the server. It must not call Close, which waits for it.
 
 #### func (KeyPusher) PushTarget
 
@@ -514,8 +548,10 @@ type KeyPusherConfig struct {
 	// OnError, if set, is called with the error of every failed push, and of
 	// Store when it could not forget a SecurityGroup that was removed;
 	// securityGroupID is "" when the target could not be reached. It is
-	// called from the goroutine of the target, must not block, and must not
-	// call Close.
+	// called on a goroutine of the KeyPusher, in order with the OnChange
+	// functions, after the push; a call that blocks holds back the later
+	// ones only, which are dropped when too many wait (KeyPusher.Dropped).
+	// It must not call KeyPusher.Close, which waits for it.
 	OnError func(applicationURI, securityGroupID string, err error)
 }
 ```
@@ -536,6 +572,8 @@ KeyRequester is implemented by a KeySource that can fetch its keys before they a
 
 ```go
 type KeyRing struct {
+
+	// native: no clock of the application (keysrc).
 
 	// index of the current key; meaningless if entries is empty
 	// time of the next key change; zero: no rotation
@@ -699,6 +737,11 @@ Remove unregisters the ring of a SecurityGroupId.
 
 ```go
 type KeyService struct {
+	// native: neither a clock nor a random source of the application
+	// (keysrc).
+
+	// src is the random source of the application (WithRandom), read
+	// without locks to seed rand, the source of the keys under mu.
 
 	// WithMaxSecurityGroups, WithMaxKeyBytes
 
@@ -723,6 +766,10 @@ type KeyService struct {
 
 	// reserveTry is when a write of the reservations was last started for
 	// a key change on time (reserveLaterLocked).
+
+	// at is the last time read from the clock (now) by lock, before mu:
+	// the code under mu uses it (clockAt), so the clock of the application
+	// never runs under a lock of the KeyService (callback isolation §4.2).
 
 	// nil: the groups are in memory
 	// a write of the store did not return nil: it may not hold the groups

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-opcua/errors"
+	"github.com/otfabric/go-opcua/internal/appcall"
 )
 
 const (
@@ -206,7 +207,7 @@ func (b *Buffer) ReadStruct(r interface{}) {
 	case depthDecoder:
 		n, err = x.decodeDepth(b.buf[b.pos:], b.depth, b.budget())
 	case BinaryDecoder:
-		n, err = x.Decode(b.buf[b.pos:])
+		n, err = appcall.Decode(x, b.buf[b.pos:])
 	default:
 		val := reflect.ValueOf(r)
 		n, err = decode(b.buf[b.pos:], val, val.Type().String(), b.depth, b.budget())
@@ -352,7 +353,7 @@ func (b *Buffer) WriteStruct(w interface{}) {
 	case depthEncoder:
 		d, b.err = x.encodeDepth(b.depth)
 	case BinaryEncoder:
-		d, b.err = x.Encode()
+		d, b.err = appcall.Encode(x)
 	default:
 		val := reflect.ValueOf(w)
 		d, b.err = encode(val, val.Type().String(), b.depth)

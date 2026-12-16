@@ -739,7 +739,10 @@ func (p *PubSub) startWriter(w *dataSetWriter) {
 	gen := w.evGen
 	events := w.pds.events
 	ctx := p.ctx
-	p.later(func() {
+	// The EventSource is asked on a goroutine of the runtime, not where
+	// p.mu is released: the caller may hold locks of its own. The calls of
+	// one writer are made in order.
+	p.goWriterEvents(w, func() {
 		cancel, err := es.SubscribeEvents(ctx, events, func(fields []*ua.Variant) {
 			p.lock()
 			defer p.unlock()
@@ -760,7 +763,7 @@ func (p *PubSub) startWriter(w *dataSetWriter) {
 			return
 		}
 		if w.evGen != gen || !w.running {
-			p.later(cancel)
+			p.goWriterEvents(w, cancel)
 			return
 		}
 		w.evCancel = cancel
@@ -777,7 +780,7 @@ func (p *PubSub) stopWriter(w *dataSetWriter) {
 	w.evGen++
 	w.events = nil
 	if w.evCancel != nil {
-		p.later(w.evCancel)
+		p.goWriterEvents(w, w.evCancel)
 		w.evCancel = nil
 	}
 	// The requests of a stopped Action writer end: their handlers are
