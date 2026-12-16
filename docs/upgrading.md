@@ -7,6 +7,17 @@ working installation, and what to do about them.
 The library stays on v1. Corrections towards the specification and secure defaults are
 in minor releases, and most have no option to restore the behaviour before.
 
+## To v1.95.0
+
+| Change | What to do |
+|---|---|
+| server: a NameSpace of the application is asked by the server's own code on a goroutine of the server, at most 16 calls at a time and 5 s each | Answer from memory; a NameSpace must not wait for the client, the server or the runtime |
+| server: `AddNamespace` returns -1 for a NameSpace whose `Name`, `SetID` or `ID` does not answer in 5 s, panics or ends its goroutine | Check the index it returns |
+| server: a value function of the application is called by the server's own code with a limit of one second; a panic is a Bad_InternalError value | Keep value functions fast; serve slow values from memory and update them with `SetAttribute` |
+| server: samples of a NameSpace or value function of the application are taken on a stage of their subscription | A test reads what such an item reported once it is reported (`require.Eventually`) |
+| server: a `RegisterHandler` Handler runs without the lock of the request order, so other requests of the session may run meanwhile, and must return a non-nil pointer to a Response of package ua | Order what the Handler shares with other requests yourself; return the ua Response of the service |
+| server: `Close` waits for a ValueWriter, and for the close of a file's content, at most 5 s | A ValueWriter returns when its context ends |
+
 ## To v1.94.0
 
 | Change | What to do |

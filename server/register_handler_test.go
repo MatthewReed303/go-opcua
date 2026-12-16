@@ -106,3 +106,78 @@ func TestRegisterHandlerAfterStart(t *testing.T) {
 	assert.Equal(t, int32(8), v)
 	assert.Zero(t, calls.Load())
 }
+
+// TestRegisterHandlerOutsideTheLock: a registered handler runs without the
+// lock of the request order: another session is served while it waits.
+func TestRegisterHandlerOutsideTheLock(t *testing.T) {
+	t.Parallel()
+	srv, n, _ := registerServer(t)
+	read := make(chan struct{})
+	var calls atomic.Int32
+	inner := writeHandler(&calls, ua.StatusOK)
+	srv.RegisterHandler(id.WriteRequestEncodingDefaultBinary, func(ctx context.Context, sc *uasc.SecureChannel, r ua.Request, reqID uint32) (ua.Response, error) {
+		select {
+		case <-read:
+		case <-time.After(20 * time.Second):
+		}
+		return inner(ctx, sc, r, reqID)
+	})
+	require.NoError(t, srv.Start(context.Background()))
+	cleanup.Register(t, func() { _ = srv.Close() })
+	written := make(chan ua.StatusCode, 1)
+	go func() {
+		st, _ := writeV(t, srv, n)
+		written <- st
+	}()
+	ctx := context.Background()
+	c, err := opcua.NewClient(fmt.Sprintf("opc.tcp://localhost:%d", srv.Port()), opcua.InsecureNoSecurity(), opcua.AutoReconnect(false), opcua.RequestTimeout(5*time.Second))
+	require.NoError(t, err)
+	require.NoError(t, c.Connect(ctx))
+	defer func() { _ = c.Close(ctx) }()
+	start := time.Now()
+	_, err = c.ReadValue(ctx, n)
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 10*time.Second, "served while the handler waits")
+	close(read)
+	require.Equal(t, ua.StatusOK, <-written)
+}
+
+// otherResponse is a Response of the application, not of package ua.
+type otherResponse struct{ h *ua.ResponseHeader }
+
+func (o *otherResponse) Header() *ua.ResponseHeader     { return o.h }
+func (o *otherResponse) SetHeader(h *ua.ResponseHeader) { o.h = h }
+
+// embeddingResponse embeds a Response of package ua; its Header could be
+// the application's.
+type embeddingResponse struct{ *ua.WriteResponse }
+
+// TestRegisterHandlerOtherResponse: a Response that is not a non-nil
+// pointer of package ua fails the request.
+func TestRegisterHandlerOtherResponse(t *testing.T) {
+	t.Parallel()
+	for name, resp := range map[string]ua.Response{
+		"other":     &otherResponse{h: &ua.ResponseHeader{}},
+		"embedding": embeddingResponse{&ua.WriteResponse{ResponseHeader: &ua.ResponseHeader{}}},
+		"nil":       (*ua.WriteResponse)(nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv, _, log := registerServer(t)
+			srv.RegisterHandler(id.WriteRequestEncodingDefaultBinary, func(context.Context, *uasc.SecureChannel, ua.Request, uint32) (ua.Response, error) {
+				return resp, nil
+			})
+			require.NoError(t, srv.Start(context.Background()))
+			cleanup.Register(t, func() { _ = srv.Close() })
+			ctx := context.Background()
+			c, err := opcua.NewClient(fmt.Sprintf("opc.tcp://localhost:%d", srv.Port()), opcua.InsecureNoSecurity(), opcua.AutoReconnect(false))
+			require.NoError(t, err)
+			require.NoError(t, c.Connect(ctx))
+			defer func() { _ = c.Close(ctx) }()
+			_, err = c.Write(ctx, &ua.WriteRequest{NodesToWrite: []*ua.WriteValue{{NodeID: ua.NewStringNodeID(1, "x"), AttributeID: ua.AttributeIDValue,
+				Value: &ua.DataValue{EncodingMask: ua.DataValueValue, Value: ua.MustVariant(int32(8))}}}})
+			require.ErrorIs(t, err, ua.StatusBadInternalError)
+			assert.Contains(t, log.String(), "not one of package ua")
+		})
+	}
+}

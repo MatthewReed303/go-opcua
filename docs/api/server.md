@@ -3582,9 +3582,14 @@ type Node struct {
 	// remoteRefs are the References to Nodes of other servers that
 	// AddReferences added (addRemoteRef).
 
-	// appVal says that val comes from the application and may be slow: a
-	// Read calls it without the lock of the request (readAttribute).
+	// appVal says that the value function comes from the application and may
+	// be slow: val is then boundedValue of it, which the library calls
+	// anywhere, and appFn the function itself, which a request calls on its
+	// own goroutine without the lock of the request (requestValueFunc).
 	// Guarded by mu.
+
+	// logger is that of the server whose NodeNameSpace has n, for the
+	// panics of its value function (boundedValue).
 
 	// typeDef caches the target of the first forward HasTypeDefinition
 	// reference (nil when there is none); valid only while typeDefKnown is
@@ -6792,6 +6797,11 @@ type Server struct {
 	// journal is the commit journal of model changes (model_journal.go).
 
 	// cbExec runs the application code of the authorization stages.
+	// It is made at first use and again after Close (cbMu).
+
+	// callsClosed is set by Close and cleared by Start: between them
+	// callbacks and dataCalls give a closed executor, which refuses, rather
+	// than make one that nothing would close.
 
 	// wdExec runs the decisions asked off the sampling and publishing
 	// workers (decision_worker.go), made at first use and after a restart.
@@ -6808,6 +6818,17 @@ type Server struct {
 
 	// nsView is the namespaces for readers that do not take mu (Node):
 	// AddNamespace publishes a new slice, it never changes one in place.
+	// It holds the namespaces as the library asks them: the server's own,
+	// and an appSpace for each of the application (spaceOf); namespaces
+	// are the NameSpaces as they were added, for Namespace and Namespaces.
+
+	// dcMu guards dcExec, the executor of the NameSpaces of the
+	// application (dataCalls).
+
+	// dcSlots are the calls of each NameSpace of the application that may
+	// run at a time (spaceSlots); spaceAt the index each NameSpace gave
+	// when it was added (introduce), with mu; spaceWarned when a NameSpace
+	// that did not answer was last logged.
 
 	// nsURIs are the names of namespaces, asked of each NameSpace once,
 	// when it is added, without a lock of the server; uriView is them for
@@ -6864,7 +6885,10 @@ type Server struct {
 	// guards are the Guards of AddGuard: a slice AddGuard replaces, never
 	// changes in place, so that requests read it without a lock.
 
-	// writers counts the ValueWriter goroutines; Close waits for them.
+	// writers counts the ValueWriter goroutines of this run (writerGroup);
+	// Close waits for them, at most writersCloseBound, and Start gives the
+	// next run a group of its own, so that a writer that did not return
+	// never shares one with the writers after it.
 
 	// order orders the requests of each session, serviceMu is the lock
 	// requests are handled with (request_order.go).
@@ -7061,6 +7085,8 @@ func (s *Server) AddNamespace(ns NameSpace) int
 AddNamespace registers a namespace with the server and assigns it a namespace index.
 
 If the namespace is already registered, its existing index is returned. When the server already has 65536 namespaces, the most a UInt16 NamespaceIndex can address, the namespace is not registered, its ID is not set, an error is logged and AddNamespace returns -1. Use [NewNodeNameSpace](#func-newnodenamespace) or [NewMapNamespace](#func-newmapnamespace) which call this automatically.
+
+AddNamespace returns -1, and does not add ns, when the server has 65536 namespaces, or when ns, a NameSpace of the application, does not answer Name, SetID or ID within 5 s, panics or ends its goroutine; a SetID that answers late then may still run. The server asks a NameSpace of the application outside a request on a goroutine of its own with that limit; a request asks it on the request's goroutine, without its lock.
 
 Once the server has started, a namespace added raises the UrisVersion of the Server Object (OPC 10000-5 §6.3.1).
 
@@ -7540,6 +7566,8 @@ func (s *Server) RegisterHandler(typeID uint16, h Handler)
 ```
 
 RegisterHandler sets h as the handler of the service whose request has the binary encoding NodeId typeID in namespace 0, in place of the handler of the server or one registered before. It is for a server that has not started: Start registers the server's own handlers only for the services that have none. After Start the server keeps its handlers for as long as it exists, started again included, and RegisterHandler logs a warning and changes nothing: the requests are served concurrently with it.
+
+h runs on the goroutine of the request without the lock of the request order, as the services of the server do: the requests of other sessions are served while it runs. The Response it returns must be one of package ua, which the server encodes; another fails the request with Bad\_InternalError.
 
 #### func (Server) RegisterMethod
 
@@ -8290,6 +8318,9 @@ Size implements FileBackend: the size of Content.
 type Subscription struct {
 	// authMu guards the authorization stage of the events of the
 	// subscription (model_journal.go).
+
+	// samples is the data stage of the samples of its items that ask the
+	// application (sample_stage.go), also guarded by authMu.
 
 	Session                    *session
 	ID                         uint32
