@@ -7,6 +7,19 @@ working installation, and what to do about them.
 The library stays on v1. Corrections towards the specification and secure defaults are
 in minor releases, and most have no option to restore the behaviour before.
 
+## To v1.96.0
+
+- A `KeyPusherConfig.OnError` that relied on being called in order with the
+  `OnChange` functions: they now run on goroutines of their own. Read
+  `KeyPusher.DroppedErrors` for the failures not reported.
+- An EventSource of your own for PublishedEvents can implement
+  `pubsub.AuditEventSource` to keep room for its audit events; without it every
+  event is ordinary and the queue holds 1000, as before, and the losses are now
+  counted (`PubSub.PublishedEventsDropped`). With the server's EventSource events
+  that are not audit events take at most 750 places.
+- With an AccessController or Guards deciding on events, a subscription flooded
+  with events that are not audit events overflows at 768 waiting events, not 1024.
+
 ## To v1.95.0
 
 | Change | What to do |
