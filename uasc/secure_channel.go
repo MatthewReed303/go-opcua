@@ -1833,7 +1833,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		_ = s.c.SetWriteDeadline(time.Time{})
 		seq, seqStarted = instance.sequenceNumber, instance.seqStarted
 
-		atomic.AddUint64(&instance.bytesSent, uint64(n))
+		instance.bytesSent.Add(uint64(n))
 		atomic.AddUint32(&instance.messagesSent, 1)
 
 		s.cfg.Logger.Debug("send", "channel_id", s.c.ID(), "request_id", reqID, "type", fmt.Sprintf("%T", req), "bytes", len(chunk))
@@ -1897,7 +1897,7 @@ func (s *SecureChannel) SendMsgWithContext(ctx context.Context, instance *channe
 		return fmt.Errorf("%w: %T len=%d sent=%d", errors.ErrMessageTooLarge, resp, len(b), n)
 	}
 
-	atomic.AddUint64(&instance.bytesSent, uint64(n))
+	instance.bytesSent.Add(uint64(n))
 	atomic.AddUint32(&instance.messagesSent, 1)
 
 	s.cfg.Logger.Debug("send", "channel_id", s.c.ID(), "request_id", reqID, "type", fmt.Sprintf("%T", resp), "bytes", len(b))
@@ -2005,7 +2005,7 @@ func (s *SecureChannel) sendResponseWithContext(ctx context.Context, instance *c
 			return fmt.Errorf("%w: %T len=%d sent=%d", errors.ErrMessageTooLarge, resp, len(chunk), n)
 		}
 
-		atomic.AddUint64(&instance.bytesSent, uint64(n))
+		instance.bytesSent.Add(uint64(n))
 		atomic.AddUint32(&instance.messagesSent, 1)
 
 		s.cfg.Logger.Debug("send", "channel_id", s.c.ID(), "request_id", reqID, "type", fmt.Sprintf("%T", resp), "bytes", len(chunk))
@@ -2240,7 +2240,7 @@ func (s *SecureChannel) abortResponse(ctx context.Context, instance *channelInst
 		}
 		var n int
 		if n, aerr = s.c.Write(chunk); aerr == nil {
-			atomic.AddUint64(&instance.bytesSent, uint64(n))
+			instance.bytesSent.Add(uint64(n))
 			atomic.AddUint32(&instance.messagesSent, 1)
 		}
 	}
